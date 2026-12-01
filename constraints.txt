@@ -20,7 +20,7 @@
 # Bump hatchling in both places together.
 annotated-types==0.8.0
 anyio==4.15.1
-asyncssh==2.24.1
+asyncssh==2.24.2
 attrs==26.1.0
 cbor2==6.1.5
 certifi==2026.7.22
