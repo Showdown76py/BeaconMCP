@@ -18,6 +18,7 @@ import httpx
 from mcp.server.mcpserver import MCPServer
 
 from .. import transfers
+from ..ssh.client import SFTPTooLarge
 from .client import ProxmoxClient
 
 
@@ -39,7 +40,7 @@ class ExecSession:
 _exec_sessions: dict[str, ExecSession] = {}
 _EXEC_SESSION_TTL = 3600
 
-#: Ceiling for one guest-to-staging pull (``pct pull`` alone may take 600 s).
+#: Ceiling for one guest-to-staging pull (the copy out of a CT alone may take 600 s).
 _PULL_TIMEOUT = 1800.0
 
 
@@ -78,7 +79,7 @@ async def _running_guest(
     """Resolve a transfer target: ``(vm_type, None)`` or ``(None, error result)``.
 
     Files can only be moved in or out of a running guest (``pct push`` and
-    ``pct pull`` refuse a stopped CT, a stopped VM has no SSH), so check it up
+    ``pct exec`` refuse a stopped CT, a stopped VM has no SSH), so check it up
     front rather than after the bytes were transferred. ``verb`` completes the
     message: "pushed into" for uploads, "pulled from" for downloads.
     """
@@ -140,7 +141,7 @@ def _staging_dir(client: ProxmoxClient) -> Path:
 
 
 #: ``stat -L`` follows a symlink: the size is the target's, which is what
-#: ``pct pull`` and SFTP copy. ``%F`` lets us refuse devices, FIFOs, dirs.
+#: ``head -c`` and SFTP copy. ``%F`` lets us refuse devices, FIFOs, dirs.
 _STAT_FORMAT = "%s %F"
 _REGULAR_FILE_KINDS = ("regular file", "regular empty file")
 
@@ -790,15 +791,24 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         max_bytes = cap_bytes if budget is None else max(0, min(cap_bytes, budget))
         started = time.monotonic()
 
-        def too_big(src_size: int) -> str:
+        def too_big(src_size: int | None = None) -> str:
+            # src_size None: the copy itself hit the cap, so the source grew
+            # (or was swapped) after the pre-flight stat and its size is unknown.
+            head = (
+                f"Source size {src_size} bytes exceeds" if src_size is not None
+                else (
+                    f"Source {source!r} grew past {max_bytes} bytes while it was "
+                    f"being copied, which exceeds"
+                )
+            )
             if max_bytes < cap_bytes:
                 return (
-                    f"Source size {src_size} bytes exceeds the {max_bytes} bytes still "
+                    f"{head} the {max_bytes} bytes still "
                     f"free: pending download links already hold staged files and "
                     f"transfers_max_mb ({cap_mb} MB) counts them all."
                 )
             return (
-                f"Source size {src_size} bytes exceeds the configured "
+                f"{head} the configured "
                 f"transfers_max_mb ({cap_mb} MB)."
             )
 
@@ -834,15 +844,20 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             tmp_path = local_path.with_name(local_path.name + ".part")
             done = False
             try:
+                # Capped copy: `head -c` stops one byte past the cap whatever the
+                # source became after the pre-flight stat. `pct pull` has no
+                # limit: a file swapped for a symlink to /dev/zero in between
+                # would stream into the node's /tmp until the timeout.
                 pull_res = await ssh_client.exec_command(
                     node,
-                    f"pct pull {vmid} {shlex.quote(source)} {shlex.quote(node_tmp)}",
+                    f"pct exec {vmid} -- head -c {max_bytes + 1} -- {shlex.quote(source)}"
+                    f" > {shlex.quote(node_tmp)}",
                     timeout=600,
                 )
                 if pull_res.get("exit_code") != 0:
                     return {
                         "status": "error",
-                        "error": f"pct pull failed: {pull_res.get('stderr') or pull_res.get('error') or 'unknown'}",
+                        "error": f"Copy out of CT {vmid} failed: {pull_res.get('stderr') or pull_res.get('error') or 'unknown'}",
                     }
                 # The pre-flight size can be stale or wrong: measure what landed on
                 # the node before streaming it here.
@@ -856,14 +871,15 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 if node_stat.get("exit_code") != 0 or node_size is None:
                     return {"status": "error", "error": f"Could not stat the pulled copy of {source!r} on node {node!r}."}
                 if node_size > max_bytes:
-                    return {"status": "error", "error": too_big(node_size)}
+                    return {"status": "error", "error": too_big()}
                 try:
-                    await ssh_client.sftp_get(node, node_tmp, str(tmp_path))
+                    await ssh_client.sftp_get(node, node_tmp, str(tmp_path), max_bytes=max_bytes)
+                except SFTPTooLarge:
+                    return {"status": "error", "error": too_big()}
                 except Exception as e:
                     return {"status": "error", "error": f"SFTP from node {node!r} failed: {e}"}
                 if tmp_path.stat().st_size > max_bytes:
-                    over = tmp_path.stat().st_size
-                    return {"status": "error", "error": too_big(over)}
+                    return {"status": "error", "error": too_big()}
                 local_sha = await loop.run_in_executor(None, _sha256_file, tmp_path) if verify_checksum else None
                 if verify_checksum and remote_sha and local_sha != remote_sha:
                     size = tmp_path.stat().st_size
@@ -885,7 +901,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 "source": source, "staged_path": str(local_path),
                 "bytes": local_path.stat().st_size, "sha256": local_sha or remote_sha,
                 "duration_s": round(time.monotonic() - started, 2),
-                "transport": "pct_pull+sftp",
+                "transport": "pct_exec+sftp",
                 "checksum_verified": remote_sha is not None,
             }
             if verify_checksum and remote_sha is None:
@@ -932,12 +948,15 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         done = False
         try:
             try:
-                await ssh_client.sftp_get(str(vmid), source, str(tmp_path))
+                # Capped read: a source swapped after the pre-flight stat (a
+                # symlink to /dev/zero) is cut one chunk past the cap.
+                await ssh_client.sftp_get(str(vmid), source, str(tmp_path), max_bytes=max_bytes)
+            except SFTPTooLarge:
+                return {"status": "error", "error": too_big()}
             except Exception as e:
                 return {"status": "error", "error": f"SFTP from VM {vmid} failed: {e}"}
             if tmp_path.stat().st_size > max_bytes:
-                over = tmp_path.stat().st_size
-                return {"status": "error", "error": too_big(over)}
+                return {"status": "error", "error": too_big()}
             local_sha = await loop.run_in_executor(None, _sha256_file, tmp_path) if verify_checksum else None
             if verify_checksum and remote_sha and local_sha != remote_sha:
                 size = tmp_path.stat().st_size
@@ -993,8 +1012,9 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         ``warning`` field rather than silently treating the transfer as
         verified.
 
-        - **LXC**: ``pct pull`` to ``/tmp/`` on the Proxmox node, then
-          SFTP-streams it back to the staging dir, and cleans up.
+        - **LXC**: ``pct exec <vmid> -- head -c`` (cut at the size cap) to
+          ``/tmp/`` on the Proxmox node, then SFTP-streams it back to the
+          staging dir, and cleans up.
         - **VM**: SFTP-streams directly from the VM. Requires the VM to be
           SSH-reachable (see ``proxmox_upload_file`` for details).
         """

@@ -1,8 +1,8 @@
 """One-shot download links (``proxmox_download_link``).
 
 Mirror image of ``test_upload_links.py``: the fake SSH client serves "guest"
-files from memory, so the pull path (``pct pull`` + SFTP for a CT, SFTP for a
-VM), the size cap and the checksum run for real without a guest.
+files from memory, so the pull path (``pct exec .. head -c`` + SFTP for a CT,
+SFTP for a VM), the size cap and the checksum run for real without a guest.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from beaconmcp import audit, transfers  # noqa: E402
 from beaconmcp.proxmox import system  # noqa: E402
+from beaconmcp.ssh.client import SFTPTooLarge  # noqa: E402
 
 NODE = "pve1"
 CT = 201
@@ -72,7 +73,7 @@ class FakeSSH:
         self.guest_files: dict[str, bytes] = {SRC: PAYLOAD}
         self.vm_files: dict[str, bytes] = {SRC: PAYLOAD}
         self.node_files: dict[str, bytes] = {}
-        self.pulls = 0  # data movements: pct pull + SFTP out of a VM
+        self.pulls = 0  # data movements: copy out of a CT + SFTP out of a VM
         self.sftp_gets = 0
         self.commands: list[str] = []
         self.symlinks: dict[str, str] = {}  # guest path -> target path
@@ -80,6 +81,9 @@ class FakeSSH:
         self.lie_size: dict[str, int] = {}  # what a pre-flight stat claims
         self.staging_dir: Path | None = None
         self.peak_staged = 0  # most bytes ever on disk in the staging folder
+        self.peak_node = 0  # biggest copy ever written to the node's /tmp
+        self.peak_read = 0  # most bytes one SFTP read took out of its source
+        self.sftp_caps: list[int | None] = []  # max_bytes of every sftp_get
         self.sftp_delay = 0.0
 
     def resolve(self, host: str) -> str:
@@ -87,9 +91,21 @@ class FakeSSH:
             raise KeyError(host)
         return "192.0.2.30"
 
-    async def sftp_get(self, host: str, remote_path: str, local_path: str) -> None:
+    async def sftp_get(
+        self, host: str, remote_path: str, local_path: str, max_bytes: int | None = None,
+    ) -> None:
+        # Same contract as SSHClient.sftp_get: with max_bytes, the read stops
+        # one byte past the cap and raises, leaving the partial file behind.
         self.sftp_gets += 1
-        data = self.vm_files[remote_path] if host == str(VM) else self.node_files[remote_path]
+        self.sftp_caps.append(max_bytes)
+        files = self.vm_files if host == str(VM) else self.node_files
+        data = files[self.symlinks.get(remote_path, remote_path) if host == str(VM) else remote_path]
+        if max_bytes is not None and len(data) > max_bytes:
+            data = data[: max_bytes + 1]
+            self.peak_read = max(self.peak_read, len(data))
+            Path(local_path).write_bytes(data)
+            raise SFTPTooLarge(remote_path, max_bytes)
+        self.peak_read = max(self.peak_read, len(data))
         Path(local_path).write_bytes(data)
         if self.staging_dir is not None:
             on_disk = sum(f.stat().st_size for f in self.staging_dir.rglob("*") if f.is_file())
@@ -121,6 +137,16 @@ class FakeSSH:
             self.pulls += 1
             src = self.symlinks.get(argv[3], argv[3])
             self.node_files[argv[4]] = self.guest_files[src]
+            self.peak_node = max(self.peak_node, len(self.node_files[argv[4]]))
+            return {"exit_code": 0, "stdout": "", "stderr": ""}
+        if argv[:2] == ["pct", "exec"] and argv[4:6] == ["head", "-c"] and argv[-2] == ">":
+            # pct exec <vmid> -- head -c <n> -- <src> > <node file>
+            self.pulls += 1
+            src = self.symlinks.get(argv[8], argv[8])
+            if src not in self.guest_files:
+                return {"exit_code": 1, "stdout": "", "stderr": "head: cannot open"}
+            self.node_files[argv[-1]] = self.guest_files[src][: int(argv[6])]
+            self.peak_node = max(self.peak_node, len(self.node_files[argv[-1]]))
             return {"exit_code": 0, "stdout": "", "stderr": ""}
         if argv[0] == "stat" and host == NODE:  # a file the node itself holds
             return self._stat(self.node_files, argv)
@@ -803,12 +829,12 @@ async def test_cancelled_vm_mint_leaves_no_part_file(env) -> None:
     assert _staged(env) == []
 
 
-async def test_cancelled_pct_pull_leaves_nothing_on_the_node(env) -> None:
+async def test_cancelled_guest_copy_leaves_nothing_on_the_node(env) -> None:
     real = env.ssh.exec_command
 
     async def slow_pull(host: str, command: str, timeout: int = 60) -> dict[str, Any]:
         res = await real(host, command, timeout)
-        if command.startswith("pct pull"):
+        if " head -c " in command:
             await asyncio.sleep(3600)
         return res
 
@@ -930,6 +956,63 @@ async def test_a_vm_file_that_grew_is_refused_after_the_transfer(env) -> None:
     res = await _mint(env, vmid=VM)
     assert res["status"] == "error" and "transfers_max_mb" in res["error"]
     assert _staged(env) == []
+
+
+# A source swapped between the pre-flight `stat -L` and the copy (say, for a
+# symlink to /dev/zero) passes the size check. The copy itself must then stop
+# one byte past the cap instead of running until the pull timeout.
+CAP = 1024 * 1024  # make_env's transfers_max_mb=1
+ENDLESS = b"\0" * (3 * CAP)  # stands in for /dev/zero: far more than the cap
+
+
+async def test_a_ct_source_that_grows_after_the_stat_is_cut_at_the_cap(env) -> None:
+    env.ssh.guest_files[SRC] = ENDLESS
+    env.ssh.lie_size[SRC] = 10
+    res = await _mint(env)
+    assert res["status"] == "error" and "transfers_max_mb" in res["error"]
+    assert "grew past" in res["error"]
+    assert env.ssh.peak_node <= CAP + 1  # never more than the cap on the node
+    assert not any(c.startswith("pct pull") for c in env.ssh.commands)
+    assert env.ssh.node_files == {} and _staged(env) == []
+
+
+async def test_a_vm_source_that_grows_after_the_stat_is_cut_at_the_cap(env) -> None:
+    env.ssh.vm_files[SRC] = ENDLESS
+    env.ssh.lie_size[SRC] = 10
+    res = await _mint(env, vmid=VM)
+    assert res["status"] == "error" and "transfers_max_mb" in res["error"]
+    assert "grew past" in res["error"]
+    assert env.ssh.peak_read <= CAP + 1  # the SFTP read stopped at the cap
+    assert _staged(env) == []
+
+
+async def test_download_file_cuts_a_growing_source_at_the_cap_too(env) -> None:
+    env.ssh.guest_files[SRC] = ENDLESS
+    env.ssh.vm_files[SRC] = ENDLESS
+    env.ssh.lie_size[SRC] = 10
+    for vmid in (CT, VM):
+        res = await env.tools["proxmox_download_file"](node=NODE, vmid=vmid, source=SRC, dest="z.bin")
+        assert res["status"] == "error" and "grew past" in res["error"]
+        assert not (env.staging / "z.bin").exists()
+        assert not (env.staging / "z.bin.part").exists()
+    assert env.ssh.peak_node <= CAP + 1 and env.ssh.peak_read <= CAP + 1
+
+
+async def test_every_sftp_read_carries_the_cap(env) -> None:
+    for vmid in (CT, VM):
+        res = await _mint(env, vmid=vmid)
+        assert res["status"] == "success"
+    assert len(env.ssh.sftp_caps) == 2
+    assert all(cap is not None and cap <= CAP for cap in env.ssh.sftp_caps)
+
+
+async def test_the_guest_copy_is_byte_for_byte_and_at_most_cap_plus_one(env) -> None:
+    res = await _mint(env)
+    assert res["status"] == "success" and res["sha256"] == hashlib.sha256(PAYLOAD).hexdigest()
+    copy = next(c for c in env.ssh.commands if " head -c " in c)
+    argv = shlex.split(copy)
+    assert argv[:4] == ["pct", "exec", str(CT), "--"]
+    assert argv[4:9] == ["head", "-c", str(CAP + 1), "--", SRC]
 
 
 async def test_download_file_checks_the_size_after_the_transfer_too(env) -> None:

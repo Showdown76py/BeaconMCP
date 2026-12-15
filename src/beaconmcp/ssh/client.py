@@ -24,6 +24,20 @@ class SSHNotConfiguredError(Exception):
         )
 
 
+class SFTPTooLarge(Exception):
+    """An SFTP read went past its byte cap; the partial file is left in place."""
+
+    def __init__(self, path: str, limit: int) -> None:
+        super().__init__(f"{path!r} is larger than {limit} bytes")
+        self.path = path
+        self.limit = limit
+
+
+#: Read size for a capped SFTP copy. asyncssh splits a read this big into
+#: parallel requests, so the transfer stays close to ``sftp.get`` speed.
+_SFTP_CHUNK = 256 * 1024
+
+
 class SSHHostResolutionError(Exception):
     """Raised when a host identifier cannot be resolved to a declared SSH host."""
 
@@ -461,10 +475,30 @@ class SSHClient:
         async with self._use_connection(host) as conn, conn.start_sftp_client() as sftp:
             await sftp.put(local_path, remote_path)
 
-    async def sftp_get(self, host: str, remote_path: str, local_path: str) -> None:
-        """Stream ``remote_path`` from ``host`` into ``local_path`` via SFTP."""
+    async def sftp_get(
+        self, host: str, remote_path: str, local_path: str, max_bytes: int | None = None,
+    ) -> None:
+        """Stream ``remote_path`` from ``host`` into ``local_path`` via SFTP.
+
+        With ``max_bytes``, the copy reads in chunks and raises
+        :class:`SFTPTooLarge` as soon as the source turns out bigger than
+        that, without writing the excess. A size checked beforehand can be
+        stale by the time the copy runs (a file swapped for a symlink to
+        ``/dev/zero``), so the cap has to hold during the read. The partial
+        file is left for the caller, which already owns its cleanup.
+        """
         async with self._use_connection(host) as conn, conn.start_sftp_client() as sftp:
-            await sftp.get(remote_path, local_path)
+            if max_bytes is None:
+                await sftp.get(remote_path, local_path)
+                return
+            total = 0
+            async with sftp.open(remote_path, "rb") as src:
+                with open(local_path, "wb") as dst:
+                    while chunk := await src.read(_SFTP_CHUNK):
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise SFTPTooLarge(remote_path, max_bytes)
+                        dst.write(chunk)
 
     async def sftp_remove(self, host: str, remote_path: str) -> None:
         """Best-effort SFTP unlink, used to clean up staging files on a node."""
