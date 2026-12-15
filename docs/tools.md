@@ -100,7 +100,7 @@ which is the same snapshot as data. Nothing breaks; you just don't get the frame
 | `proxmox_read_file` | Read a file from a VM via the guest agent. |
 | `proxmox_write_file` | Write a file to a VM via the guest agent. |
 | `proxmox_upload_file` | Stream a file from the staging directory into a VM (SFTP) or CT (SFTP + `pct push`), up to `server.transfers_max_mb`. Verifies SHA-256 by default. |
-| `proxmox_download_file` | Stream a file out of a VM (SFTP) or CT (`pct pull` + SFTP) into the staging directory, same cap and checksum. |
+| `proxmox_download_file` | Stream a file out of a VM (SFTP) or CT (`pct exec` + `head -c`, then SFTP) into the staging directory, same cap and checksum. The copy itself stops at the cap. |
 | `proxmox_list_transfers` | List what's currently in the staging directory. |
 | `proxmox_upload_link` | Mint a one-shot HTTP link bound to a VM/CT path: `curl -T <file> <url>` writes the file into the guest (any bytes, up to `server.transfers_max_mb`). Pass `link_id` to read the outcome. See below. |
 | `proxmox_download_link` | Mint a one-shot HTTP link for a file inside a VM/CT: the server pulls it into staging (same cap and checksum as `proxmox_download_file`), then `curl -o <file> <url>` fetches it. Pass `link_id` to read the outcome. See below. |
@@ -140,9 +140,11 @@ proxmox_download_link(node="pve1", vmid=201, source="/root/shots/home.png")
 curl -sS -o home.png "https://beacon.example.com/transfers/download/<token>"
 ```
 
-The server first pulls the file into `server.transfers_dir` (`pct pull` for a CT, SFTP for a VM,
-SHA-256 checked unless `verify_checksum=false`), refusing a source over `server.transfers_max_mb`
-before any data moves, then mints the link. As for uploads, the token in the URL is the credential,
+The server first pulls the file into `server.transfers_dir` (`pct exec` + `head -c` for a CT, SFTP
+for a VM, SHA-256 checked unless `verify_checksum=false`), refusing a source over
+`server.transfers_max_mb` before any data moves, then mints the link. The copy itself also stops
+one byte past the cap, so a source that grows or is swapped (say, for a symlink to `/dev/zero`)
+after that check is refused without filling the node's `/tmp` or the staging directory. As for uploads, the token in the URL is the credential,
 so the route needs no bearer: anyone holding the URL can download the file until it is used or
 expires, so treat it like a password. Rules of the link:
 
