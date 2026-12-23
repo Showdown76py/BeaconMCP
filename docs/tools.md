@@ -142,9 +142,9 @@ curl -sS -o home.png "https://beacon.example.com/transfers/download/<token>"
 
 The server first pulls the file into `server.transfers_dir` (`pct exec` + `head -c` for a CT, SFTP
 for a VM, SHA-256 checked unless `verify_checksum=false`), refusing a source over
-`server.transfers_max_mb` before any data moves, then mints the link. The copy itself also stops
-one byte past the cap, so a source that grows or is swapped (say, for a symlink to `/dev/zero`)
-after that check is refused without filling the node's `/tmp` or the staging directory. As for uploads, the token in the URL is the credential,
+`server.transfers_max_mb` before any data moves, then mints the link. The guest checksum reads at most
+one byte past the remaining budget. The CT copy uses the same limit and creates an owner-only
+temporary file on the node. SFTP rejects excess data before writing it to staging. As for uploads, the token in the URL is the credential,
 so the route needs no bearer: anyone holding the URL can download the file until it is used or
 expires, so treat it like a password. Rules of the link:
 

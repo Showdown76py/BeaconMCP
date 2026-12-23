@@ -770,6 +770,14 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 ),
             }
 
+    def _download_checksum(source: str, max_bytes: int) -> str:
+        # report read errors outside the hash stream on shells without pipefail
+        script = (
+            'command -v sha256sum >/dev/null || exit 127; '
+            'exec 3>&1; { head -c "$1" -- "$2" || echo read-error >&3; } | sha256sum'
+        )
+        return shlex.join(["sh", "-c", script, "sh", str(max_bytes + 1), source])
+
     async def _pull_to_staging_unbounded(
         node: str, vmid: int, source: str, local_path: Path, verify_checksum: bool,
         budget: int | None = None,
@@ -833,9 +841,11 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             if verify_checksum:
                 sum_res = await ssh_client.exec_command(
                     node,
-                    f"pct exec {vmid} -- sha256sum {shlex.quote(source)}",
+                    f"pct exec {vmid} -- {_download_checksum(source, max_bytes)}",
                     timeout=300,
                 )
+                if (sum_res.get("stdout") or "").startswith("read-error"):
+                    return {"status": "error", "error": f"Could not read {source!r} for checksum."}
                 if sum_res.get("exit_code") == 0 and sum_res.get("stdout"):
                     remote_sha = sum_res["stdout"].split()[0]
             node_tmp = f"/tmp/beaconmcp-download-{uuid.uuid4().hex[:12]}"
@@ -850,7 +860,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 # would stream into the node's /tmp until the timeout.
                 pull_res = await ssh_client.exec_command(
                     node,
-                    f"pct exec {vmid} -- head -c {max_bytes + 1} -- {shlex.quote(source)}"
+                    f"umask 077 && set -C && pct exec {vmid} -- head -c {max_bytes + 1} -- {shlex.quote(source)}"
                     f" > {shlex.quote(node_tmp)}",
                     timeout=600,
                 )
@@ -938,8 +948,10 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         remote_sha = None
         if verify_checksum:
             sum_res = await ssh_client.exec_command(
-                str(vmid), f"sha256sum {shlex.quote(source)}", timeout=300,
+                str(vmid), _download_checksum(source, max_bytes), timeout=300,
             )
+            if (sum_res.get("stdout") or "").startswith("read-error"):
+                return {"status": "error", "error": f"Could not read {source!r} for checksum."}
             if sum_res.get("exit_code") == 0 and sum_res.get("stdout"):
                 remote_sha = sum_res["stdout"].split()[0]
         # Stream into a sibling .part file and rename on success so an

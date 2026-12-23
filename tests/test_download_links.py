@@ -13,6 +13,8 @@ import logging
 import json
 import os
 import shlex
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -133,6 +135,8 @@ class FakeSSH:
     async def exec_command(self, host: str, command: str, timeout: int = 60) -> dict[str, Any]:
         argv = shlex.split(command)
         self.commands.append(command)
+        if argv[:6] == ["umask", "077", "&&", "set", "-C", "&&"]:
+            argv = argv[6:]
         if argv[:2] == ["pct", "pull"]:
             self.pulls += 1
             src = self.symlinks.get(argv[3], argv[3])
@@ -158,9 +162,9 @@ class FakeSSH:
             return {"exit_code": 1, "stderr": f"unexpected command: {command}"}
         if rest[0] == "stat":
             return self._stat(files, rest)
-        if rest[0] == "sha256sum":
-            data = files[self.symlinks.get(rest[1], rest[1])]
-            return {"exit_code": 0, "stdout": f"{hashlib.sha256(data).hexdigest()}  {rest[1]}\n"}
+        if rest[:2] == ["sh", "-c"]:
+            data = files[self.symlinks.get(rest[-1], rest[-1])][: int(rest[-2])]
+            return {"exit_code": 0, "stdout": f"{hashlib.sha256(data).hexdigest()}  -\n"}
         return {"exit_code": 1, "stderr": f"unexpected command: {command}"}
 
 
@@ -834,7 +838,7 @@ async def test_cancelled_guest_copy_leaves_nothing_on_the_node(env) -> None:
 
     async def slow_pull(host: str, command: str, timeout: int = 60) -> dict[str, Any]:
         res = await real(host, command, timeout)
-        if " head -c " in command:
+        if " -- head -c " in command:
             await asyncio.sleep(3600)
         return res
 
@@ -1009,8 +1013,9 @@ async def test_every_sftp_read_carries_the_cap(env) -> None:
 async def test_the_guest_copy_is_byte_for_byte_and_at_most_cap_plus_one(env) -> None:
     res = await _mint(env)
     assert res["status"] == "success" and res["sha256"] == hashlib.sha256(PAYLOAD).hexdigest()
-    copy = next(c for c in env.ssh.commands if " head -c " in c)
-    argv = shlex.split(copy)
+    copy = next(c for c in env.ssh.commands if " -- head -c " in c)
+    assert copy.startswith("umask 077 && set -C && ")
+    argv = shlex.split(copy)[6:]
     assert argv[:4] == ["pct", "exec", str(CT), "--"]
     assert argv[4:9] == ["head", "-c", str(CAP + 1), "--", SRC]
 
@@ -1055,3 +1060,35 @@ async def test_download_file_still_works_after_the_refactor(env) -> None:
     assert (env.staging / "shot-copy.png").read_bytes() == PAYLOAD
     assert res["sha256"] == hashlib.sha256(PAYLOAD).hexdigest()
     assert res["checksum_verified"] is True
+
+
+@pytest.mark.parametrize("vmid", [CT, VM])
+async def test_bounded_guest_checksum(env, vmid, tmp_path):
+    if not shutil.which("sha256sum"):
+        pytest.skip("requires sha256sum")
+    res = await _mint(env, vmid=vmid)
+    assert res["checksum_verified"]
+    argv = shlex.split(next(c for c in env.ssh.commands if "sha256sum" in c))
+    if vmid == CT:
+        assert argv[:4] == ["pct", "exec", str(CT), "--"]
+        argv = argv[4:]
+    assert argv[-2:] == [str(CAP + 1), SRC]
+    path = tmp_path / "source ' $x"
+    path.write_bytes(b"x" * (CAP + 2))
+    argv[-1] = str(path)
+    digest = subprocess.check_output(argv, timeout=5).split()[0]
+    assert digest.decode() == hashlib.sha256(b"x" * (CAP + 1)).hexdigest()
+    path.unlink()
+    assert subprocess.check_output(argv, timeout=5).startswith(b"read-error")
+
+
+async def test_node_copy_is_private_even_with_permissive_umask(env, tmp_path):
+    await _mint(env)
+    copy = next(c for c in env.ssh.commands if " -- head -c " in c)
+    target = tmp_path / "copy"
+    command = copy.rsplit(" > ", 1)[0] + " > " + shlex.quote(str(target))
+    script = "umask 000; pct() { printf data; }; " + command
+    subprocess.run(["sh", "-c", script], check=True)
+    assert target.read_bytes() == b"data"
+    assert target.stat().st_mode & 0o777 == 0o600
+    assert subprocess.run(["sh", "-c", script]).returncode != 0
