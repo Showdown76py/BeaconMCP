@@ -10,3 +10,12 @@ build/
 .beaconmcp-update.json
 .venv/
 venv/
+
+# Local configuration and state, including wizard backups.
+beaconmcp.yaml
+beaconmcp.yaml.bak.*
+clients.json
+clients.json.tmp
+tokens.db*
+dashboard.db*
+audit.log*

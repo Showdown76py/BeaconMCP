@@ -13,7 +13,7 @@ from __future__ import annotations
 import os
 
 
-def is_enabled() -> bool:
+def is_enabled(configured: bool = True) -> bool:
     """Return True if the dashboard should be mounted at all.
 
     Controlled by ``BEACONMCP_DASHBOARD_ENABLED`` (default on). The Gemini
@@ -21,8 +21,11 @@ def is_enabled() -> bool:
     ``/app/tokens`` are meaningful, and ``/app/chat`` redirects to
     tokens.
     """
-    flag = os.environ.get("BEACONMCP_DASHBOARD_ENABLED", "true").strip().lower()
-    return flag not in ("0", "false", "no", "off")
+    flag = os.environ.get("BEACONMCP_DASHBOARD_ENABLED", "").strip().lower()
+    if not flag:
+        return configured
+    from ..config import _bool
+    return _bool(flag, "BEACONMCP_DASHBOARD_ENABLED")
 
 
 def has_chat() -> bool:

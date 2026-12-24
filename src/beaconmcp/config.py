@@ -15,6 +15,7 @@ the old ``PVE*_``, ``ILO_``, and ``SSH_`` variables and emits a
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import sys
@@ -368,6 +369,37 @@ class Config:
         return None
 
     @classmethod
+    def resolve_clients_file(cls, override: Path | None = None,
+                             config: Config | None = None) -> Path:
+        """Resolve the same client store for CLI and HTTP, without requiring
+        unrelated infrastructure secrets when managing identities offline."""
+        if override is not None:
+            return override.expanduser()
+        env = os.environ.get("BEACONMCP_CLIENTS_FILE")
+        if env:
+            return Path(env).expanduser()
+        if config is not None:
+            return config.server.clients_file.expanduser()
+        path = cls._resolve_config_path(None)
+        if path is not None:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            if not isinstance(raw, dict):
+                raise ConfigError("Expected configuration and server mappings")
+            server = raw.get("server")
+            if server is None:
+                server = {}
+            if not isinstance(server, dict):
+                raise ConfigError("Expected configuration and server mappings")
+            value = server.get("clients_file", ServerConfig().clients_file)
+            value = _resolve_env_refs(value, path=path, _crumbs=("server", "clients_file"))
+            return Path(value).expanduser()
+        return ServerConfig().clients_file
+
+    @property
+    def ssh_available(self) -> bool:
+        return bool(self.features.ssh_enabled and self.ssh and self.ssh.hosts)
+
+    @classmethod
     def _from_yaml(cls, path: Path) -> Config:
         with open(path) as f:
             raw = yaml.safe_load(f) or {}
@@ -461,6 +493,9 @@ class Config:
             for n in nodes_raw
         ]
 
+        if len({node.name for node in pve_nodes}) != len(pve_nodes):
+            raise ConfigError("duplicate Proxmox node name")
+
         bmc_raw = (raw.get("bmc") or {}).get("devices") or []
         bmc_devices: list[BMCDevice] = []
         seen_ids: set[str] = set()
@@ -481,7 +516,7 @@ class Config:
                     # YAML, so `verify_tls: true` silently did nothing and
                     # every Redfish call went out with certificate
                     # verification disabled. Parse it for real.
-                    verify_tls=_bool(d.get("verify_tls", False)),
+                    verify_tls=_bool(d.get("verify_tls", False), f"bmc.devices[{device_id}].verify_tls"),
                 )
             )
 
@@ -525,7 +560,7 @@ class Config:
                     key_file=d_key_file,
                 )
 
-            inherit_flag = _bool(ssh_raw.get("inherit_proxmox_nodes", False))
+            inherit_flag = _bool(ssh_raw.get("inherit_proxmox_nodes", False), "ssh.inherit_proxmox_nodes")
             if inherit_flag and defaults is None:
                 raise ConfigError(
                     "ssh.inherit_proxmox_nodes: requires 'ssh.defaults:' with "
@@ -583,7 +618,7 @@ class Config:
                         known_hosts=h.get("known_hosts") or None,
                         strict_host_key_checking=(
                             None if host_strict_raw is None
-                            else _bool(host_strict_raw)
+                            else _bool(host_strict_raw, f"ssh.hosts[{host_name}].strict_host_key_checking")
                         ),
                     )
                 )
@@ -618,7 +653,7 @@ class Config:
                 known_hosts=ssh_raw.get("known_hosts") or None,
                 strict_host_key_checking=(
                     None if ssh_raw.get("strict_host_key_checking") is None
-                    else _bool(ssh_raw["strict_host_key_checking"])
+                    else _bool(ssh_raw["strict_host_key_checking"], "ssh.strict_host_key_checking")
                 ),
             )
 
@@ -626,15 +661,15 @@ class Config:
         server = ServerConfig(
             host=srv_raw.get("host", "0.0.0.0"),
             port=int(srv_raw.get("port", 8420)),
-            allowed_hosts=list(srv_raw.get("allowed_hosts") or []),
-            allowed_origins=list(srv_raw.get("allowed_origins") or []),
+            allowed_hosts=_str_list(srv_raw.get("allowed_hosts"), "server.allowed_hosts"),
+            allowed_origins=_str_list(srv_raw.get("allowed_origins"), "server.allowed_origins"),
             trusted_proxies=_parse_trusted_proxies(srv_raw.get("trusted_proxies")),
             clients_file=Path(
                 srv_raw.get("clients_file", "/opt/beaconmcp/clients.json")
             ),
             session_key=srv_raw.get("session_key"),
             allow_dynamic_registration=_bool(
-                srv_raw.get("allow_dynamic_registration", False)
+                srv_raw.get("allow_dynamic_registration", False), "server.allow_dynamic_registration"
             ),
             transfers_dir=Path(
                 os.path.expanduser(
@@ -667,9 +702,15 @@ class Config:
                 if isinstance(srv_raw.get("confirm_tools"), list)
                 else None
             ),
-            confirm_strict=bool(srv_raw.get("confirm_strict", False)),
+            confirm_strict=_bool(srv_raw.get("confirm_strict", False), "server.confirm_strict"),
             oidc=_parse_oidc(srv_raw.get("oidc")),
         )
+        if not 1 <= server.port <= 65535:
+            raise ConfigError("server.port must be between 1 and 65535")
+        if server.transfers_max_mb <= 0:
+            raise ConfigError("server.transfers_max_mb must be positive")
+        if srv_raw.get("confirm_tools") is not None and not isinstance(srv_raw["confirm_tools"], list):
+            raise ConfigError("server.confirm_tools must be a list")
         server.auth_mode = _parse_auth_mode(srv_raw.get("auth_mode"), server.oidc)
         if server.named_token_ttl is not None and server.named_token_ttl < 0:
             raise ConfigError(
@@ -689,13 +730,16 @@ class Config:
         dash_raw = feat_raw.get("dashboard") or {}
         limits_raw = dash_raw.get("limits") or {}
         dashboard = DashboardConfig(
-            enabled=_bool(dash_raw.get("enabled", True)),
+            enabled=_bool(dash_raw.get("enabled", True), "features.dashboard.enabled"),
             gemini_api_key=dash_raw.get("gemini_api_key") or "",
             limit_5h_usd=float(limits_raw.get("per_5h_usd", 2.0)),
             limit_week_usd=float(limits_raw.get("per_week_usd", 10.0)),
             public_url=dash_raw.get("public_url"),
             mcp_mode=(dash_raw.get("mcp_mode") or "local").strip().lower(),
         )
+        if any(not math.isfinite(value) or value < 0 for value in
+               (dashboard.limit_5h_usd, dashboard.limit_week_usd)):
+            raise ConfigError("dashboard budget limits must be finite and non-negative")
         updates_raw = feat_raw.get("updates") or {}
         update_channel = str(updates_raw.get("channel") or "branch").strip().lower()
         if update_channel not in UPDATE_CHANNELS:
@@ -705,12 +749,12 @@ class Config:
             )
         features = FeaturesConfig(
             dashboard=dashboard,
-            ssh_enabled=_bool((feat_raw.get("ssh") or {}).get("enabled", True)),
+            ssh_enabled=_bool((feat_raw.get("ssh") or {}).get("enabled", True), "features.ssh.enabled"),
             updates=UpdatesConfig(
-                enabled=_bool(updates_raw.get("enabled", True)),
-                allow_self_update=_bool(updates_raw.get("allow_self_update", True)),
+                enabled=_bool(updates_raw.get("enabled", True), "features.updates.enabled"),
+                allow_self_update=_bool(updates_raw.get("allow_self_update", True), "features.updates.allow_self_update"),
                 channel=update_channel,
-                require_signed=_bool(updates_raw.get("require_signed", False)),
+                require_signed=_bool(updates_raw.get("require_signed", False), "features.updates.require_signed"),
             ),
         )
 
@@ -718,7 +762,7 @@ class Config:
 
         # Require at least one capability to be configured. An empty server
         # would only expose security_end_session, which is useless in isolation.
-        if not pve_nodes and not bmc_devices and not (ssh and ssh.hosts):
+        if not pve_nodes and not bmc_devices and not (features.ssh_enabled and ssh and ssh.hosts):
             raise ConfigError(
                 "at least one capability must be configured: add entries "
                 "under 'proxmox.nodes:', 'ssh.hosts:', or 'bmc.devices:' "
@@ -736,6 +780,8 @@ class Config:
         # load-time error instead of a runtime BMCTunnelError at first use.
         ssh_host_names = {h.name for h in ssh.hosts} if ssh else set()
         for d in bmc_devices:
+            if d.jump_host and not features.ssh_enabled:
+                raise ConfigError("BMC jump_host requires features.ssh.enabled")
             if d.jump_host and d.jump_host not in ssh_host_names:
                 raise ConfigError(
                     f"bmc.devices[{d.id}].jump_host={d.jump_host!r} does not "
@@ -1102,7 +1148,7 @@ def _parse_oidc(raw: Any) -> OidcConfig:
         return OidcConfig()
     if not isinstance(raw, dict):
         raise ConfigError("server.oidc: expected a mapping.")
-    if not _bool(raw.get("enabled", False)):
+    if not _bool(raw.get("enabled", False), "server.oidc.enabled"):
         return OidcConfig()
 
     ctx = "server.oidc"
@@ -1172,15 +1218,25 @@ def _parse_oidc(raw: Any) -> OidcConfig:
         redirect_uri=redirect_uri,
         token_auth_method=method,
         groups_claim=str(raw.get("groups_claim") or "groups").strip() or "groups",
-        require_email_verified=_bool(raw.get("require_email_verified", True)),
+        require_email_verified=_bool(raw.get("require_email_verified", True), "server.oidc.require_email_verified"),
         allow=rules,
     )
 
 
-def _bool(value: Any) -> bool:
+def _bool(value: Any, key: str = "boolean") -> bool:
+    # The old loader treated an explicitly empty YAML scalar as false.
+    # Missing keys still get their configured defaults at each call site.
+    # In particular, do not newly enable self-update or SSH for an empty key.
+    if value is None:
+        return False
     if isinstance(value, bool):
         return value
-    return str(value).strip().lower() in ("1", "true", "yes", "on")
+    normalized = str(value).strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"{key}: expected an explicit boolean value")
 
 
 _TRUE_STRINGS = ("1", "true", "yes", "on")

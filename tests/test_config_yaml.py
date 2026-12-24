@@ -786,3 +786,83 @@ def test_confirm_strict_default_and_override(tmp_path: Path) -> None:
         tmp_path / "b.yaml", base + "server:\n  confirm_strict: true\n",
     ))
     assert cfg.server.confirm_strict is True
+
+
+def test_clients_file_resolution_without_infrastructure_secrets(tmp_path, monkeypatch):
+    cfg = _write(tmp_path / "beaconmcp.yaml", """
+        server:
+          clients_file: ${CLIENT_STORE}
+        proxmox:
+          nodes:
+            - token_secret: ${UNSET_INFRA_SECRET}
+    """)
+    monkeypatch.setenv("BEACONMCP_CONFIG", str(cfg))
+    monkeypatch.setenv("CLIENT_STORE", str(tmp_path / "yaml.json"))
+    monkeypatch.delenv("BEACONMCP_CLIENTS_FILE", raising=False)
+    assert Config.resolve_clients_file() == tmp_path / "yaml.json"
+    monkeypatch.setenv("BEACONMCP_CLIENTS_FILE", str(tmp_path / "env.json"))
+    assert Config.resolve_clients_file() == tmp_path / "env.json"
+    assert Config.resolve_clients_file(tmp_path / "explicit.json") == tmp_path / "explicit.json"
+
+
+def test_feature_values_and_strict_boolean(monkeypatch):
+    monkeypatch.delenv("BEACONMCP_DASHBOARD_ENABLED", raising=False)
+    from beaconmcp.dashboard import is_enabled
+    assert is_enabled(False) is False
+    from beaconmcp.config import _bool
+    assert _bool("false") is False
+    with pytest.raises(ConfigError):
+        _bool("typo")
+
+
+def test_null_boolean_fields_keep_legacy_false_without_enabling_features(tmp_path):
+    cfg = Config.load(config_path=_write(tmp_path / "null.yaml", """
+        server:
+          confirm_strict:
+        proxmox:
+          nodes:
+            - name: node
+              host: node.example.invalid
+              token_id: fixture
+              token_secret: fixture
+        features:
+          dashboard:
+            enabled:
+          ssh:
+            enabled:
+          updates:
+            enabled:
+            allow_self_update:
+    """))
+    assert cfg.server.confirm_strict is False
+    assert cfg.features.dashboard.enabled is False
+    assert cfg.features.ssh_enabled is False
+    assert cfg.features.updates.enabled is False
+    assert cfg.features.updates.allow_self_update is False
+
+
+def test_malformed_boolean_names_offending_key(tmp_path):
+    with pytest.raises(ConfigError, match=r"features\.updates\.allow_self_update"):
+        Config.load(config_path=_write(tmp_path / "invalid.yaml", """
+            proxmox:
+              nodes:
+                - name: node
+                  host: node.example.invalid
+                  token_id: fixture
+                  token_secret: fixture
+            features:
+              updates:
+                allow_self_update: maybe
+        """))
+
+
+def test_empty_server_mapping_resolves_default_store(tmp_path, monkeypatch):
+    from beaconmcp.config import ServerConfig
+
+    path = _write(tmp_path / "empty.yaml", "server:\n")
+    monkeypatch.setenv("BEACONMCP_CONFIG", str(path))
+    monkeypatch.delenv("BEACONMCP_CLIENTS_FILE", raising=False)
+    assert Config.resolve_clients_file() == ServerConfig().clients_file
+    path.write_text("server: false\n")
+    with pytest.raises(ConfigError, match="server mappings"):
+        Config.resolve_clients_file()
