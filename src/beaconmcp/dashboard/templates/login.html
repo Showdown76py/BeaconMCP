@@ -16,6 +16,8 @@
       {% if banner %}
       <div class="banner banner-{{ banner_kind|default('error') }}" role="alert">{{ banner }}</div>
       {% endif %}
+      {# Retain the built-in mode anchor; SSO-only never renders the credentials form. #}
+      <div id="builtin-login"{% if not builtin_login %} hidden{% endif %}>
       {% if builtin_login %}
       <ol class="auth-progress" id="auth-progress" aria-label="Sign-in steps" hidden>
         <li aria-current="step">Credentials</li>
@@ -97,6 +99,7 @@
         </section>
       </form>
       {% endif %}
+      </div>
 
       {% if sso_label %}
       <section id="sso-block">
