@@ -367,7 +367,7 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
             "compress": compress,
         }
         if notes:
-            params["notes"] = notes
+            params["notes-template"] = notes
 
         result = client.post(node, f"nodes/{node}/vzdump", **params)
         if isinstance(result, dict) and "error" in result:
@@ -429,10 +429,14 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
 
         params = {
             "vmid": vmid,
-            "archive": archive,
             "force": 1 if force else 0,
             "storage": storage,
         }
+
+        if guest_type == "lxc":
+            params.update(ostemplate=archive, restore=1)
+        else:
+            params["archive"] = archive
 
         result = client.post(node, endpoint, **params)
         if isinstance(result, dict) and "error" in result:

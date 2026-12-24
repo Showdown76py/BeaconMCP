@@ -48,9 +48,10 @@ class RedfishBackend(BMCClient):
         if "error" in res:
             return None
         members = res.get("Members", [])
-        if not members:
+        if not isinstance(members, list) or len(members) != 1 or res.get("Members@odata.nextLink"):
             return None
-        return members[0].get("@odata.id")
+        member = members[0]
+        return member.get("@odata.id") if isinstance(member, dict) else None
 
     async def server_info(self) -> dict[str, Any]:
         system_path = await self._get_system_path()
@@ -128,7 +129,8 @@ class RedfishBackend(BMCClient):
         if "error" in res:
             return res
             
-        return {"power_state": res.get("PowerState", "Unknown").lower()}
+        return {"power_state": res.get("PowerState", "Unknown").lower(),
+                "power_status": res.get("PowerState", "Unknown").lower()}
 
     async def _send_power_action(self, reset_type: str) -> dict[str, Any]:
         system_path = await self._get_system_path()

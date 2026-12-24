@@ -97,13 +97,12 @@ def test_known_classifications() -> None:
     for name in ("ssh_run", "proxmox_run", "proxmox_write_file", "proxmox_upload_file",
                  "proxmox_upload_link", "proxmox_download_link", "proxmox_vm_create",
                  "vm_bulk_action",
-                 "proxmox_vm_stop"):
+                 "proxmox_vm_stop", "proxmox_backup_create"):
         assert T[name].read_only_hint is False and T[name].destructive_hint is True, name
     # Modes: reads without `updates` but writes with it, so not read-only.
     assert T["proxmox_vm_config"].read_only_hint is False
     # Pure additions are not destructive.
-    for name in ("proxmox_snapshot_create", "proxmox_vm_clone", "proxmox_vm_start",
-                 "proxmox_backup_create"):
+    for name in ("proxmox_snapshot_create", "proxmox_vm_clone", "proxmox_vm_start"):
         assert T[name].destructive_hint is False, name
     # Ending a session changes state, so it is not read-only.
     assert T["security_end_session"].read_only_hint is False

@@ -82,7 +82,7 @@ TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
     "proxmox_snapshot_create": _write(destructive=False, idempotent=False),
     "proxmox_snapshot_rollback": _write(destructive=True, idempotent=False),
     "proxmox_snapshot_delete": _write(destructive=True, idempotent=True),
-    "proxmox_backup_create": _write(destructive=False, idempotent=False),
+    "proxmox_backup_create": _write(destructive=True, idempotent=False),
     "proxmox_backup_restore": _write(destructive=True, idempotent=False),
     # Commands and files
     # Changes nothing, but reads any file in a guest (keys, /etc/shadow) and
@@ -104,7 +104,7 @@ TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
     "proxmox_delete_transfer": _write(destructive=True, idempotent=True),
     # Hardware
     "bmc_power_on": _write(destructive=False, idempotent=True),
-    "bmc_power_off": _write(destructive=True, idempotent=True),
+    "bmc_power_off": _write(destructive=True, idempotent=False),
     "bmc_power_reset": _write(destructive=True, idempotent=False),
     # Server itself
     "security_end_session": _write(destructive=True, idempotent=True),

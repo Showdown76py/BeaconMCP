@@ -19,7 +19,7 @@ tools below exist for when you already know what you're looking at.
 | `cluster_overview` | Nodes, VMs and (optionally) storage in a single call. Replaces `proxmox_list_nodes` + `proxmox_list_vms` + `proxmox_storage_status`. `fields=[...]` trims each entry to the keys you need. |
 | `cluster_health` | Metrics, BMC health and recent errors for one node or all of them. BMC data is attached only for nodes that have a device declared with `jump_host: <node>`. |
 | `vm_find` | Find VMs and containers by name, glob (`web-*`) or substring. Returns a compact hit list. |
-| `vm_bulk_action` | `start` / `stop` / `restart` across many VMIDs in parallel, returning per-VM UPIDs or errors. Capped at 50 per call. |
+| `vm_bulk_action` | `start` / `stop` / `restart` across many VMIDs in parallel, returning per-VM UPIDs or errors. Capped at 50 per call. Requires complete inventory and a unique guest match; stop is graceful unless force is true, restart is graceful. |
 
 ## Proxmox — monitoring (6)
 

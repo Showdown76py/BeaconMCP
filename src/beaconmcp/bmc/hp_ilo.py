@@ -9,6 +9,7 @@ otherwise the iLO is contacted directly on port 443.
 from __future__ import annotations
 
 import asyncio
+import ssl
 from typing import Any
 
 import asyncssh
@@ -17,6 +18,17 @@ import hpilo
 from ..config import BMCDevice, Config
 from ..ssh.client import _connect_to_host, host_key_policy
 from .base import BMCTunnelError
+
+
+class _VerifiedTunnelContext:
+    """Verify the configured iLO identity, not the local tunnel address."""
+
+    def __init__(self, hostname: str) -> None:
+        self._hostname = hostname
+        self._context = ssl.create_default_context()
+
+    def wrap_socket(self, sock: Any, *, server_hostname: str) -> ssl.SSLSocket:
+        return self._context.wrap_socket(sock, server_hostname=self._hostname)
 
 
 class HPILOBackend:
@@ -32,6 +44,7 @@ class HPILOBackend:
         self._tunnel: asyncssh.SSHClientConnection | None = None
         self._tunnel_listener: Any = None
         self._tunnel_local_port: int | None = None
+        self._power_lock = asyncio.Lock()
 
     async def _resolve_endpoint(self) -> tuple[str, int]:
         """Return the (host, port) python-hpilo should talk to.
@@ -100,7 +113,11 @@ class HPILOBackend:
                 port=port,
                 login=self._device.user,
                 password=self._device.password,
-                ssl_context=None,
+                ssl_context=(
+                    _VerifiedTunnelContext(self._device.host)
+                    if self._device.verify_tls and self._device.jump_host
+                    else ssl.create_default_context() if self._device.verify_tls else None
+                ),
             )
             return getattr(ilo, method)(**kwargs)
 
@@ -137,8 +154,9 @@ class HPILOBackend:
 
     async def power_on(self) -> dict[str, Any]:
         try:
-            await self._call("set_host_power", host_power=True)
-            return {"action": "power_on", "result": "success"}
+            async with self._power_lock:
+                await self._call("set_host_power", host_power=True)
+                return {"action": "power_on", "result": "success"}
         except BMCTunnelError:
             raise
         except Exception as exc:
@@ -146,11 +164,17 @@ class HPILOBackend:
 
     async def power_off(self, force: bool = False) -> dict[str, Any]:
         try:
-            if force:
-                await self._call("set_host_power", host_power=False)
-            else:
-                await self._call("press_pwr_btn")
-            return {"action": "power_off", "force": force, "result": "success"}
+            async with self._power_lock:
+                state = str(await self._call("get_host_power_status")).strip().upper()
+                if state == "OFF":
+                    return {"action": "power_off", "force": force, "result": "already_off"}
+                if state != "ON":
+                    return {"error": "Cannot establish current iLO power state; no action taken."}
+                if force:
+                    await self._call("set_host_power", host_power=False)
+                else:
+                    await self._call("press_pwr_btn")
+                return {"action": "power_off", "force": force, "result": "requested"}
         except BMCTunnelError:
             raise
         except Exception as exc:
@@ -158,8 +182,9 @@ class HPILOBackend:
 
     async def power_reset(self) -> dict[str, Any]:
         try:
-            await self._call("reset_server")
-            return {"action": "power_reset", "result": "success"}
+            async with self._power_lock:
+                await self._call("reset_server")
+                return {"action": "power_reset", "result": "success"}
         except BMCTunnelError:
             raise
         except Exception as exc:
