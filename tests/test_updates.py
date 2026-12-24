@@ -1061,7 +1061,7 @@ def _exe(path: Path, body: str) -> Path:
 
 def _run_watchdog(
     tmp_path, checkout, from_sha, to_sha, probe_body, *, settle="0", show_body="echo MainPID=1; echo NRestarts=0\n",
-    restart_body="exit 0\n",
+    restart_body="exit 0\n", pip_body="exit 0\n",
 ):
     """Run _WATCHDOG_SCRIPT with fake systemctl, pip and health probe.
 
@@ -1079,7 +1079,8 @@ def _run_watchdog(
     pip = _exe(
         bindir / "fake-pip",
         f'echo "pip $* (in $(pwd))" >> {log}\n'
-        f'echo "$PIP_CONSTRAINT $PIP_BUILD_CONSTRAINT" >> {tmp_path / "pip-env.log"}\n',
+        f'echo "$PIP_CONSTRAINT $PIP_BUILD_CONSTRAINT" >> {tmp_path / "pip-env.log"}\n'
+        + pip_body,
     )
     # Stands in for "$py -c <probe> <url>": healthy or not, by exit code.
     probe = _exe(bindir / "fake-python", probe_body)
@@ -1104,7 +1105,11 @@ def test_watchdog_keeps_a_healthy_update(tmp_path, checkout, upstream):
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert calls.splitlines() == ["systemctl restart beaconmcp"]
-    assert status["outcome"] == "healthy_revision_unverified" and status["to"] == to_sha
+    assert status["outcome"] == "healthy" and status["to"] == to_sha
+    assert status["revision_verified"] is False
+    assert status["initial_restart_succeeded"] is True
+    assert status["service_healthy"] is True
+    assert status["rollback_dependencies_restored"] is None
     assert _head(checkout) == to_sha
 
 
@@ -1127,7 +1132,10 @@ def test_watchdog_rolls_back_an_update_that_never_answers(tmp_path, checkout, up
         f"pip install -e . -c constraints.txt (in {checkout})",
         "systemctl restart beaconmcp",
     ]
-    assert status["outcome"] == "rolled_back_revision_unverified"
+    assert status["outcome"] == "rolled_back"
+    assert status["revision_verified"] is False
+    assert status["rollback_dependencies_restored"] is True
+    assert status["service_healthy"] is True
     assert "rolling back" in proc.stdout
 
 
@@ -1164,11 +1172,12 @@ def test_watchdog_does_not_undo_a_newer_update(tmp_path, checkout, upstream):
     _run("git", "pull", "--ff-only", cwd=checkout)
     newer = _head(checkout)
 
-    proc, _, status = _run_watchdog(tmp_path, checkout, from_sha, to_sha, "exit 1\n")
+    proc, calls, status = _run_watchdog(tmp_path, checkout, from_sha, to_sha, "exit 1\n")
 
     assert proc.returncode == 1
     assert _head(checkout) == newer
     assert status["outcome"] == "superseded"
+    assert not calls
 
 
 def test_watchdog_script_survives_systemd_expansion():
@@ -1197,7 +1206,7 @@ def test_watchdog_rolls_back_a_crash_loop_that_answers_between_restarts(
     )
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert status["outcome"] == "rolled_back_revision_unverified"
+    assert status["outcome"] == "rolled_back"
     assert _head(checkout) == from_sha
 
 
@@ -1608,18 +1617,105 @@ def test_watchdog_preserves_new_tracked_edits(tmp_path, checkout, upstream):
     assert "pip install" not in calls
 
 
-def test_watchdog_failed_restart_is_not_healthy(tmp_path, checkout, upstream):
+def test_watchdog_failed_restart_recovers_old_checkout(tmp_path, checkout, upstream):
     before = _head(checkout)
     _advance(upstream, "updated")
     _run("git", "pull", "--ff-only", cwd=checkout)
     after = _head(checkout)
     proc, calls, status = _run_watchdog(
-        tmp_path, checkout, before, after, "exit 0\n", restart_body="exit 1\n",
+        tmp_path, checkout, before, after, "exit 0\n",
+        restart_body=f'[ "$(git -C {checkout} rev-parse HEAD)" = "{before}" ]\n',
     )
     assert proc.returncode != 0
-    assert status["outcome"] == "restart_failed"
+    assert status["outcome"] == "rolled_back"
+    assert status["initial_restart_succeeded"] is False
+    assert status["rollback_dependencies_restored"] is True
+    assert status["revision_verified"] is False
+    assert _head(checkout) == before
+    assert calls.splitlines() == [
+        "systemctl restart beaconmcp",
+        f"pip install -e . (in {checkout})",
+        "systemctl restart beaconmcp",
+    ]
+
+
+def test_watchdog_preserves_unrelated_unstaged_edits_and_restarts(tmp_path, checkout, upstream):
+    before = _head(checkout)
+    _advance(upstream, "updated", {"pyproject.toml": "[project]\nname = 'updated'\n"})
+    _run("git", "pull", "--ff-only", cwd=checkout)
+    after = _head(checkout)
+    local_file = checkout / "beaconmcp.yaml.example"
+    local_file.write_text("operator edit")
+    probe = f'[ "$(git -C {checkout} rev-parse HEAD)" = "{before}" ]\n'
+    proc, calls, status = _run_watchdog(tmp_path, checkout, before, after, probe)
+    assert proc.returncode != 0
+    assert status["outcome"] == "rolled_back"
+    assert _head(checkout) == before
+    assert local_file.read_text() == "operator edit"
+    assert calls.count("systemctl restart beaconmcp") == 2
+
+
+def test_watchdog_preserves_staged_edits_even_when_worktree_reverted(tmp_path, checkout, upstream):
+    before = _head(checkout)
+    _advance(upstream, "updated", {"pyproject.toml": "[project]\nname = 'updated'\n"})
+    _run("git", "pull", "--ff-only", cwd=checkout)
+    after = _head(checkout)
+    local_file = checkout / "beaconmcp.yaml.example"
+    original = local_file.read_text()
+    local_file.write_text("operator staged edit")
+    _run("git", "add", local_file.name, cwd=checkout)
+    local_file.write_text(original)
+    proc, calls, status = _run_watchdog(tmp_path, checkout, before, after, "exit 1\n")
+    assert proc.returncode != 0
+    assert status["outcome"] == "rollback_dirty"
     assert _head(checkout) == after
-    assert calls.splitlines() == ["systemctl restart beaconmcp"]
+    assert local_file.read_text() == original
+    staged = subprocess.check_output(["git", "show", f":{local_file.name}"], cwd=checkout, text=True)
+    assert staged == "operator staged edit"
+    assert "pip install" not in calls
+
+
+@pytest.mark.parametrize("rollback_restart_ok, rollback_healthy, outcome, health", [
+    (True, True, "rollback_dependencies_failed", True),
+    (True, False, "rollback_unhealthy", False),
+    (False, False, "rollback_restart_failed", None),
+])
+def test_watchdog_restarts_despite_failed_rollback_dependencies(
+    tmp_path, checkout, upstream, rollback_restart_ok, rollback_healthy, outcome, health,
+):
+    before = _head(checkout)
+    _advance(upstream, "updated")
+    _run("git", "pull", "--ff-only", cwd=checkout)
+    after = _head(checkout)
+    restart_body = "exit 0\n" if rollback_restart_ok else (
+        f'[ "$(git -C {checkout} rev-parse HEAD)" = "{after}" ]\n'
+    )
+    probe = f'[ "$(git -C {checkout} rev-parse HEAD)" = "{before}" ]\n' if rollback_healthy else "exit 1\n"
+    proc, calls, status = _run_watchdog(
+        tmp_path, checkout, before, after, probe, pip_body="exit 1\n", restart_body=restart_body,
+    )
+    assert proc.returncode != 0
+    assert _head(checkout) == before
+    assert status["outcome"] == outcome
+    assert status["rollback_dependencies_restored"] is False
+    assert status["service_healthy"] is health
+    assert status["revision_verified"] is False
+    assert calls.count("systemctl restart beaconmcp") == 2
+
+
+def test_watchdog_does_not_restart_checkout_moved_during_rollback_install(tmp_path, checkout, upstream):
+    before = _head(checkout)
+    _advance(upstream, "updated")
+    _run("git", "pull", "--ff-only", cwd=checkout)
+    after = _head(checkout)
+    proc, calls, status = _run_watchdog(
+        tmp_path, checkout, before, after, "exit 1\n",
+        pip_body=f'git -C {checkout} reset --keep {after}\n',
+    )
+    assert proc.returncode != 0
+    assert _head(checkout) == after
+    assert status["outcome"] == "superseded"
+    assert calls.count("systemctl restart beaconmcp") == 1
 
 
 def test_watchdog_zero_pid_is_not_healthy(tmp_path, checkout, upstream):
@@ -1643,4 +1739,4 @@ def test_watchdog_named_identity_accepts_reversed_order(tmp_path, checkout, upst
         show_body="echo NRestarts=0; echo MainPID=1\n",
     )
     assert proc.returncode == 0
-    assert status["outcome"] == "healthy_revision_unverified"
+    assert status["outcome"] == "healthy"

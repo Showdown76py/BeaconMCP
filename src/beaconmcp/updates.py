@@ -924,9 +924,25 @@ shift 9
 settle=$1
 shift
 log() { echo "beaconmcp-update: $*"; }
+initial_restart_succeeded=null
+rollback_dependencies_restored=null
+service_healthy=null
 write_status() {
-  printf '{"at": %s, "from": "%s", "to": "%s", "outcome": "%s"}\n' \
-    "$(date +%s)" "$from" "$to" "$1" > "$status.tmp" && mv "$status.tmp" "$status"
+  printf '{"at": %s, "from": "%s", "to": "%s", "outcome": "%s", "revision_verified": false, "initial_restart_succeeded": %s, "rollback_dependencies_restored": %s, "service_healthy": %s}\n' \
+    "$(date +%s)" "$from" "$to" "$1" "$initial_restart_succeeded" \
+    "$rollback_dependencies_restored" "$service_healthy" > "$status.tmp" && mv "$status.tmp" "$status"
+}
+expect_head() {
+  if ! head=$(git -C "$root" rev-parse HEAD); then
+    write_status rollback_failed
+    log "could not verify the checkout; inspect it manually"
+    exit 1
+  fi
+  if [ "$head" != "$1" ]; then
+    write_status superseded
+    log "the checkout is no longer at $1 (another update ran); leaving it alone"
+    exit 1
+  fi
 }
 healthy() {
   "$py" -c 'import sys, urllib.request as u; u.build_opener(u.ProxyHandler({})).open(sys.argv[1], timeout=3).read()' \
@@ -976,33 +992,42 @@ pip_install() {
   if command -v timeout >/dev/null 2>&1; then timeout 900 "$@"; else "$@"; fi
 }
 sleep "$delay"
-if ! systemctl restart "$service"; then
-  write_status restart_failed
-  log "service restart failed; inspect the service and checkout manually"
+expect_head "$to"
+if systemctl restart "$service"; then
+  initial_restart_succeeded=true
+  if wait_healthy; then
+    expect_head "$to"
+    service_healthy=true
+    write_status healthy
+    log "service is answering with a stable PID; serving revision $to is not independently verified"
+    exit 0
+  fi
+  service_healthy=false
+  log "no steady healthy answer from $url within $wait seconds; rolling back to $from"
+else
+  initial_restart_succeeded=false
+  log "service restart failed; rolling back to $from"
+fi
+expect_head "$to"
+# --keep preserves unrelated working-tree edits, but resets the index. Do not
+# discard staged changes, including ones whose working-tree contents differ.
+if git -C "$root" diff --cached --quiet --; then
+  :
+else
+  code=$?
+  if [ "$code" -eq 1 ]; then
+    write_status rollback_dirty
+    log "checkout has staged changes; not rolling back"
+  else
+    write_status rollback_failed
+    log "could not inspect staged changes; not rolling back"
+  fi
   exit 1
 fi
-if wait_healthy && [ "$(git -C "$root" rev-parse HEAD)" = "$to" ]; then
-  write_status healthy_revision_unverified
-  log "service is answering with a stable PID; serving revision $to is not independently verified"
-  exit 0
-fi
-log "no steady healthy answer from $url within $wait seconds; rolling back to $from"
-if [ "$(git -C "$root" rev-parse HEAD)" != "$to" ]; then
-  write_status superseded
-  log "the checkout is no longer at $to (another update ran); not rolling back"
-  exit 1
-fi
-changes=$(git -C "$root" status --porcelain --untracked-files=no) || {
-  write_status rollback_failed
-  exit 1
-}
-if [ -n "$changes" ]; then
-  write_status rollback_dirty
-  log "checkout has new changes; not rolling back"
-  exit 1
-fi
+expect_head "$to"
 if git -C "$root" reset --keep "$from"; then
-  cd "$root" || exit 1
+  expect_head "$from"
+  cd "$root" || { write_status rollback_failed; exit 1; }
   # -c does not reach pip's isolated build env (hatchling pin): pip >= 25.3
   # reads PIP_BUILD_CONSTRAINT, older pips PIP_CONSTRAINT.
   if [ -f constraints.txt ]; then
@@ -1010,25 +1035,44 @@ if git -C "$root" reset --keep "$from"; then
       pip_install "$@" install -e . -c constraints.txt
   else
     pip_install "$@" install -e .
-  fi || {
-    write_status rollback_dependencies_failed
-    log "reinstalling the dependencies of $from FAILED; run pip install by hand"
-    exit 1
-  }
+  fi
+  if [ "$?" -eq 0 ]; then
+    rollback_dependencies_restored=true
+  else
+    rollback_dependencies_restored=false
+    log "reinstalling the dependencies of $from FAILED; run pip install by hand; attempting to restart anyway"
+  fi
+  expect_head "$from"
+  service_healthy=null
   if ! systemctl restart "$service"; then
     write_status rollback_restart_failed
     exit 1
   fi
-  if wait_healthy && [ "$(git -C "$root" rev-parse HEAD)" = "$from" ]; then
-    write_status rolled_back_revision_unverified
+  if wait_healthy; then
+    expect_head "$from"
+    service_healthy=true
+    if [ "$rollback_dependencies_restored" = true ]; then
+      write_status rolled_back
+    else
+      write_status rollback_dependencies_failed
+    fi
     log "checkout rolled back to $from; service answers but serving revision is not independently verified"
   else
+    expect_head "$from"
+    service_healthy=false
     write_status rollback_unhealthy
     log "rolled back to $from, but it does not answer either"
   fi
 else
-  write_status rollback_failed
-  log "git reset to $from failed; fix the checkout by hand"
+  # A conflicting edit (or untracked file in the way) can make --keep refuse.
+  # Distinguish that from a Git error; never retry with a destructive reset.
+  if changes=$(git -C "$root" status --porcelain) && [ -n "$changes" ]; then
+    write_status rollback_dirty
+    log "git reset --keep refused with local changes; inspect the checkout manually"
+  else
+    write_status rollback_failed
+    log "git reset to $from failed; fix the checkout by hand"
+  fi
 fi
 exit 1
 """

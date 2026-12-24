@@ -96,20 +96,27 @@ Some failures only show once the real process runs (a port, a permission, a depe
 breaks at runtime). So the restart itself is done by a watchdog, started as its own transient unit
 with `systemd-run` (a plain child would be killed with the service's cgroup). It:
 
-1. restarts the service;
-2. waits up to 90 seconds for `/health` to answer, then requires it to keep answering for 30
-   seconds with the same main PID and restart count (a process that crashes and is restarted by
-   systemd every few seconds can answer every single probe);
-3. otherwise verifies the checkout is unchanged and runs `git reset --keep <previous revision>`, reinstalls the previous pinned
-   dependencies and restarts again.
+1. verifies the checkout is still at the expected revision and restarts the service;
+2. if restart succeeds, waits up to 90 seconds for `/health` to answer, then requires it to
+   keep answering for 30 seconds with the same main PID and restart count (a process that
+   crashes and is restarted by systemd every few seconds can answer every single probe);
+3. if restart fails or the service does not remain healthy, verifies the expected checkout and
+   runs `git reset --keep <previous revision>`. Unrelated unstaged edits are preserved; staged
+   edits or conflicting local changes stop the rollback rather than risk losing them. The
+   watchdog tries to reinstall the previous pinned dependencies and restarts again even if
+   reinstalling failed, since the previous code may still run with the installed packages.
 
-The outcome (`healthy_revision_unverified`, `rolled_back_revision_unverified`, `rollback_unhealthy`, `rollback_failed`, `rollback_dirty`, `restart_failed`, `rollback_restart_failed`, `rollback_dependencies_failed`, or `superseded`
-when another update moved the checkout in the meantime, which the watchdog then leaves alone) is
-written to `.beaconmcp-update.json` at the root of the checkout, and `beaconmcp_check_update`
-reports it as `last_update`. While that file still says `pending` (the watchdog is waiting), a new
-update is refused; a `pending` older than the watchdog's longest run no longer blocks. If
-`systemd-run` is missing or refuses the unit, the restart still happens, but unwatched, and the
-status says `unwatched`.
+The outcome (`healthy`, `rolled_back`, `rollback_unhealthy`, `rollback_failed`, `rollback_dirty`,
+`rollback_restart_failed`, `rollback_dependencies_failed`, or `superseded` when the checkout has
+moved in the meantime) is written to `.beaconmcp-update.json` at the root of the checkout. The
+watchdog records `revision_verified: false`: stable health and an expected checkout do not prove
+which revision the process is serving. `initial_restart_succeeded`, `rollback_dependencies_restored`
+and `service_healthy` are separate observations (`null` if not established), so failed dependency
+restoration remains visible even if the fallback restart fails or the service remains unhealthy.
+`beaconmcp_check_update` reports this file as `last_update`. While that file still says `pending`
+(the watchdog is waiting), a new update is refused; a `pending` older than the watchdog's longest run
+no longer blocks. If `systemd-run` is missing or refuses the unit, the restart still happens, but
+unwatched, and the status says `unwatched`.
 
 ### Channels and signatures
 
