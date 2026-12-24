@@ -18,8 +18,11 @@ from __future__ import annotations
 
 import os
 import copy
+import errno
 import json
 import tempfile
+import secrets
+import stat
 import re
 import sys
 from dataclasses import dataclass, field
@@ -454,6 +457,8 @@ def _merge_edits(original: Any, before: Any, after: Any) -> Any:
         return result if result or after else _MISSING
     if isinstance(after, list):
         # Preserve unrepresented attributes of retained inventory entries.
+        # A renamed identity is intentionally treated as a new entry: do
+        # not transfer unknown configuration to a potentially different target.
         for identity in ("name", "id"):
             if after and all(isinstance(item, dict) and identity in item for item in after):
                 def index(rows: Any) -> dict:
@@ -622,10 +627,10 @@ def load_yaml_into_draft(path: Path) -> ConfigDraft:
     if isinstance(features, dict):
         from .config import _bool
         if isinstance(features.get("ssh"), dict) and "enabled" in features["ssh"]:
-            draft.ssh.enabled = _bool(features["ssh"]["enabled"])
+            draft.ssh.enabled = _bool(features["ssh"]["enabled"], "features.ssh.enabled")
         dash_raw = features.get("dashboard") or {}
         if isinstance(dash_raw, dict):
-            draft.dashboard.enabled = _bool(dash_raw.get("enabled", True))
+            draft.dashboard.enabled = _bool(dash_raw.get("enabled", True), "features.dashboard.enabled")
             gk_env, _ = _split_secret(dash_raw.get("gemini_api_key"))
             draft.dashboard.gemini_api_key_env = gk_env
             if dash_raw.get("public_url"):
@@ -1650,22 +1655,126 @@ class ConfigWizardApp(App[None]):
         yaml.safe_load(rendered)
         _backup_existing(yaml_path)
         _merge_env_placeholders(env_path, self.draft.referenced_env_vars())
-        _atomic_private_write(yaml_path, rendered.encode("utf-8"))
+        _atomic_private_write(
+            yaml_path, rendered.encode("utf-8"), preserve_mode=True,
+            expected=self.draft._source_text if self.draft._source_text is not None else _MISSING,
+        )
         self.draft._source_text = rendered
         self.draft._baseline = yaml.safe_load(_render_draft(self.draft))
 
 
-def _atomic_private_write(path: Path, data: bytes) -> None:
-    fd, filename = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+def _atomic_private_write(
+    path: Path, data: bytes, *, preserve_mode: bool = False, expected: Any = _MISSING,
+) -> None:
+    """Replace a regular file, retaining the owner's access policy for YAML.
+
+    Resolve an existing symlink rather than replace the link itself. New
+    files, .env contents and backups remain private; the YAML's existing
+    permission bits and ownership are not silently changed on save.
+    """
+    path = path.absolute()
     try:
+        entry = path.lstat()
+    except FileNotFoundError:
+        entry = None
+    alias = entry if entry is not None and stat.S_ISLNK(entry.st_mode) else None
+    if alias is not None and os.geteuid() == 0:
+        # Never acquire a new privileged write target through a symlink in
+        # an untrusted directory. An operator can provide the intended real
+        # path explicitly when running the wizard as root.
+        if alias.st_uid != 0 or any(
+            p.stat().st_uid != 0 or p.stat().st_mode & 0o022 for p in path.parents
+        ):
+            raise PermissionError("privileged symlink save: specify the real configuration path")
+    target = (path.resolve(strict=True) if alias is not None
+              else path.parent.resolve(strict=True) / path.name)
+    if alias is not None and os.geteuid() == 0:
+        direct = Path(os.path.abspath(path.parent / os.readlink(path)))
+        if direct != target:
+            raise PermissionError("privileged chained symlink save: specify the real configuration path")
+        if any(p.stat().st_uid != 0 or p.stat().st_mode & 0o022 for p in target.parents):
+            raise PermissionError("privileged symlink target is not in a trusted directory")
+    directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    name = f".{target.name}.{secrets.token_hex(16)}"
+    temporary_created = False
+    try:
+        def current() -> os.stat_result | None:
+            try:
+                return os.stat(target.name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                return None
+
+        previous = current()
+        if previous is not None and not stat.S_ISREG(previous.st_mode):
+            raise ValueError("configuration target must be a regular file")
+        acl = None
+        actual = None
+        if previous is not None and (expected is not _MISSING or preserve_mode):
+            fd = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                         dir_fd=directory)
+            with os.fdopen(fd, "r", encoding="utf-8") as old:
+                opened = os.fstat(old.fileno())
+                if (opened.st_dev, opened.st_ino) != (previous.st_dev, previous.st_ino):
+                    raise ValueError("configuration changed on disk; reopen it before saving")
+                if expected is not _MISSING:
+                    actual = old.read()
+                if preserve_mode and hasattr(os, "getxattr"):
+                    # Plain mode bits can represent an ACL's mask rather
+                    # than the owning group's permissions. Preserve a Linux
+                    # POSIX ACL, or fail before replacing the old file.
+                    try:
+                        acl = os.getxattr(old.fileno(), "system.posix_acl_access")
+                    except OSError as exc:
+                        if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+                            raise
+        if expected is not _MISSING and actual != expected:
+            raise ValueError("configuration changed on disk; reopen it before saving")
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                     dir_fd=directory)
+        temporary_created = True
         with os.fdopen(fd, "wb") as stream:
             stream.write(data)
             stream.flush()
+            if previous is not None:
+                owned = os.fstat(stream.fileno())
+                if (owned.st_uid, owned.st_gid) != (previous.st_uid, previous.st_gid):
+                    # If preserving a service account's ownership fails,
+                    # abort the save rather than make its config unreadable.
+                    os.fchown(stream.fileno(), previous.st_uid, previous.st_gid)
+                if preserve_mode:
+                    os.fchmod(stream.fileno(), stat.S_IMODE(previous.st_mode) & 0o777)
+                    if acl is not None:
+                        os.setxattr(stream.fileno(), "system.posix_acl_access", acl)
+                    elif hasattr(os, "removexattr"):
+                        # Discard an inherited directory ACL when the
+                        # original file had none.
+                        try:
+                            os.removexattr(stream.fileno(), "system.posix_acl_access")
+                        except OSError as exc:
+                            if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
+                                raise
             os.fsync(stream.fileno())
-        os.replace(filename, path)
+        def fingerprint(info: os.stat_result | None) -> tuple | None:
+            if info is None:
+                return None
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+                    info.st_ctime_ns, info.st_mode, info.st_uid, info.st_gid)
+
+        if (path.resolve(strict=alias is not None) != target
+                or fingerprint(current()) != fingerprint(previous)
+                or (os.fstat(directory).st_dev, os.fstat(directory).st_ino)
+                != (target.parent.stat().st_dev, target.parent.stat().st_ino)):
+            raise ValueError("configuration changed on disk; reopen it before saving")
+        if alias is not None and fingerprint(path.lstat()) != fingerprint(alias):
+            raise ValueError("configuration symlink changed on disk; reopen it before saving")
+        os.replace(name, target.name, src_dir_fd=directory, dst_dir_fd=directory)
+        temporary_created = False
     finally:
-        if os.path.exists(filename):
-            os.unlink(filename)
+        try:
+            if temporary_created:
+                os.unlink(name, dir_fd=directory)
+        finally:
+            os.close(directory)
 
 
 def _backup_existing(path: Path) -> None:
@@ -1694,8 +1803,9 @@ def _merge_env_placeholders(env_path: Path, names: list[str]) -> None:
         return
     env_path.parent.mkdir(parents=True, exist_ok=True)
     existing = {}
-    if env_path.exists():
-        for line in env_path.read_text(encoding="utf-8").splitlines():
+    old = env_path.read_text(encoding="utf-8") if env_path.exists() else None
+    if old is not None:
+        for line in old.splitlines():
             if "=" in line and not line.lstrip().startswith("#"):
                 key = line.split("=", 1)[0].strip()
                 if key:
@@ -1703,7 +1813,7 @@ def _merge_env_placeholders(env_path: Path, names: list[str]) -> None:
     to_add = [n for n in names if n not in existing]
     if not to_add:
         return
-    current = env_path.read_text(encoding="utf-8") if env_path.exists() else ""
+    current = old or ""
     if current and not current.endswith("\n"):
         current += "\n"
     current += "\n# Added by `beaconmcp init` — fill these in.\n"
@@ -1711,7 +1821,7 @@ def _merge_env_placeholders(env_path: Path, names: list[str]) -> None:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
             raise ValueError("invalid environment variable name")
         current += f"{name}=\n"
-    _atomic_private_write(env_path, current.encode("utf-8"))
+    _atomic_private_write(env_path, current.encode("utf-8"), expected=old)
 
 
 def run_wizard(

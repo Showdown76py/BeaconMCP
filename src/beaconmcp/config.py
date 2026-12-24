@@ -381,9 +381,14 @@ class Config:
         path = cls._resolve_config_path(None)
         if path is not None:
             raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            if not isinstance(raw, dict) or not isinstance(raw.get("server", {}), dict):
+            if not isinstance(raw, dict):
                 raise ConfigError("Expected configuration and server mappings")
-            value = raw.get("server", {}).get("clients_file", ServerConfig().clients_file)
+            server = raw.get("server")
+            if server is None:
+                server = {}
+            if not isinstance(server, dict):
+                raise ConfigError("Expected configuration and server mappings")
+            value = server.get("clients_file", ServerConfig().clients_file)
             value = _resolve_env_refs(value, path=path, _crumbs=("server", "clients_file"))
             return Path(value).expanduser()
         return ServerConfig().clients_file
@@ -509,7 +514,7 @@ class Config:
                     # YAML, so `verify_tls: true` silently did nothing and
                     # every Redfish call went out with certificate
                     # verification disabled. Parse it for real.
-                    verify_tls=_bool(d.get("verify_tls", False)),
+                    verify_tls=_bool(d.get("verify_tls", False), f"bmc.devices[{device_id}].verify_tls"),
                 )
             )
 
@@ -553,7 +558,7 @@ class Config:
                     key_file=d_key_file,
                 )
 
-            inherit_flag = _bool(ssh_raw.get("inherit_proxmox_nodes", False))
+            inherit_flag = _bool(ssh_raw.get("inherit_proxmox_nodes", False), "ssh.inherit_proxmox_nodes")
             if inherit_flag and defaults is None:
                 raise ConfigError(
                     "ssh.inherit_proxmox_nodes: requires 'ssh.defaults:' with "
@@ -611,7 +616,7 @@ class Config:
                         known_hosts=h.get("known_hosts") or None,
                         strict_host_key_checking=(
                             None if host_strict_raw is None
-                            else _bool(host_strict_raw)
+                            else _bool(host_strict_raw, f"ssh.hosts[{host_name}].strict_host_key_checking")
                         ),
                     )
                 )
@@ -646,7 +651,7 @@ class Config:
                 known_hosts=ssh_raw.get("known_hosts") or None,
                 strict_host_key_checking=(
                     None if ssh_raw.get("strict_host_key_checking") is None
-                    else _bool(ssh_raw["strict_host_key_checking"])
+                    else _bool(ssh_raw["strict_host_key_checking"], "ssh.strict_host_key_checking")
                 ),
             )
 
@@ -662,7 +667,7 @@ class Config:
             ),
             session_key=srv_raw.get("session_key"),
             allow_dynamic_registration=_bool(
-                srv_raw.get("allow_dynamic_registration", False)
+                srv_raw.get("allow_dynamic_registration", False), "server.allow_dynamic_registration"
             ),
             transfers_dir=Path(
                 os.path.expanduser(
@@ -694,7 +699,7 @@ class Config:
                 if isinstance(srv_raw.get("confirm_tools"), list)
                 else None
             ),
-            confirm_strict=_bool(srv_raw.get("confirm_strict", False)),
+            confirm_strict=_bool(srv_raw.get("confirm_strict", False), "server.confirm_strict"),
             oidc=_parse_oidc(srv_raw.get("oidc")),
         )
         if not 1 <= server.port <= 65535:
@@ -722,7 +727,7 @@ class Config:
         dash_raw = feat_raw.get("dashboard") or {}
         limits_raw = dash_raw.get("limits") or {}
         dashboard = DashboardConfig(
-            enabled=_bool(dash_raw.get("enabled", True)),
+            enabled=_bool(dash_raw.get("enabled", True), "features.dashboard.enabled"),
             gemini_api_key=dash_raw.get("gemini_api_key") or "",
             limit_5h_usd=float(limits_raw.get("per_5h_usd", 2.0)),
             limit_week_usd=float(limits_raw.get("per_week_usd", 10.0)),
@@ -741,12 +746,12 @@ class Config:
             )
         features = FeaturesConfig(
             dashboard=dashboard,
-            ssh_enabled=_bool((feat_raw.get("ssh") or {}).get("enabled", True)),
+            ssh_enabled=_bool((feat_raw.get("ssh") or {}).get("enabled", True), "features.ssh.enabled"),
             updates=UpdatesConfig(
-                enabled=_bool(updates_raw.get("enabled", True)),
-                allow_self_update=_bool(updates_raw.get("allow_self_update", True)),
+                enabled=_bool(updates_raw.get("enabled", True), "features.updates.enabled"),
+                allow_self_update=_bool(updates_raw.get("allow_self_update", True), "features.updates.allow_self_update"),
                 channel=update_channel,
-                require_signed=_bool(updates_raw.get("require_signed", False)),
+                require_signed=_bool(updates_raw.get("require_signed", False), "features.updates.require_signed"),
             ),
         )
 
@@ -1131,7 +1136,7 @@ def _parse_oidc(raw: Any) -> OidcConfig:
         return OidcConfig()
     if not isinstance(raw, dict):
         raise ConfigError("server.oidc: expected a mapping.")
-    if not _bool(raw.get("enabled", False)):
+    if not _bool(raw.get("enabled", False), "server.oidc.enabled"):
         return OidcConfig()
 
     ctx = "server.oidc"
@@ -1201,12 +1206,17 @@ def _parse_oidc(raw: Any) -> OidcConfig:
         redirect_uri=redirect_uri,
         token_auth_method=method,
         groups_claim=str(raw.get("groups_claim") or "groups").strip() or "groups",
-        require_email_verified=_bool(raw.get("require_email_verified", True)),
+        require_email_verified=_bool(raw.get("require_email_verified", True), "server.oidc.require_email_verified"),
         allow=rules,
     )
 
 
-def _bool(value: Any) -> bool:
+def _bool(value: Any, key: str = "boolean") -> bool:
+    # The old loader treated an explicitly empty YAML scalar as false.
+    # Missing keys still get their configured defaults at each call site.
+    # In particular, do not newly enable self-update or SSH for an empty key.
+    if value is None:
+        return False
     if isinstance(value, bool):
         return value
     normalized = str(value).strip().lower()
@@ -1214,7 +1224,7 @@ def _bool(value: Any) -> bool:
         return True
     if normalized in ("0", "false", "no", "off"):
         return False
-    raise ConfigError("expected an explicit boolean value")
+    raise ConfigError(f"{key}: expected an explicit boolean value")
 
 
 _TRUE_STRINGS = ("1", "true", "yes", "on")

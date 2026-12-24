@@ -461,3 +461,19 @@ def test_dashboard_uses_effective_settings_and_local_endpoint(tmp_path, monkeypa
     assert deps.usage.budget.limit_5h_usd == 1.5
     assert deps.usage.budget.limit_week_usd == 4
     assert dashboard_app._resolve_mcp_url(None, deps) == "http://127.0.0.1:18420/mcp"
+
+
+def test_dashboard_disabled_with_dynamic_registration_names_yaml_key(tmp_path, monkeypatch, capsys):
+    for key, value in _CI_ENV.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("BEACONMCP_CONFIG", str(ROOT / "beaconmcp.yaml.example"))
+    monkeypatch.delenv("BEACONMCP_DASHBOARD_ENABLED", raising=False)
+    from beaconmcp.server import config
+    monkeypatch.setattr(config.features.dashboard, "enabled", False)
+    monkeypatch.setattr(config.server, "allow_dynamic_registration", True)
+    with pytest.raises(SystemExit) as exc:
+        _build_stack(tmp_path, monkeypatch)
+    assert exc.value.code == 1
+    message = capsys.readouterr().err
+    assert "features.dashboard.enabled" in message
+    assert "BEACONMCP_DASHBOARD_ENABLED" in message

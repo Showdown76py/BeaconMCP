@@ -183,3 +183,159 @@ infrastructure:
     assert result["bmc"]["devices"][0]["verify_tls"] is True
     assert result["bmc"]["devices"][0]["host"] == "new.example.invalid"
     assert result["infrastructure"]["label"] == "fixture"
+
+
+def test_wizard_write_preserves_yaml_permissions_and_owner(tmp_path):
+    import stat
+    from beaconmcp.wizard import _atomic_private_write, _backup_existing
+
+    path = tmp_path / "config.yaml"
+    path.write_text("old")
+    path.chmod(0o640)
+    original = path.stat()
+    _backup_existing(path)
+    _atomic_private_write(path, b"new", preserve_mode=True, expected="old")
+    assert path.read_text() == "new"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o640
+    assert (path.stat().st_uid, path.stat().st_gid) == (original.st_uid, original.st_gid)
+    backup, = tmp_path.glob("config.yaml.bak.*")
+    assert backup.read_text() == "old"
+    assert stat.S_IMODE(backup.stat().st_mode) == 0o600
+
+
+def test_wizard_write_retains_symlink_and_updates_target(tmp_path, monkeypatch):
+    import os
+    import stat
+    from beaconmcp.wizard import _atomic_private_write
+
+    # Tests validate the non-elevated operator path even if pytest runs as root.
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    target = tmp_path / "target.yaml"
+    target.write_text("initial")
+    target.chmod(0o644)
+    link = tmp_path / "config.yaml"
+    link.symlink_to(target.name)
+    _atomic_private_write(link, b"changed", preserve_mode=True, expected="initial")
+    assert link.is_symlink()
+    assert target.read_text() == "changed"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+def test_wizard_rejects_untrusted_privileged_symlink(tmp_path, monkeypatch):
+    import os
+    import pytest
+    from beaconmcp.wizard import _atomic_private_write
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    target = tmp_path / "target.yaml"
+    target.write_text("original")
+    link = tmp_path / "config.yaml"
+    link.symlink_to(target.name)
+    with pytest.raises(PermissionError, match="privileged symlink"):
+        _atomic_private_write(link, b"different", preserve_mode=True)
+    assert target.read_text() == "original"
+    assert link.is_symlink()
+
+
+def test_wizard_creates_private_files_and_env_stays_private(tmp_path):
+    import stat
+    from beaconmcp.wizard import _atomic_private_write, _merge_env_placeholders
+
+    yaml = tmp_path / "new.yaml"
+    _atomic_private_write(yaml, b"new", preserve_mode=True)
+    assert stat.S_IMODE(yaml.stat().st_mode) == 0o600
+    env = tmp_path / ".env"
+    env.write_text("FIXTURE=private\n")
+    env.chmod(0o644)
+    _merge_env_placeholders(env, ["FIXTURE", "NEW"])
+    assert "FIXTURE=private" in env.read_text()
+    assert "NEW=" in env.read_text()
+    assert stat.S_IMODE(env.stat().st_mode) == 0o600
+
+
+def test_wizard_rejects_stale_contents_without_write(tmp_path):
+    import pytest
+    from beaconmcp.wizard import _atomic_private_write
+
+    path = tmp_path / "config.yaml"
+    path.write_text("newer")
+    with pytest.raises(ValueError, match="configuration changed"):
+        _atomic_private_write(path, b"draft", preserve_mode=True, expected="old")
+    assert path.read_text() == "newer"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yaml"]
+
+
+def test_wizard_preserves_posix_acl(tmp_path):
+    import errno
+    import os
+    import struct
+    import pytest
+    from beaconmcp.wizard import _atomic_private_write
+
+    if not hasattr(os, "setxattr"):
+        pytest.skip("POSIX ACL xattr is unavailable")
+    path = tmp_path / "config.yaml"
+    path.write_text("initial")
+    # Include a named ACL entry so preserving chmod bits alone would not
+    # preserve the full access policy. Use a mapped group in user namespaces.
+    acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in [
+        (1, 6, 0xFFFFFFFF), (4, 0, 0xFFFFFFFF), (8, 4, os.getgid()),
+        (16, 4, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF),
+    ])
+    try:
+        os.setxattr(path, "system.posix_acl_access", acl)
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTSUP, errno.EPERM, errno.EINVAL):
+            raise
+        pytest.skip("filesystem or namespace does not support this ACL")
+    expected = os.getxattr(path, "system.posix_acl_access")
+    _atomic_private_write(path, b"changed", preserve_mode=True, expected="initial")
+    assert os.getxattr(path, "system.posix_acl_access") == expected
+    assert path.read_text() == "changed"
+
+
+
+def test_wizard_aborts_if_symlink_is_retargeted_during_write(tmp_path, monkeypatch):
+    import os
+    import pytest
+    from beaconmcp.wizard import _atomic_private_write
+
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    target = tmp_path / "target.yaml"
+    target.write_text("original")
+    other = tmp_path / "other.yaml"
+    other.write_text("other")
+    link = tmp_path / "config.yaml"
+    link.symlink_to(target.name)
+    fsync = os.fsync
+
+    def changed(fd):
+        fsync(fd)
+        link.unlink()
+        link.symlink_to(other.name)
+
+    monkeypatch.setattr(os, "fsync", changed)
+    with pytest.raises(ValueError, match="configuration changed"):
+        _atomic_private_write(link, b"draft", preserve_mode=True, expected="original")
+    assert target.read_text() == "original"
+    assert other.read_text() == "other"
+    assert link.is_symlink()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["config.yaml", "other.yaml", "target.yaml"]
+
+
+
+def test_wizard_copies_existing_acl_when_available(tmp_path, monkeypatch):
+    import os
+    import pytest
+    from beaconmcp.wizard import _atomic_private_write
+
+    if not hasattr(os, "getxattr"):
+        pytest.skip("Linux ACL APIs unavailable")
+    target = tmp_path / "config.yaml"
+    target.write_text("old")
+    observed = []
+    monkeypatch.setattr(os, "getxattr", lambda fd, key: b"test-acl")
+    monkeypatch.setattr(os, "setxattr", lambda fd, key, value: observed.append((key, value)))
+    _atomic_private_write(target, b"new", preserve_mode=True, expected="old")
+    assert observed == [("system.posix_acl_access", b"test-acl")]
+    assert target.read_text() == "new"

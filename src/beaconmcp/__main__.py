@@ -1955,7 +1955,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         if not _dashboard_mod.is_enabled(config.features.dashboard.enabled):
             print(
                 "ERROR: server.allow_dynamic_registration requires the dashboard "
-                "(BEACONMCP_DASHBOARD_ENABLED=true). DCR state lives in the "
+                "(features.dashboard.enabled: true; if set, BEACONMCP_DASHBOARD_ENABLED overrides it). DCR state lives in the "
                 "dashboard's database.",
                 file=sys.stderr,
             )

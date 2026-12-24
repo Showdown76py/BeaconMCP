@@ -25,7 +25,7 @@ def is_enabled(configured: bool = True) -> bool:
     if not flag:
         return configured
     from ..config import _bool
-    return _bool(flag)
+    return _bool(flag, "BEACONMCP_DASHBOARD_ENABLED")
 
 
 def has_chat() -> bool:
