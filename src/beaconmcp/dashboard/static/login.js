@@ -14,6 +14,7 @@
   if (!form) return;
 
   var card = document.querySelector(".auth-card");
+  var serverBanner = document.querySelector(".auth-card > .banner");
   var s1 = document.getElementById("step-1");
   var s2 = document.getElementById("step-2");
   var s3 = document.getElementById("step-3");
@@ -22,9 +23,11 @@
   var cid = document.getElementById("client_id");
   var toStep2 = document.getElementById("to-step-2");
   var back = document.getElementById("back-to-1");
-  var totpHidden = document.getElementById("totp");
+  var totpInput = document.getElementById("totp");
   var verifyBtn = document.getElementById("verify-btn");
-  var inputs = document.querySelectorAll("#totp-inputs input");
+  var progress = document.getElementById("auth-progress");
+  var ssoBlock = document.getElementById("sso-block");
+  var clientContext = document.getElementById("client-context");
   var verifiedLabel = document.getElementById("client-verified");
   var csrfInput = document.getElementById("csrf-token");
   var step2Error = document.getElementById("step-2-error");
@@ -43,8 +46,10 @@
 
   var session = null;   // payload returned by the successful login
   var busy = false;
+  var locked = card.dataset.locked === "true";
 
-  if (passkeyLoginBlock && !passkeysUsable) passkeyLoginBlock.hidden = true;
+  if (passkeyLoginBlock) passkeyLoginBlock.hidden = !passkeysUsable;
+
   // Server offers passkeys but the browser won't expose the API (insecure
   // origin): say so, rather than silently dropping the button.
   var passkeyUnsupported = document.getElementById("passkey-unsupported");
@@ -105,6 +110,7 @@
         delete btn.dataset.idleLabel;
       }
       btn.classList.remove("is-loading");
+      btn.disabled = false;
     }
   }
 
@@ -123,6 +129,7 @@
   }
 
   function formatRelative(epochSeconds) {
+    if (!epochSeconds || !isFinite(epochSeconds)) return "unknown";
     var secs = epochSeconds - (Date.now() / 1000);
     if (secs <= 0) return "expired";
     var hours = secs / 3600;
@@ -131,111 +138,111 @@
     return "in " + Math.round(hours / 24) + " days";
   }
 
-  // --- step 1 -> step 2 -------------------------------------------------
+  // --- credentials and native verification field -------------------------
 
   if (toggle) {
     toggle.addEventListener("click", function() {
-      pw.type = pw.type === "password" ? "text" : "password";
+      var visible = pw.type === "password";
+      pw.type = visible ? "text" : "password";
+      toggle.querySelector("span").textContent = visible ? "Hide" : "Show";
+      toggle.setAttribute("aria-label", visible ? "Hide client secret" : "Show client secret");
+    });
+  }
+
+  function showStep(index) {
+    s1.hidden = index !== 0;
+    s2.hidden = index !== 1;
+    s3.hidden = index !== 2;
+    if (ssoBlock) ssoBlock.hidden = index !== 0;
+    Array.from(progress.children).forEach(function(step, i) {
+      step.classList.toggle("complete", i < index);
+      if (i === index) step.setAttribute("aria-current", "step");
+      else step.removeAttribute("aria-current");
     });
   }
 
   function goStep2() {
-    if (!cid.value.trim() || !pw.value) return;
+    if (busy || locked) return;
+    if (!cid.reportValidity() || !cid.value.trim()) {
+      cid.focus();
+      return;
+    }
+    if (!pw.reportValidity()) return;
+    // This is the entered client ID, not a verification result.
     if (verifiedLabel) verifiedLabel.textContent = cid.value.trim();
+    if (clientContext) clientContext.hidden = false;
+    if (serverBanner) serverBanner.hidden = true;
     showError(step2Error, "");
-    s1.hidden = true;
-    s2.hidden = false;
-    setTimeout(function() { if (inputs[0]) inputs[0].focus(); }, 40);
+    showStep(1);
+    refresh();
+    totpInput.focus();
   }
-  if (toStep2) toStep2.addEventListener("click", goStep2);
+  toStep2.addEventListener("click", goStep2);
 
-  // Enter in step-1 advances rather than submitting a half-filled form.
   [cid, pw].forEach(function(el) {
-    if (!el) return;
     el.addEventListener("keydown", function(e) {
-      if (e.key === "Enter") {
+      if (e.key === "Enter" && !e.isComposing) {
         e.preventDefault();
         goStep2();
       }
     });
   });
-
-  if (back) back.addEventListener("click", function() {
-    s2.hidden = true;
-    s1.hidden = false;
+  back.addEventListener("click", function() {
+    if (busy) return;
+    clearTotp(false);
+    showError(step2Error, "");
+    showStep(0);
+    cid.focus();
   });
 
-  // --- TOTP boxes -------------------------------------------------------
-
   function collectTotp() {
-    var s = "";
-    inputs.forEach(function(i) { s += (i.value || "").replace(/\D/g, ""); });
-    return s;
+    return totpInput.value.trim();
   }
 
   function refresh() {
-    var v = collectTotp();
-    totpHidden.value = v;
-    verifyBtn.disabled = busy || v.length !== 6;
+    verifyBtn.disabled = busy || locked || !/^[0-9]{6}$/.test(collectTotp());
+    toStep2.disabled = busy || locked;
+    back.disabled = busy;
+    if (passkeyLoginBtn) passkeyLoginBtn.disabled = busy || locked;
   }
 
-  inputs.forEach(function(inp, i) {
-    inp.addEventListener("input", function(e) {
-      var v = (e.target.value || "").replace(/\D/g, "");
-      e.target.value = v.slice(0, 1);
-      if (v) {
-        e.target.classList.add("filled");
-        if (inputs[i + 1]) inputs[i + 1].focus();
-      } else {
-        e.target.classList.remove("filled");
-      }
-      refresh();
-    });
-    inp.addEventListener("keydown", function(e) {
-      // Enter validates as soon as the six digits are in — no reaching
-      // for the mouse after typing the last one.
-      if (e.key === "Enter") {
-        e.preventDefault();
-        refresh();
-        if (!busy && collectTotp().length === 6) submitTotp();
-        return;
-      }
-      if (e.key === "Backspace" && !e.target.value && inputs[i - 1]) {
-        inputs[i - 1].focus();
-        inputs[i - 1].value = "";
-        inputs[i - 1].classList.remove("filled");
-        refresh();
-      }
-    });
-    inp.addEventListener("paste", function(e) {
-      e.preventDefault();
-      var src = e.clipboardData || window.clipboardData;
-      var pasted = ((src && src.getData("text")) || "").replace(/\D/g, "").slice(0, 6);
-      pasted.split("").forEach(function(ch, k) {
-        if (inputs[k]) { inputs[k].value = ch; inputs[k].classList.add("filled"); }
-      });
-      if (inputs[Math.min(pasted.length, 5)]) inputs[Math.min(pasted.length, 5)].focus();
-      refresh();
-    });
+  totpInput.addEventListener("input", function() {
+    totpInput.removeAttribute("aria-invalid");
+    showError(step2Error, "");
+    refresh();
   });
 
-  function clearTotp() {
-    inputs.forEach(function(i) { i.value = ""; i.classList.remove("filled"); });
-    totpHidden.value = "";
+  function clearTotp(focus) {
+    totpInput.value = "";
     refresh();
-    if (inputs[0]) inputs[0].focus();
+    if (focus !== false) totpInput.focus();
   }
+
+  function lockIfRequired(data) {
+    if (data && data.locked) {
+      locked = true;
+      cid.disabled = true;
+      pw.disabled = true;
+      totpInput.disabled = true;
+      showError(step2Error, ((data && data.error) || "Sign-in temporarily locked.") + " Reload this page before trying again.");
+    }
+    refresh();
+  }
+
+  refresh();
 
   // --- step 3 -----------------------------------------------------------
 
   function showStep3(payload) {
     session = payload;
+    if (serverBanner) serverBanner.hidden = true;
     // Signing in rotates the CSRF cookie; without picking the new value up
     // every follow-up fetch (passkey enrolment) would 403.
     if (payload.csrf_token && csrfInput) csrfInput.value = payload.csrf_token;
-    s1.hidden = true;
-    s2.hidden = true;
-    s3.hidden = false;
+    showStep(2);
+    // Credentials and the one-time code are no longer needed in the DOM.
+    pw.value = "";
+    totpInput.value = "";
 
     var who = document.getElementById("success-client");
     if (who) who.textContent = payload.client_name || payload.client_id || "—";
@@ -262,7 +269,7 @@
             "Add another for a second device.";
       }
     }
-    if (finishBtn) finishBtn.focus();
+    document.getElementById("ready-title").focus();
     mentionUpdate();
   }
 
@@ -296,10 +303,11 @@
   // --- TOTP submit ------------------------------------------------------
 
   function submitTotp() {
-    if (busy) return;
+    if (busy || locked) return;
     var code = collectTotp();
-    if (code.length !== 6) return;
+    if (!/^[0-9]{6}$/.test(code)) return;
     busy = true;
+    refresh();
     showError(step2Error, "");
     setLoading(verifyBtn, true, "Verifying…");
 
@@ -331,8 +339,11 @@
         showStep3(res.data);
         return;
       }
-      showError(step2Error, (res.data && res.data.error) || "Sign-in failed.");
-      clearTotp();
+      showError(step2Error, (res.data && res.data.error) || "Sign-in failed. Try again.");
+      clearTotp(false);
+      totpInput.setAttribute("aria-invalid", "true");
+      lockIfRequired(res.data);
+      if (!locked) totpInput.focus();
     }).catch(function() {
       busy = false;
       setLoading(verifyBtn, false);
@@ -343,18 +354,18 @@
 
   form.addEventListener("submit", function(e) {
     e.preventDefault();
-    if (totpHidden.value.length !== 6) {
+    if (!s1.hidden) {
       goStep2();
-      return;
+    } else {
+      submitTotp();
     }
-    submitTotp();
   });
 
   // --- passkey sign-in (step 2) ----------------------------------------
 
   if (passkeyLoginBtn) {
     passkeyLoginBtn.addEventListener("click", function() {
-      if (busy) return;
+      if (busy || locked) return;
       var clientId = cid.value.trim();
       var secret = pw.value;
       if (!clientId || !secret) {
@@ -362,9 +373,9 @@
         return;
       }
       busy = true;
+      refresh();
       showError(step2Error, "");
       setLoading(passkeyLoginBtn, true, "Waiting for your passkey…");
-      verifyBtn.disabled = true;
 
       var nextField = form.querySelector('input[name="next"]');
       postJson("/app/api/passkeys/auth/options", {
@@ -372,6 +383,7 @@
         client_secret: secret,
       }).then(function(res) {
         if (!res.ok || !res.data.ok) {
+          lockIfRequired(res.data);
           throw new Error(res.data.error || "Passkey sign-in unavailable.");
         }
         return window.BeaconPasskeys.authenticate(res.data.options)
@@ -393,6 +405,7 @@
           return;
         }
         showError(step2Error, (res.data && res.data.error) || "Passkey rejected.");
+        lockIfRequired(res.data);
       }).catch(function(err) {
         busy = false;
         setLoading(passkeyLoginBtn, false);
@@ -436,4 +449,11 @@
       });
     });
   }
+
+  progress.hidden = false;
+  toStep2.hidden = false;
+  toggle.hidden = false;
+  back.hidden = false;
+  showStep(0);
+  refresh();
 })();

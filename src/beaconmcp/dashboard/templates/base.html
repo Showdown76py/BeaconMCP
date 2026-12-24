@@ -5,9 +5,11 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
   <title>{% block title %}BeaconMCP{% endblock %}</title>
+  {% block fonts %}
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;450;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  {% endblock %}
   <link rel="stylesheet" href="/app/static/app.css?v={{ asset_v }}">
   <script src="/app/static/theme.js?v={{ asset_v }}"></script>
   {% block head %}{% endblock %}

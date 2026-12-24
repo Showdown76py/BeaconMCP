@@ -1,7 +1,9 @@
 {% extends "base.html" %}
 {% block title %}API access · BeaconMCP{% endblock %}
-{% block body_class %}tokens-page{% endblock %}
+{% block body_class %}tokens-page console-page{% endblock %}
 {% block body %}
+{% set console_view = "access" %}
+{% include "console_nav.html" %}
 <svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
   <symbol id="i-chev-r" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></symbol>
   <symbol id="i-chev-l" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></symbol>
@@ -12,17 +14,6 @@
 </svg>
 
 <div class="tk-wrap">
-
-  <div class="tk-top">
-    <div class="name">BeaconMCP</div>
-    <div class="sp"></div>
-    {% if chat_enabled %}
-    <a href="/app/chat" class="back">
-      <svg width="13" height="13"><use href="#i-chev-l"/></svg>
-      Back to chat
-    </a>
-    {% endif %}
-  </div>
 
   <h1>API access</h1>
   <p class="tk-lede">
@@ -70,21 +61,21 @@
   </details>
 
   <div class="views">
-    <input type="radio" name="tk-view" id="view-method" checked>
-    <input type="radio" name="tk-view" id="view-platform">
+    <input type="radio" name="tk-view" id="view-method"{% if just_created or form_error %} checked{% endif %}>
+    <input type="radio" name="tk-view" id="view-platform"{% if not just_created and not form_error %} checked{% endif %}>
     <div class="view-switch">
-      <label for="view-method" class="view-tab" role="tab">By auth method</label>
-      <label for="view-platform" class="view-tab" role="tab">By platform</label>
+      <label for="view-method" class="view-tab">By auth method</label>
+      <label for="view-platform" class="view-tab">By platform</label>
     </div>
 
     {# ============================================================ #}
     {# VIEW: BY METHOD                                               #}
     {# ============================================================ #}
-    <div class="view view-by-method" role="tabpanel">
-      <input type="radio" name="method-tab" id="tab-oauth" checked>
+    <div class="view view-by-method">
+      <input type="radio" name="method-tab" id="tab-oauth"{% if not just_created and not form_error %} checked{% endif %}>
       {% if dcr_enabled %}<input type="radio" name="method-tab" id="tab-dcr">{% endif %}
-      <input type="radio" name="method-tab" id="tab-bearer">
-      <nav class="inner-tabs" role="tablist">
+      <input type="radio" name="method-tab" id="tab-bearer"{% if just_created or form_error %} checked{% endif %}>
+      <nav class="inner-tabs">
         <label for="tab-oauth" class="inner-tab">
           <span class="chip oauth">OAuth 2.1</span>
           Pre-registered client
@@ -250,7 +241,7 @@
                   <form method="POST" action="/app/tokens/revoke" class="token-revoke-form">
                     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                     <input type="hidden" name="token_prefix" value="{{ t.prefix }}">
-                    <button type="submit" class="btn-danger" aria-label="Revoke">
+                    <button type="submit" class="btn-danger" aria-label="Revoke {{ t.name }}">
                       <svg width="12" height="12"><use href="#i-trash"/></svg>
                       Revoke
                     </button>
@@ -307,7 +298,7 @@
     {# ============================================================ #}
     {# VIEW: BY PLATFORM                                             #}
     {# ============================================================ #}
-    <div class="view view-by-platform" role="tabpanel">
+    <div class="view view-by-platform">
       <input type="radio" name="platform-tab" id="p-assistant" checked>
       {% if dcr_enabled %}<input type="radio" name="platform-tab" id="p-chatgpt">{% endif %}
       <input type="radio" name="platform-tab" id="p-gemini">
@@ -316,7 +307,7 @@
       <input type="radio" name="platform-tab" id="p-vscode">
       <input type="radio" name="platform-tab" id="p-cursor">
       <input type="radio" name="platform-tab" id="p-other">
-      <nav class="inner-tabs" role="tablist">
+      <nav class="inner-tabs">
         <label for="p-assistant" class="inner-tab">Assistant</label>
         {% if dcr_enabled %}<label for="p-chatgpt" class="inner-tab">ChatGPT</label>{% endif %}
         <label for="p-gemini" class="inner-tab">Gemini</label>

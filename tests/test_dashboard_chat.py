@@ -668,6 +668,20 @@ def test_tokens_page_lists_empty(app_and_client):
     assert "0 / 3" in r.text  # count indicator
 
 
+def test_new_token_and_validation_errors_open_the_bearer_tab(app_and_client):
+    _, client = app_and_client
+    csrf = _login(client)
+    for name in ("", "Fixture token"):
+        result = client.post(
+            "/app/tokens",
+            data={"csrf_token": csrf, "name": name, "totp": "123456"},
+        )
+        assert result.status_code == 200
+        assert 'id="view-method" checked' in result.text
+        assert 'id="tab-bearer" checked' in result.text
+        assert 'id="tab-oauth" checked' not in result.text
+
+
 def test_tokens_create_requires_name(app_and_client):
     _, client = app_and_client
     csrf = _login(client)

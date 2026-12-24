@@ -1,44 +1,39 @@
 {% extends "base.html" %}
-{% block title %}2FA · BeaconMCP{% endblock %}
-{% block body_class %}auth-page{% endblock %}
+{% block title %}Renew access · BeaconMCP{% endblock %}
+{% block body_class %}auth-page auth-journey{% endblock %}
+{% block fonts %}{% endblock %}
+{% block head %}
+<link rel="stylesheet" href="/app/static/auth.css?v={{ asset_v }}">
+{% endblock %}
 {% block body %}
-<div class="auth-card">
-  <div class="auth-brand">
-    <span class="name">BeaconMCP</span>
-  </div>
-
-  <h1>Two-factor</h1>
-  <p class="sub">Session active for <strong>{{ client_name }}</strong>. Enter the 6-digit code from your authenticator app to renew your MCP token.</p>
-
-  {% if banner %}
-    <div class="banner banner-{{ banner_kind|default('error') }}">{{ banner }}</div>
-  {% endif %}
-
-  <form method="POST" action="/app/refresh" id="refresh-form">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    {% if next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
-
-    <div class="totp-inputs" id="totp-inputs">
-      <input maxlength="1" inputmode="numeric" aria-label="Digit 1" {% if locked %}disabled{% endif %}>
-      <input maxlength="1" inputmode="numeric" aria-label="Digit 2" {% if locked %}disabled{% endif %}>
-      <input maxlength="1" inputmode="numeric" aria-label="Digit 3" {% if locked %}disabled{% endif %}>
-      <input maxlength="1" inputmode="numeric" aria-label="Digit 4" {% if locked %}disabled{% endif %}>
-      <input maxlength="1" inputmode="numeric" aria-label="Digit 5" {% if locked %}disabled{% endif %}>
-      <input maxlength="1" inputmode="numeric" aria-label="Digit 6" {% if locked %}disabled{% endif %}>
+<main class="auth-layout">
+  {% include "auth_brand.html" %}
+  <div class="auth-content">
+    <div class="auth-card">
+      <h1>Renew MCP access</h1>
+      <p class="sub">Your browser session is active for <strong>{{ client_name }}</strong>. Enter a current 6-digit code from your authenticator app.</p>
+      {% if banner %}
+      <div class="banner banner-{{ banner_kind|default('error') }}" role="alert">{{ banner }}</div>
+      {% endif %}
+      <form method="POST" action="/app/refresh" id="refresh-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        {% if next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
+        <div class="form-group">
+          <label for="totp">Verification code</label>
+          <div class="form-input-wrap">
+            <input id="totp" name="totp" type="text" inputmode="numeric"
+                   maxlength="6" minlength="6" pattern="[0-9]{6}"
+                   autocomplete="one-time-code" required placeholder="Enter six digits"
+                   {% if locked %}disabled{% endif %}>
+          </div>
+        </div>
+        <button type="submit" class="btn-primary" id="verify-btn" {% if locked %}disabled{% endif %}>Renew access</button>
+      </form>
+      <form method="POST" action="/app/logout" class="secondary-action">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="btn-ghost">Sign out completely</button>
+      </form>
     </div>
-    <input type="hidden" name="totp" id="totp" pattern="\d{6}" required>
-
-    <button type="submit" class="btn-primary" id="verify-btn" {% if locked %}disabled{% else %}disabled{% endif %}>
-      Renew session
-      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></svg>
-    </button>
-  </form>
-
-  <form method="POST" action="/app/logout" class="secondary-action">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button type="submit" class="link">Sign out completely</button>
-  </form>
-</div>
-
-<script src="/app/static/totp_boxes.js?v={{ asset_v }}"></script>
+  </div>
+</main>
 {% endblock %}
