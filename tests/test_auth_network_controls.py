@@ -189,3 +189,29 @@ async def test_logo_raw_size_limit(monkeypatch):
     transport = httpx.MockTransport(lambda req: httpx.Response(200, stream=Body()))
     with pytest.raises(ci.UnsafeLogoURL, match="too large"):
         await ci.safe_fetch("https://logo.example/icon", transport=transport)
+
+
+async def test_slug_rollback_registry_unavailable_does_not_disclose_created_credentials(
+    tmp_path, monkeypatch,
+):
+    app, owner_id = _build(tmp_path, monkeypatch)
+    slug = DynamicSlugStore(Database(tmp_path / "dashboard.db")).mint(
+        owner_client_id=owner_id, label="fixture",
+    )
+    registry = tmp_path / "clients.json"
+    backup = registry.with_suffix(".backup")
+
+    def fail_consume(self, slug, resulting_client_id):
+        registry.rename(backup)
+        raise ValueError("fixture lost race")
+
+    monkeypatch.setattr(DynamicSlugStore, "consume", fail_consume)
+    async with _browser(app) as browser:
+        failed = await browser.post(f"/oauth/register/c/{slug.slug}", json={
+            "client_name": "fixture", "redirect_uris": [REDIRECT],
+        })
+        assert failed.status_code == 503
+        assert failed.json() == {"error": "temporarily_unavailable"}
+        _no_cache(failed)
+        assert not registry.exists()
+        assert backup.exists()

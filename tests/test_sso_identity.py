@@ -687,3 +687,123 @@ async def test_dashboard_connector_revocation_audited_when_tokens_db_locked(
         finally:
             blocker.rollback()
             blocker.close()
+
+
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("flow", ["dashboard", "authorize"])
+async def test_sso_callback_registry_unavailable_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, idp: FakeIdP,
+    caplog: pytest.LogCaptureFixture, existing: bool, flow: str,
+) -> None:
+    app, _ = _build(tmp_path, monkeypatch, mode="sso")
+    idp.claims["groups"] = ["tsa-beaconmcp"]
+    registry = tmp_path / "clients.json"
+    backup = registry.with_suffix(".backup")
+    async with _browser(app) as browser:
+        if existing:
+            cb = await _idp_round_trip(browser, idp, "/app/sso", {})
+            assert cb.status_code == 303
+            browser.cookies.clear()
+        if flow == "dashboard":
+            path, data = "/app/sso", {}
+        else:
+            client_id = (await _register(browser)).json()["client_id"]
+            path, data = "/oauth/oidc/start", _authorize_params(client_id)
+
+        before = registry.read_bytes()
+        registry.rename(backup)
+        with caplog.at_level("INFO", logger="beaconmcp.audit"):
+            failed = await _idp_round_trip(browser, idp, path, data)
+        assert failed.status_code == 503
+        assert failed.headers["cache-control"] == "no-store"
+        assert "temporarily unavailable" in failed.text
+        assert "clients.json" not in failed.text and str(tmp_path) not in failed.text
+        assert "beaconmcp_oidc" not in browser.cookies
+        assert "beaconmcp_session" not in browser.cookies
+        if flow == "authorize":
+            assert '<section id="step-done" hidden>' in failed.text
+            assert not _ticket(failed)
+        assert "location" not in failed.headers
+        assert not registry.exists()
+        assert backup.read_bytes() == before
+        failure_event = "dashboard.login.fail" if flow == "dashboard" else "auth.authorize.fail"
+        assert _audit(caplog, failure_event)[-1]["reason"] == "oidc:registry_unavailable"
+
+        backup.rename(registry)
+        retried = await _idp_round_trip(browser, idp, path, data)
+        if flow == "dashboard":
+            assert retried.status_code == 303 and "beaconmcp_session" in browser.cookies
+        else:
+            assert retried.status_code == 200 and _ticket(retried)
+
+
+async def test_finalize_registry_unavailable_consumes_ticket_without_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, idp: FakeIdP,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app, _ = _build(tmp_path, monkeypatch, mode="sso")
+    idp.claims["groups"] = ["tsa-beaconmcp"]
+    registry = tmp_path / "clients.json"
+    backup = registry.with_suffix(".backup")
+    async with _browser(app) as browser:
+        client_id = (await _register(browser)).json()["client_id"]
+        params = _authorize_params(client_id)
+        pending = await _idp_round_trip(browser, idp, "/oauth/oidc/start", params)
+        ticket = _ticket(pending)
+        registry.rename(backup)
+        with caplog.at_level("INFO", logger="beaconmcp.audit"):
+            failed = await browser.post("/oauth/authorize/finalize", data={"ticket": ticket})
+        assert failed.status_code == 503
+        assert failed.json()["error"] == "temporarily_unavailable"
+        assert failed.headers["cache-control"] == "no-store"
+        assert "Start the authorization again" in failed.text
+        assert "location" not in failed.headers and "code" not in failed.json()
+        assert not registry.exists()
+        assert not _audit(caplog, "auth.authorize.ok")
+        assert _audit(caplog, "auth.authorize.fail")[-1]["reason"] == "oidc:registry_unavailable"
+
+        backup.rename(registry)
+        assert ClientStore(registry).get(client_id).owner_client_id is None
+        replay = await browser.post("/oauth/authorize/finalize", data={"ticket": ticket})
+        assert replay.status_code == 400
+        assert ClientStore(registry).get(client_id).owner_client_id is None
+
+        fresh = await _idp_round_trip(browser, idp, "/oauth/oidc/start", params)
+        done = await browser.post("/oauth/authorize/finalize", data={"ticket": _ticket(fresh)})
+        assert done.status_code == 302 and "code" in parse_qs(urlparse(done.headers["location"]).query)
+        assert ClientStore(registry).get(client_id).owner_client_id is not None
+
+
+async def test_dashboard_connector_revoke_registry_unavailable_reports_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, idp: FakeIdP,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    app, _ = _build(tmp_path, monkeypatch, mode="sso")
+    idp.claims["groups"] = ["tsa-beaconmcp"]
+    registry_path = tmp_path / "clients.json"
+    backup = registry_path.with_suffix(".backup")
+    async with _browser(app) as browser:
+        await _idp_round_trip(browser, idp, "/app/sso", {})
+        registry = ClientStore(registry_path)
+        owner = next(c["client_id"] for c in registry.list_clients() if c["sso_subject"])
+        derived, _ = registry.create_dynamic(
+            owner_client_id=owner, name="fixture", registration_source="chatgpt:fixture",
+        )
+        tokens = auth._active_token_store
+        assert tokens is not None
+        bearer, _ = tokens.issue(derived, name="fixture")
+        assert (await browser.get("/app/connectors")).status_code == 200
+        data = {"client_id": derived, "csrf_token": browser.cookies["beaconmcp_csrf_token"]}
+        registry_path.rename(backup)
+        with caplog.at_level("INFO", logger="beaconmcp.audit"):
+            failed = await browser.post("/app/connectors/revoke", data=data)
+        assert failed.status_code == 503 and failed.json()["error"] == "temporarily_unavailable"
+        assert failed.headers["cache-control"] == "no-store"
+        assert not registry_path.exists()
+        assert not _audit(caplog, "auth.client.revoke")
+        assert tokens.validate(bearer) == derived
+        backup.rename(registry_path)
+        assert registry.exists(derived)
+        assert (await browser.post("/app/connectors/revoke", data=data)).status_code == 303
+        assert not registry.exists(derived)
+        assert tokens.validate(bearer) is None

@@ -29,7 +29,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.templating import Jinja2Templates
 
 from .. import audit
-from ..auth import TOTP_REPLAY_MESSAGE, TotpResult
+from ..auth import TOTP_REPLAY_MESSAGE, ClientRegistryUnavailable, TotpResult
 from ..ratelimit import forwarded_host, forwarded_scheme
 from . import csrf as csrf
 from .chat import (
@@ -1077,7 +1077,16 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             target = deps.client_store.get(client_id)  # type: ignore[attr-defined]
             # Only allow revoking clients WE own.
             if target is not None and target.owner_client_id == session.client_id:
-                deps.client_store.revoke(client_id)  # type: ignore[attr-defined]
+                try:
+                    deps.client_store.revoke(client_id)  # type: ignore[attr-defined]
+                except ClientRegistryUnavailable:
+                    # Do not claim a revocation was made while the durable
+                    # registry is unavailable.
+                    return JSONResponse(
+                        {"error": "temporarily_unavailable"},
+                        status_code=503,
+                        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+                    )
                 # OAuth tokens are persisted now: kill them with the client.
                 deps.token_store.revoke_client(client_id)  # type: ignore[attr-defined]
                 audit.emit(
