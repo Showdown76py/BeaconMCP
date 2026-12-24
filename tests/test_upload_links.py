@@ -581,3 +581,33 @@ async def test_fetch_url_refuses_the_hosts_own_lan_address(env, remote) -> None:
     assert res["status"] == "error"
     assert "not allowed" in res["error"]
     assert env.ssh.guest_files == {}
+
+
+@pytest.mark.parametrize('suffix', ['', '.part'])
+async def test_upload_cleanup_preserves_preexisting_staging_file(env, monkeypatch, suffix):
+    monkeypatch.setattr(transfers, 'staged_name', lambda link: 'upload-fixed')
+    link = await _mint(env)
+    existing = env.staging / ('upload-fixed' + suffix)
+    existing.write_bytes(b'preexisting')
+    response = await env.http.put(link['url'], content=b'new')
+    assert response.status_code == 500
+    assert existing.read_bytes() == b'preexisting'
+    assert list(env.staging.iterdir()) == [existing]
+
+async def test_upload_link_on_mount_without_hard_links(env, monkeypatch):
+    import errno
+    import os
+    import sys
+
+    if sys.platform != "linux":
+        pytest.skip("exercises Linux atomic rename")
+
+    def refuse_hard_link(*args):
+        raise OSError(errno.EPERM, "hard links unsupported")
+
+    monkeypatch.setattr(os, "link", refuse_hard_link)
+    link = await _mint(env)
+    response = await env.http.put(link["url"], content=b"test bytes")
+    assert response.status_code == 200
+    assert response.json()["bytes"] == len(b"test bytes")
+    assert not list(env.staging.iterdir())

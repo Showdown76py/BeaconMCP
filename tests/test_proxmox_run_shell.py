@@ -131,3 +131,37 @@ async def test_exec_error_has_no_hint_when_the_os_is_known() -> None:
     res = await _tools(client)["proxmox_run"](node="pve1", vmid=100, command="dir")
     assert res["status"] == "failed"
     assert "guest-get-osinfo" not in res["error"]
+
+async def test_poll_after_expiry_keeps_own_exec_id_not_output(monkeypatch) -> None:
+    from beaconmcp import auth
+
+    client = FakeClient(LINUX)
+    original_post = client.post
+    identity = "alice"
+
+    def start_then_expire(*args, **kwargs):
+        nonlocal identity
+        result = original_post(*args, **kwargs)
+        identity = None
+        return result
+
+    monkeypatch.setattr(client, "post", start_then_expire)
+    monkeypatch.setattr(auth, "current_client_id", lambda: identity)
+    token_ctx = auth.current_bearer_token.set("test-token")
+    try:
+        run = _tools(client)["proxmox_run"]
+        result = await run(node="pve1", vmid=100, command="echo dummy")
+        assert result["status"] == "error"
+        assert result["exec_id"]
+        assert "stdout" not in result and "command" not in result
+
+        identity = "bob"
+        unauthorized = await run(exec_id=result["exec_id"])
+        assert unauthorized["status"] == "error"
+        assert "stdout" not in unauthorized
+
+        identity = "alice"
+        resumed = await run(exec_id=result["exec_id"])
+        assert resumed["status"] == "ok" and resumed["stdout"] == "b\n"
+    finally:
+        auth.current_bearer_token.reset(token_ctx)

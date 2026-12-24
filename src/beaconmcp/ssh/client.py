@@ -14,6 +14,7 @@ from typing import Any
 import asyncssh
 
 from ..config import Config, SSHHost
+from ..utils import session_owner
 
 
 class SSHNotConfiguredError(Exception):
@@ -52,6 +53,7 @@ class SSHExecSession:
     stderr: str = ""
     exit_code: int | None = None
     started_at: float = field(default_factory=time.time)
+    owner: str | None = None
 
 
 _ssh_sessions: dict[str, SSHExecSession] = {}
@@ -80,7 +82,7 @@ def _prune_ssh_sessions() -> None:
         if s.status != "running" and now - s.started_at > _SSH_SESSION_TTL
     ]
     for eid in stale:
-        del _ssh_sessions[eid]
+        _ssh_sessions.pop(eid, None)
 
 
 class HostKeyChangedError(Exception):
@@ -440,8 +442,8 @@ class SSHClient:
     async def exec_command_async(self, host: str, command: str) -> str:
         """Start a long-running command and return an exec_id."""
         _prune_ssh_sessions()
-        exec_id = str(uuid.uuid4())[:8]
-        session = SSHExecSession(exec_id=exec_id, host=host, command=command)
+        exec_id = uuid.uuid4().hex
+        session = SSHExecSession(exec_id=exec_id, host=host, command=command, owner=session_owner())
         _ssh_sessions[exec_id] = session
 
         async def _run() -> None:
@@ -510,10 +512,14 @@ class SSHClient:
 
     @staticmethod
     def get_session(exec_id: str) -> SSHExecSession | None:
-        return _ssh_sessions.get(exec_id)
+        _prune_ssh_sessions()
+        session = _ssh_sessions.get(exec_id)
+        return session if session is not None and session.owner == session_owner() else None
 
     @staticmethod
     def list_sessions() -> list[dict[str, Any]]:
+        _prune_ssh_sessions()
+        owner = session_owner()
         return [
             {
                 "exec_id": s.exec_id,
@@ -522,5 +528,5 @@ class SSHClient:
                 "status": s.status,
                 "elapsed_s": round(time.time() - s.started_at),
             }
-            for s in _ssh_sessions.values()
+            for s in _ssh_sessions.values() if s.owner == owner
         ]

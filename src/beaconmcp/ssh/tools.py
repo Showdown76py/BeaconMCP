@@ -87,13 +87,22 @@ def register_ssh_tools(mcp: MCPServer, ssh_client: SSHClient) -> None:
             return {"status": "running", "exec_id": new_id, "host": host, "elapsed_s": 0}
 
         deadline = time.time() + max_timeout
-        while time.time() < deadline:
-            session = SSHClient.get_session(new_id)
-            if session and session.status != "running":
-                return _session_to_result(new_id, session)
-            await asyncio.sleep(0.5)
+        try:
+            while time.time() < deadline:
+                session = SSHClient.get_session(new_id)
+                if session and session.status != "running":
+                    return _session_to_result(new_id, session)
+                await asyncio.sleep(0.5)
 
-        session = SSHClient.get_session(new_id)
+            session = SSHClient.get_session(new_id)
+        except PermissionError:
+            return {
+                "status": "error", "exec_id": new_id,
+                "error": (
+                    "Request authorization expired or was revoked while waiting. "
+                    "The command may still be running; poll with a valid token for the same client."
+                ),
+            }
         if session and session.status != "running":
             return _session_to_result(new_id, session)
         return {

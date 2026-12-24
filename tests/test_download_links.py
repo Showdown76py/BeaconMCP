@@ -1092,3 +1092,116 @@ async def test_node_copy_is_private_even_with_permissive_umask(env, tmp_path):
     assert target.read_bytes() == b"data"
     assert target.stat().st_mode & 0o777 == 0o600
     assert subprocess.run(["sh", "-c", script]).returncode != 0
+
+
+@pytest.mark.parametrize('vmid', [CT, VM])
+@pytest.mark.parametrize('suffix', ['', '.part'])
+async def test_mint_cleanup_preserves_preexisting_staging_file(env, monkeypatch, vmid, suffix):
+    monkeypatch.setattr(transfers, 'new_link_id', lambda: '0123456789ab')
+    directory = env.staging / transfers.DOWNLOAD_SUBDIR
+    directory.mkdir(parents=True, exist_ok=True)
+    existing = directory / ('dlink-0123456789ab' + suffix)
+    existing.write_bytes(b'preexisting')
+    result = await _mint(env, vmid=vmid)
+    assert result['status'] == 'error'
+    assert existing.read_bytes() == b'preexisting'
+    assert list(directory.iterdir()) == [existing]
+
+
+async def test_authenticated_staging_separate_from_other_clients_and_stdio(env, monkeypatch):
+    from beaconmcp import auth
+
+    env.staging.mkdir(parents=True, exist_ok=True)
+    (env.staging / 'legacy').write_bytes(b'legacy')
+    list_files = env.tools['proxmox_list_transfers']
+    delete = env.tools['proxmox_delete_transfer']
+    download = env.tools['proxmox_download_file']
+    monkeypatch.setattr(auth, 'current_client_id', lambda: 'alice')
+    assert list_files()['files'] == []
+    assert (await download(node=NODE, vmid=VM, source=SRC, dest='same'))['status'] == 'success'
+    alice = Path(list_files()['transfers_dir'])
+    assert alice.name == hashlib.sha256(b'alice').hexdigest()
+    assert [row['name'] for row in list_files()['files']] == ['same']
+    monkeypatch.setattr(auth, 'current_client_id', lambda: 'bob')
+    assert list_files()['files'] == []
+    assert delete(name='same')['status'] == 'error'
+    assert (await download(node=NODE, vmid=VM, source=SRC, dest='same'))['status'] == 'success'
+    assert delete(name='same')['status'] == 'success'
+    assert (alice / 'same').exists()
+    monkeypatch.setattr(auth, 'current_client_id', lambda: None)
+    assert [row['name'] for row in list_files()['files']] == ['legacy']
+    assert delete(name=transfers.CLIENT_SUBDIR)['status'] == 'error'
+
+
+def test_sweep_checks_authenticated_staging_namespaces(tmp_path):
+    owner_dir = tmp_path / transfers.CLIENT_SUBDIR / hashlib.sha256(b'alice').hexdigest()
+    downloads = owner_dir / transfers.DOWNLOAD_SUBDIR
+    downloads.mkdir(parents=True)
+    old = downloads / 'dlink-0123456789ab.part'
+    old.write_bytes(b'old')
+    when = time.time() - transfers.ORPHAN_AGE - 1
+    os.utime(old, (when, when))
+    assert transfers.sweep_orphan_downloads(tmp_path) == 1
+    assert not old.exists()
+
+async def test_download_on_mount_without_hard_links(env, monkeypatch):
+    import errno
+    import os
+    import sys
+
+    if sys.platform != "linux":
+        pytest.skip("exercises Linux atomic rename")
+
+    def refuse_hard_link(*args):
+        raise OSError(errno.ENOTSUP, "hard links unsupported")
+
+    monkeypatch.setattr(os, "link", refuse_hard_link)
+    result = await env.tools["proxmox_download_file"](node=NODE, vmid=VM, source=SRC, dest="result.bin")
+    assert result["status"] == "success"
+    assert (env.staging / "result.bin").is_file()
+    assert not (env.staging / "result.bin.part").exists()
+
+
+@pytest.mark.parametrize("vmid", [CT, VM])
+async def test_download_file_publication_oserror_returns_safe_result(env, monkeypatch, vmid):
+    import errno
+
+    def refuse_publication(part, dest):
+        raise OSError(errno.ENOTSUP, "atomic publication unsupported", "/private/staging/path")
+
+    monkeypatch.setattr(transfers, "publish_noclobber", refuse_publication)
+    result = await env.tools["proxmox_download_file"](node=NODE, vmid=vmid, source=SRC, dest="result.bin")
+    assert result["status"] == "error"
+    assert "Could not stage the download" in result["error"]
+    assert "/private/staging/path" not in result["error"]
+    assert not list(env.staging.iterdir())
+    assert not env.ssh.node_files
+
+
+async def test_download_file_preserves_permission_failure(env, monkeypatch):
+    from beaconmcp import auth
+
+    monkeypatch.setattr(auth, "current_client_id", lambda: None)
+    token = auth.current_bearer_token.set("expired-test-token")
+    try:
+        with pytest.raises(PermissionError):
+            await env.tools["proxmox_download_file"](node=NODE, vmid=VM, source=SRC, dest="result.bin")
+    finally:
+        auth.current_bearer_token.reset(token)
+    assert env.ssh.sftp_gets == 0
+
+
+@pytest.mark.parametrize("vmid", [CT, VM])
+async def test_download_file_does_not_replace_concurrent_destination(env, monkeypatch, vmid):
+    publish = transfers.publish_noclobber
+
+    def concurrent_publication(part, dest):
+        dest.write_bytes(b"existing")
+        publish(part, dest)
+
+    monkeypatch.setattr(transfers, "publish_noclobber", concurrent_publication)
+    result = await env.tools["proxmox_download_file"](node=NODE, vmid=vmid, source=SRC, dest="result.bin")
+    assert result["status"] == "error" and "already exists" in result["error"]
+    assert (env.staging / "result.bin").read_bytes() == b"existing"
+    assert [p.name for p in env.staging.iterdir()] == ["result.bin"]
+    assert not env.ssh.node_files

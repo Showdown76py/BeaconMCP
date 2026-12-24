@@ -197,10 +197,17 @@ def _metric_tool(*args, **kwargs):
                     status = "confirm_unavailable"
                     raise
                 if is_coro:
-                    return await func(*f_args, **f_kwargs)
-                return await anyio.to_thread.run_sync(
-                    partial(func, *f_args, **f_kwargs)
-                )
+                    result = await func(*f_args, **f_kwargs)
+                else:
+                    result = await anyio.to_thread.run_sync(
+                        partial(func, *f_args, **f_kwargs)
+                    )
+                if isinstance(result, dict) and (
+                    result.get("error") or result.get("ok") is False
+                    or result.get("status") in ("error", "failed", "timeout")
+                ):
+                    status = "error"
+                return result
             except anyio.get_cancelled_exc_class():
                 status = "cancelled"
                 raise
