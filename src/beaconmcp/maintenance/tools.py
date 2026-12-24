@@ -61,7 +61,9 @@ def register_maintenance_tools(
         return
 
     @mcp.tool()
-    def beaconmcp_self_update(confirm: bool = False, restart: bool = True) -> dict:
+    def beaconmcp_self_update(
+        confirm: bool = False, restart: bool = True, expected_sha: str | None = None,
+    ) -> dict:
         """Update this BeaconMCP server to the latest upstream revision.
 
         Runs, in order: fetch the target (default branch tip, or newest
@@ -78,7 +80,8 @@ def register_maintenance_tools(
         back to the previous revision if ``/health`` does not answer.
 
         Call ``beaconmcp_check_update`` first and show the user what is
-        about to change — including any new config variables. When the
+        about to change — including any new config variables. Pass its
+        ``latest_sha`` as ``expected_sha`` to bind approval to that revision. When the
         client supports elicitation, the user confirms in a dialog that this
         call opens: call it directly, without asking in chat first. Other
         clients need ``confirm=True``, passed once the user agreed in chat.
@@ -107,7 +110,9 @@ def register_maintenance_tools(
 
         client_id = current_client_id()
         audit.emit("maintenance.self_update.start", client_id=client_id)
-        result = updates.apply_update(restart=restart, config_path=config_path)
+        result = updates.apply_update(
+            restart=restart, config_path=config_path, expected_sha=expected_sha,
+        )
         audit.emit(
             "maintenance.self_update.finish",
             client_id=client_id,

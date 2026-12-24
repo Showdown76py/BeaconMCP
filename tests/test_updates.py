@@ -1060,7 +1060,8 @@ def _exe(path: Path, body: str) -> Path:
 
 
 def _run_watchdog(
-    tmp_path, checkout, from_sha, to_sha, probe_body, *, settle="0", show_body="echo 1; echo 0\n",
+    tmp_path, checkout, from_sha, to_sha, probe_body, *, settle="0", show_body="echo MainPID=1; echo NRestarts=0\n",
+    restart_body="exit 0\n",
 ):
     """Run _WATCHDOG_SCRIPT with fake systemctl, pip and health probe.
 
@@ -1072,7 +1073,8 @@ def _run_watchdog(
     log = tmp_path / "calls.log"
     _exe(
         bindir / "systemctl",
-        f'if [ "$1" = show ]; then\n{show_body}exit 0\nfi\necho "systemctl $*" >> {log}\n',
+        f'if [ "$1" = show ]; then\n{show_body}exit 0\nfi\necho "systemctl $*" >> {log}\n'
+        + restart_body,
     )
     pip = _exe(
         bindir / "fake-pip",
@@ -1102,7 +1104,7 @@ def test_watchdog_keeps_a_healthy_update(tmp_path, checkout, upstream):
 
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert calls.splitlines() == ["systemctl restart beaconmcp"]
-    assert status["outcome"] == "healthy" and status["to"] == to_sha
+    assert status["outcome"] == "healthy_revision_unverified" and status["to"] == to_sha
     assert _head(checkout) == to_sha
 
 
@@ -1125,7 +1127,7 @@ def test_watchdog_rolls_back_an_update_that_never_answers(tmp_path, checkout, up
         f"pip install -e . -c constraints.txt (in {checkout})",
         "systemctl restart beaconmcp",
     ]
-    assert status["outcome"] == "rolled_back"
+    assert status["outcome"] == "rolled_back_revision_unverified"
     assert "rolling back" in proc.stdout
 
 
@@ -1188,14 +1190,14 @@ def test_watchdog_rolls_back_a_crash_loop_that_answers_between_restarts(
     # probe meets a new MainPID: systemd keeps restarting a crashing process.
     show = (
         f'if [ "$(git -C {checkout} rev-parse HEAD)" = "{to_sha}" ]; then '
-        'date +%s%N; else echo 1; fi; echo 0\n'
+        'printf MainPID=; date +%s%N; else echo MainPID=1; fi; echo NRestarts=0\n'
     )
     proc, _, status = _run_watchdog(
         tmp_path, checkout, from_sha, to_sha, "exit 0\n", settle="2", show_body=show,
     )
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert status["outcome"] == "rolled_back"
+    assert status["outcome"] == "rolled_back_revision_unverified"
     assert _head(checkout) == from_sha
 
 
@@ -1375,7 +1377,7 @@ def test_apply_refused_when_self_update_is_disabled(tmp_path, monkeypatch):
     client, _ = _make_client(tmp_path, monkeypatch, allow_self_update=False)
     token = _sign_in(client)
     res = client.post(
-        "/app/api/update/apply", json={"totp": "123456"},
+        "/app/api/update/apply", json={"totp": "123456", "expected_sha": "a" * 40},
         headers={"X-CSRF-Token": token},
     )
     assert res.status_code == 403
@@ -1396,13 +1398,14 @@ def test_apply_runs_the_update_with_a_valid_code(tmp_path, monkeypatch):
 
     monkeypatch.setattr(updates, "apply_update", fake_apply)
     res = client.post(
-        "/app/api/update/apply", json={"totp": "123456"},
+        "/app/api/update/apply", json={"totp": "123456", "expected_sha": "a" * 40},
         headers={"X-CSRF-Token": token},
     )
     assert res.status_code == 200, res.text
     body = res.json()
     assert body["ok"] is True and body["restart_scheduled"] is True
     assert "config_path" in seen
+    assert seen["expected_sha"] == "a" * 40
 
 
 def test_failed_apply_surfaces_a_500(tmp_path, monkeypatch):
@@ -1415,7 +1418,7 @@ def test_failed_apply_surfaces_a_500(tmp_path, monkeypatch):
         ),
     )
     res = client.post(
-        "/app/api/update/apply", json={"totp": "123456"},
+        "/app/api/update/apply", json={"totp": "123456", "expected_sha": "a" * 40},
         headers={"X-CSRF-Token": token},
     )
     assert res.status_code == 500
@@ -1577,3 +1580,67 @@ def test_check_tool_reports_the_self_update_policy(monkeypatch):
     assert out["can_self_update"] is False
     assert any("allow_self_update" in b for b in out["blockers"])
 
+
+
+def test_update_refuses_changed_preview(checkout, upstream, stub_side_effects):
+    before = _head(checkout)
+    _advance(upstream, "first")
+    preview = _head(upstream)
+    _advance(upstream, "second")
+    result = updates.apply_update(install=_install(checkout), expected_sha=preview)
+    assert not result.ok
+    assert "target changed" in result.message
+    assert _head(checkout) == before
+
+
+def test_watchdog_preserves_new_tracked_edits(tmp_path, checkout, upstream):
+    before = _head(checkout)
+    _advance(upstream, "updated", {"pyproject.toml": "[project]\nname = 'updated'\n"})
+    _run("git", "pull", "--ff-only", cwd=checkout)
+    after = _head(checkout)
+    local_file = checkout / "pyproject.toml"
+    local_file.write_text("operator edit")
+    proc, calls, status = _run_watchdog(tmp_path, checkout, before, after, "exit 1\n")
+    assert proc.returncode != 0
+    assert status["outcome"] == "rollback_dirty"
+    assert _head(checkout) == after
+    assert local_file.read_text() == "operator edit"
+    assert "pip install" not in calls
+
+
+def test_watchdog_failed_restart_is_not_healthy(tmp_path, checkout, upstream):
+    before = _head(checkout)
+    _advance(upstream, "updated")
+    _run("git", "pull", "--ff-only", cwd=checkout)
+    after = _head(checkout)
+    proc, calls, status = _run_watchdog(
+        tmp_path, checkout, before, after, "exit 0\n", restart_body="exit 1\n",
+    )
+    assert proc.returncode != 0
+    assert status["outcome"] == "restart_failed"
+    assert _head(checkout) == after
+    assert calls.splitlines() == ["systemctl restart beaconmcp"]
+
+
+def test_watchdog_zero_pid_is_not_healthy(tmp_path, checkout, upstream):
+    before = _head(checkout)
+    _advance(upstream, "updated")
+    _run("git", "pull", "--ff-only", cwd=checkout)
+    proc, _, status = _run_watchdog(
+        tmp_path, checkout, before, _head(checkout), "exit 0\n",
+        show_body="echo MainPID=0; echo NRestarts=0\n",
+    )
+    assert proc.returncode != 0
+    assert status["outcome"] == "rollback_unhealthy"
+
+
+def test_watchdog_named_identity_accepts_reversed_order(tmp_path, checkout, upstream):
+    before = _head(checkout)
+    _advance(upstream, "updated")
+    _run("git", "pull", "--ff-only", cwd=checkout)
+    proc, _, status = _run_watchdog(
+        tmp_path, checkout, before, _head(checkout), "exit 0\n",
+        show_body="echo NRestarts=0; echo MainPID=1\n",
+    )
+    assert proc.returncode == 0
+    assert status["outcome"] == "healthy_revision_unverified"

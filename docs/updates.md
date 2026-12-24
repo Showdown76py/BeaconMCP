@@ -100,10 +100,10 @@ with `systemd-run` (a plain child would be killed with the service's cgroup). It
 2. waits up to 90 seconds for `/health` to answer, then requires it to keep answering for 30
    seconds with the same main PID and restart count (a process that crashes and is restarted by
    systemd every few seconds can answer every single probe);
-3. otherwise runs `git reset --hard <previous revision>`, reinstalls the previous pinned
+3. otherwise verifies the checkout is unchanged and runs `git reset --keep <previous revision>`, reinstalls the previous pinned
    dependencies and restarts again.
 
-The outcome (`healthy`, `rolled_back`, `rollback_unhealthy`, `rollback_failed`, or `superseded`
+The outcome (`healthy_revision_unverified`, `rolled_back_revision_unverified`, `rollback_unhealthy`, `rollback_failed`, `rollback_dirty`, `restart_failed`, `rollback_restart_failed`, `rollback_dependencies_failed`, or `superseded`
 when another update moved the checkout in the meantime, which the watchdog then leaves alone) is
 written to `.beaconmcp-update.json` at the root of the checkout, and `beaconmcp_check_update`
 reports it as `last_update`. While that file still says `pending` (the watchdog is waiting), a new
@@ -201,3 +201,5 @@ The `finish` events carry `ok`, `from_ref`, `to_ref` and `rolled_back`, so a rol
 the log without reading the tool output. A rollback done by the post-restart watchdog happens after
 the server answered, so it lands in `.beaconmcp-update.json` and in the journal of its transient
 unit (`journalctl -u 'beaconmcp-update-*'`) instead.
+
+The dashboard binds approval to the exact preview commit; MCP callers should pass the preview’s `latest_sha` as `expected_sha`. Rollback refuses changed tracked files or a superseded checkout. The health probe and stable systemd PID do not attest the revision served by the process; successful probe outcomes explicitly mark that limitation.
