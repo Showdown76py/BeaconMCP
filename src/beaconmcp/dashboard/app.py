@@ -29,7 +29,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.templating import Jinja2Templates
 
 from .. import audit
-from ..auth import TOTP_REPLAY_MESSAGE, TotpResult
+from ..auth import TOTP_REPLAY_MESSAGE, ClientRegistryUnavailable, TotpResult
 from ..ratelimit import forwarded_host, forwarded_scheme
 from . import csrf as csrf
 from .chat import (
@@ -274,6 +274,12 @@ def _load_session(request: Request, deps: DashboardDeps) -> Session | None:
         return None
     session = deps.session_store.load(session_id)
     if session:
+        exists = getattr(deps.client_store, "exists", None)
+        if callable(exists) and not exists(session.client_id):
+            bearer = deps.session_store.delete(session.session_id)
+            if bearer:
+                deps.token_store.revoke(bearer)
+            return None
         sso_session = _is_sso_user(deps, session.client_id)
         stale_kind = (not deps.builtin_login and not sso_session) or (
             sso_session and not deps.sso_label
@@ -1073,7 +1079,16 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             target = deps.client_store.get(client_id)  # type: ignore[attr-defined]
             # Only allow revoking clients WE own.
             if target is not None and target.owner_client_id == session.client_id:
-                deps.client_store.revoke(client_id)  # type: ignore[attr-defined]
+                try:
+                    deps.client_store.revoke(client_id)  # type: ignore[attr-defined]
+                except ClientRegistryUnavailable:
+                    # Do not claim a revocation was made while the durable
+                    # registry is unavailable.
+                    return JSONResponse(
+                        {"error": "temporarily_unavailable"},
+                        status_code=503,
+                        headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+                    )
                 # OAuth tokens are persisted now: kill them with the client.
                 deps.token_store.revoke_client(client_id)  # type: ignore[attr-defined]
                 audit.emit(

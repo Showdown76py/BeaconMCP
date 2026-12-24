@@ -76,6 +76,14 @@ day only, and rotated-out tokens disappear with the sign-in they belonged to.
 `clients.json` when it changes on disk, and the revoked client's bearers, refresh tokens and named
 API tokens are refused from its next request on.
 
+The server and CLI must use the same client-store path on a POSIX host
+(Linux, Docker, or macOS); writes use an inter-process lock and atomic
+replacement. Do not remove the adjacent lock file while any process is
+running. New dynamically registered clients retain and require their
+registered callback URI; existing clients without URI metadata keep the
+configured trusted-origin policy. Reconnect existing clients if you need
+the per-registration URI check.
+
 `security_end_session` lets a client revoke its own bearer at the end of a task, which is a cheap way
 to shrink the replay window.
 

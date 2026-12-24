@@ -98,6 +98,13 @@ With that:
 
 Register BeaconMCP at your provider as a confidential client (authorization code, PKCE) with the
 redirect URI `https://<host>/oauth/oidc/callback`; see [Ory Hydra](#ory-hydra) for an example.
+Discovery endpoints must be absolute HTTPS URLs, without user information or fragments.
+HTTP is accepted only for localhost/loopback endpoints when the configured issuer itself is an
+HTTP localhost/loopback address (local development). Different HTTPS endpoint hosts are allowed.
+OAuth credentials, authorization tickets and codes are returned with non-cacheable responses.
+Remote client logos use direct HTTPS with checked public addresses, not environment proxies.
+Their fetch has a 10-second wall-clock budget including DNS and redirects; encoded responses
+are refused, and unencoded raster bodies are limited to 256 KiB.
 
 ### Allow rules
 

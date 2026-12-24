@@ -880,6 +880,12 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             return {}, JSONResponse({"error": "unsupported_response_type"}, status_code=400)
         if not client_id or not client_store.exists(client_id):
             return {}, JSONResponse({"error": "unauthorized_client"}, status_code=400)
+        registered = client_store.get(client_id)
+        if registered is None or (
+            registered.redirect_uris is not None
+            and not auth.redirect_uri_registered(redirect_uri, registered.redirect_uris)
+        ):
+            return {}, JSONResponse({"error": "invalid_request", "error_description": "redirect_uri not registered for client"}, status_code=400)
         parsed = urlparse(redirect_uri)
         if parsed.scheme not in ("https", "http") or not parsed.netloc:
             return {}, JSONResponse(
@@ -1134,6 +1140,12 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         )
         return HTMLResponse(page, headers=oauth_ui.SECURITY_HEADERS)
 
+    def _sensitive_json(payload: dict[str, Any], *, status_code: int = 200) -> Response:
+        return JSONResponse(
+            payload, status_code=status_code,
+            headers=oauth_ui.SENSITIVE_HEADERS,
+        )
+
     def _authorize_redirect(normalized: dict[str, str]) -> Response:
         """Mint the authorization code and bounce back to the OAuth client."""
         redirect_uri = normalized["redirect_uri"]
@@ -1149,7 +1161,9 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         parsed = urlparse(redirect_uri)
         sep = "&" if parsed.query else "?"
         location = f"{redirect_uri}{sep}{urlencode(query)}"
-        return Response(status_code=302, headers={"Location": location})
+        return Response(status_code=302, headers={
+            "Location": location, **oauth_ui.SENSITIVE_HEADERS,
+        })
 
     def _authorize_approved(
         request: Request, normalized: dict[str, str], *, as_json: bool = False,
@@ -1167,7 +1181,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             pending_binds[ticket] = bind_owner
         access_expires_at = time.time() + TokenStore.TOKEN_TTL
         if as_json or _wants_json_authorize(request):
-            return JSONResponse({
+            return _sensitive_json({
                 "ok": True,
                 "ticket": ticket,
                 "ticket_expires_at": ticket_expires_at,
@@ -1286,17 +1300,35 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 },
                 status_code=400,
             )
-        if bind_owner is not None and not client_store.bind_owner(
-            normalized["client_id"], bind_owner,
-        ):
-            # another sso account finished first
-            return JSONResponse(
-                {
-                    "error": "access_denied",
-                    "error_description": "This connector belongs to another account.",
-                },
-                status_code=403,
-            )
+        if bind_owner is not None:
+            try:
+                bound = client_store.bind_owner(normalized["client_id"], bind_owner)
+            except auth.ClientRegistryUnavailable:
+                # The approval ticket was already consumed. Do not retry a
+                # bind using cached identity/ownership or reuse this consent.
+                audit.emit(
+                    "auth.authorize.fail", client_id=normalized["client_id"],
+                    reason="oidc:registry_unavailable", ip=_ip(request),
+                )
+                return _sensitive_json(
+                    {
+                        "error": "temporarily_unavailable",
+                        "error_description": (
+                            "Authorization is temporarily unavailable. "
+                            "Start the authorization again later."
+                        ),
+                    },
+                    status_code=503,
+                )
+            if not bound:
+                # another sso account finished first
+                return JSONResponse(
+                    {
+                        "error": "access_denied",
+                        "error_description": "This connector belongs to another account.",
+                    },
+                    status_code=403,
+                )
         audit.emit(
             "auth.authorize.ok", client_id=normalized["client_id"],
             ip=client_ip(request, tuple(config.server.trusted_proxies)),
@@ -1352,7 +1384,9 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 "The SSO provider can't be reached right now. Use your 2FA code instead.",
                 status=502,
             )
-        response = Response(status_code=303, headers={"Location": url})
+        response = Response(
+            status_code=303, headers={"Location": url, **oauth_ui.SENSITIVE_HEADERS},
+        )
         trusted = tuple(config.server.trusted_proxies)
         response.set_cookie(
             OIDC_COOKIE, binding,
@@ -1410,7 +1444,19 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             logging.getLogger("beaconmcp").warning("oidc sign-in failed: %s", exc)
             return _fail("invalid", "SSO sign-in failed. Use your 2FA code instead.")
 
-        rule, bind_owner = _sso_rule_for(client_id, claims)
+        try:
+            rule, bind_owner = _sso_rule_for(client_id, claims)
+        except auth.ClientRegistryUnavailable:
+            response = _fail(
+                "registry_unavailable",
+                "SSO sign-in is temporarily unavailable. Start the authorization again later.",
+                status=503,
+            )
+            # Browser authorize errors usually render a form with HTTP 200.
+            # An unavailable registry must report the actual service error.
+            response.status_code = 503
+            response.headers.update(oauth_ui.SENSITIVE_HEADERS)
+            return response
         if rule is None:
             return _fail(
                 "not_allowed",
@@ -1446,7 +1492,9 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         except oidc.OidcError as exc:
             logging.getLogger("beaconmcp").warning("oidc start failed: %s", exc)
             return RedirectResponse("/app/login?sso_error=unreachable", status_code=303)
-        response = Response(status_code=303, headers={"Location": url})
+        response = Response(
+            status_code=303, headers={"Location": url, **oauth_ui.SENSITIVE_HEADERS},
+        )
         response.set_cookie(
             OIDC_COOKIE, binding,
             max_age=int(oidc.PENDING_TTL), path=OIDC_COOKIE_PATH,
@@ -1474,7 +1522,22 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         except oidc.OidcError as exc:
             logging.getLogger("beaconmcp").warning("oidc sign-in failed: %s", exc)
             return _fail("failed", "invalid")
-        user = _sso_user_for(claims)
+        try:
+            user = _sso_user_for(claims)
+        except auth.ClientRegistryUnavailable:
+            audit.emit("dashboard.login.fail", reason="oidc:registry_unavailable", ip=ip)
+            response = _sensitive_json(
+                {
+                    "error": "temporarily_unavailable",
+                    "error_description": (
+                        "SSO sign-in is temporarily unavailable. "
+                        "Return to login and try again later."
+                    ),
+                },
+                status_code=503,
+            )
+            response.delete_cookie(OIDC_COOKIE, path=OIDC_COOKIE_PATH)
+            return response
         hook = sso_hooks.get("dashboard")
         if user is None or hook is None:
             return _fail("not_allowed", "not_allowed")
@@ -1727,7 +1790,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             grant = token_store.issue_oauth(client_id)
             auth_events.inc(kind="token", outcome="ok")
             audit.emit("auth.token.issue", client_id=client_id, grant_type=grant_type)
-            return JSONResponse({
+            return _sensitive_json({
                 "access_token": grant.access_token,
                 "token_type": "bearer",
                 "expires_in": grant.expires_in,
@@ -1742,7 +1805,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             grant = token_store.issue_oauth(client_id, refresh=True)
             auth_events.inc(kind="token", outcome="ok")
             audit.emit("auth.token.issue", client_id=client_id, grant_type=grant_type)
-            return JSONResponse({
+            return _sensitive_json({
                 "access_token": grant.access_token,
                 "token_type": "bearer",
                 "expires_in": grant.expires_in,
@@ -1773,7 +1836,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             audit.emit(
                 "auth.token.refresh", client_id=client_id, family_id=family_id,
             )
-            return JSONResponse({
+            return _sensitive_json({
                 "access_token": grant.access_token,
                 "token_type": "bearer",
                 "expires_in": grant.expires_in,
@@ -1809,7 +1872,10 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 name=meta["client_name"],
                 logo_uri=meta["logo_uri"],
                 client_uri=meta["client_uri"],
+                redirect_uris=tuple(meta["redirect_uris"]),
             )
+        except auth.ClientRegistryUnavailable:
+            return JSONResponse({"error": "temporarily_unavailable"}, status_code=503)
         except auth.OpenDcrFull:
             return JSONResponse(
                 {"error": "temporarily_unavailable",
@@ -1817,7 +1883,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 status_code=503,
             )
         audit.emit("auth.register", client_id=new_id, via="dcr", ip=ip)
-        return JSONResponse({
+        return _sensitive_json({
             "client_id": new_id,
             "client_secret": new_secret,
             "client_id_issued_at": int(time.time()),
@@ -1934,6 +2000,17 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                     "WWW-Authenticate": f'Bearer realm="beaconmcp", error="invalid_token", resource_metadata="{resource_meta}"',
                 },
             )
+
+        # Populate the SDK's transport principal after BeaconMCP has
+        # authenticated the request. The SDK binds legacy sessions to this
+        # stable client identity; rotating a token for the same client does
+        # not change the principal. No additional privileges are granted.
+        from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+        from mcp.server.auth.provider import AccessToken as MCPAccessToken
+
+        request.scope["user"] = AuthenticatedUser(MCPAccessToken(
+            token=bearer, client_id=client_id, scopes=[],
+        ))
 
         # Expose the bearer to downstream MCP tools via ContextVar so
         # security_end_session can revoke it after responding.
@@ -2070,7 +2147,10 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 registration_source=f"chatgpt:{slug}",
                 logo_uri=meta["logo_uri"],
                 client_uri=meta["client_uri"],
+                redirect_uris=tuple(meta["redirect_uris"]),
             )
+        except auth.ClientRegistryUnavailable:
+            return JSONResponse({"error": "temporarily_unavailable"}, status_code=503)
         except ValueError:
             return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
 
@@ -2079,7 +2159,15 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         except Exception:
             # Lost the race or slug expired between load + consume. Roll
             # back the just-created client to keep state consistent.
-            client_store.revoke(new_client_id)
+            try:
+                client_store.revoke(new_client_id)
+            except auth.ClientRegistryUnavailable:
+                # Do not silently report successful rollback or publish the
+                # just-created credentials while the registry is missing.
+                logging.getLogger("beaconmcp").error(
+                    "DCR rollback failed: client registry unavailable",
+                )
+                return _sensitive_json({"error": "temporarily_unavailable"}, status_code=503)
             return JSONResponse(
                 {"error": "invalid_client_metadata",
                  "error_description": "bootstrap slug already used"},
@@ -2089,7 +2177,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         # RFC 7591 response. We advertise only the grant and methods we
         # actually honor; clients that expected client_credentials here
         # should not be using DCR.
-        return JSONResponse({
+        return _sensitive_json({
             "client_id": new_client_id,
             "client_secret": new_client_secret,
             "client_id_issued_at": int(row.created_at),

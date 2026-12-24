@@ -18,7 +18,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 import jwt
@@ -173,9 +173,31 @@ class OidcProvider:
             raise OidcError(
                 f"discovery issuer mismatch: {data.get('issuer')!r} != {self.cfg.issuer!r}"
             )
+        issuer = urlsplit(self.cfg.issuer)
+        localhost = ("localhost", "127.0.0.1", "::1")
+        local_dev = issuer.scheme == "http" and issuer.hostname in localhost
         for key in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
-            if not isinstance(data.get(key), str) or not data[key]:
+            value = data.get(key)
+            if not isinstance(value, str) or not value:
                 raise OidcError(f"discovery doc has no {key}")
+            try:
+                endpoint = urlsplit(value)
+                valid = (
+                    bool(endpoint.hostname)
+                    and endpoint.username is None
+                    and endpoint.password is None
+                    and "#" not in value
+                    and not any(ch.isspace() or ord(ch) < 32 or ch == chr(92) for ch in value)
+                    and (endpoint.port is None or endpoint.port > 0)
+                    and (
+                        endpoint.scheme == "https"
+                        or (local_dev and endpoint.scheme == "http" and endpoint.hostname in localhost)
+                    )
+                )
+            except ValueError:
+                valid = False
+            if not valid:
+                raise OidcError(f"discovery doc has invalid {key}")
         self._metadata, self._metadata_at = data, now
         return data
 
