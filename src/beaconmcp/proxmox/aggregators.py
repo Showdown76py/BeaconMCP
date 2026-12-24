@@ -165,10 +165,16 @@ def _guest_locations(client: ProxmoxClient) -> dict[int, list[tuple[str, str]]]:
         for vm_type in ("qemu", "lxc"):
             data = client.get(n, f"nodes/{n}/{vm_type}")
             if not isinstance(data, list):
-                raise ValueError(f"Cannot establish unique guest location: inventory unavailable for {n}/{vm_type}.")
+                raise ValueError(
+                    f"Cannot establish unique guest location: inventory unavailable for {n}/{vm_type}. "
+                    "Verify the target and use an explicit node with a single-guest tool."
+                )
             for vm in data:
                 if not isinstance(vm, dict) or not str(vm.get("vmid", "")).isdigit():
-                    raise ValueError(f"Cannot establish unique guest location: incomplete inventory for {n}/{vm_type}.")
+                    raise ValueError(
+                        f"Cannot establish unique guest location: incomplete inventory for {n}/{vm_type}. "
+                        "Verify the target and use an explicit node with a single-guest tool."
+                    )
                 locations.setdefault(int(vm["vmid"]), []).append((n, vm_type))
     return locations
 
@@ -348,8 +354,12 @@ def register_aggregator_tools(
     ) -> dict[str, Any]:
         """Run ``start``/``stop``/``restart`` on many VMs/CTs in parallel.
 
-        Locates each VMID across the cluster, fires the action, and collects
-        per-VM UPIDs (or errors) in one response. ``force`` applies only to stop.
+        Locates each VMID across all configured nodes, fires the action, and
+        collects per-VM UPIDs (or errors). Without a complete inventory it cannot
+        distinguish a unique guest from another guest with the same ID on an
+        independent Proxmox installation. If a node is unreachable, verify the
+        intended target and use an explicit node with a single-guest tool.
+        ``force`` applies only to stop.
         Restart is always a graceful reboot; forced restart is not supported.
         Capped at 50 VMs per call to prevent runaway fan-out; split larger lists client-side.
         """
