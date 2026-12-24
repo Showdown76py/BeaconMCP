@@ -123,8 +123,10 @@ server:
 
   # true: refuse a tool that needs confirmation when the client cannot show
   # the dialog, instead of running it. Default false (run as before).
-  # The dashboard chat and panels keep working in strict mode: their calls
-  # already went through the chat approval card or a panel click.
+  # With no explicit confirm_tools, strict mode also gates shell execution,
+  # file operations and disruptive lifecycle actions. An explicit list
+  # overrides that default. The dashboard chat asks for approval; panels
+  # refuse server-gated actions rather than approve the dialog themselves.
   # confirm_strict: false
 
   # Optional SSO on /oauth/authorize through an OpenID Connect provider

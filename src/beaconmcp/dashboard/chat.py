@@ -20,6 +20,7 @@ import logging
 import sys
 import time
 import traceback
+import uuid
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Protocol, runtime_checkable
@@ -351,16 +352,30 @@ _PANEL_CONFIG_KEYS: frozenset[str] = frozenset({
 })
 
 
+_PANEL_READ_TOOLS = frozenset({
+    "proxmox_vm_panel", "cluster_overview_interactive", "proxmox_logs_panel",
+})
+
+
 def panel_call_allowed(name: str, args: Any) -> bool:
-    """Return True when a panel may issue this ``tools/call`` unattended."""
-    if name in _PANEL_CALL_EXEMPT:
+    """Only bundled panel operations with explicit shapes may run unattended.
+
+    A configured server confirmation always takes precedence over a panel.
+    """
+    if not isinstance(args, dict) or _server_rule_requires_confirmation(name, args):
+        return False
+    if name in _PANEL_READ_TOOLS:
         return True
+    if name in _PANEL_CALL_EXEMPT:
+        return set(args) == {"node", "vmid"}
     if name == "proxmox_vm_config":
-        updates = args.get("updates") if isinstance(args, dict) else None
-        if not updates:
-            return True  # reading a config, not writing one
-        return isinstance(updates, dict) and set(updates).issubset(_PANEL_CONFIG_KEYS)
-    return not _tool_call_requires_confirmation(name, args)
+        if not set(args).issubset({"node", "vmid", "updates", "fields"}):
+            return False
+        updates = args.get("updates")
+        return updates is None or (
+            isinstance(updates, dict) and set(updates).issubset(_PANEL_CONFIG_KEYS)
+        )
+    return False
 
 
 # Cap on what one panel's ``ui/update-model-context`` may inject, so a
@@ -477,6 +492,8 @@ class FakeChatEngine:
             if self.script.delay_ms:
                 await asyncio.sleep(self.script.delay_ms / 1000)
             yield event
+            if isinstance(event, ToolConfirmRequired) and turn.confirm_tool is not None:
+                await turn.confirm_tool(event)
 
     async def title(self, *, model: str, user_text: str) -> str | None:
         self.title_calls.append(user_text)
@@ -629,7 +646,9 @@ class GeminiChatEngine:
                     yielded_any = True
                     yield event
                 return
-            except BaseException as e:  # noqa: BLE001
+            except (asyncio.CancelledError, GeneratorExit):
+                raise
+            except Exception as e:  # noqa: BLE001
                 leaf = _unwrap_exception(e)
                 traceback.print_exception(e, file=sys.stderr)
 
@@ -736,6 +755,16 @@ class GeminiChatEngine:
         # tools point at instead of showing their JSON. It initializes
         # before yielding, so handshake failures surface when entering it;
         # the stack keeps them reportable as an ErrorEvent.
+        approval_in_flight = False
+
+        async def _answer_server(context, params):
+            if not approval_in_flight:
+                from mcp import types as mcp_types
+                return mcp_types.ErrorData(
+                    code=mcp_types.INVALID_REQUEST, message="No current approved tool call",
+                )
+            return await approve_server_confirmation(context, params)
+
         stack = AsyncExitStack()
         try:
             session = await stack.enter_async_context(
@@ -748,7 +777,7 @@ class GeminiChatEngine:
                     # the server's own dialog would ask (see
                     # _tool_call_requires_confirmation), so accept it and
                     # keep working under server.confirm_strict.
-                    elicitation_callback=approve_server_confirmation,
+                    elicitation_callback=_answer_server,
                 )
             )
             # Already initialized: returns the cached handshake result.
@@ -1001,7 +1030,8 @@ class GeminiChatEngine:
                         )
 
                         response_parts: list = []
-                        for _fc_part, fc, fc_id, args in selected_fc:
+                        for _fc_part, fc, _provider_id, args in selected_fc:
+                            fc_id = uuid.uuid4().hex
                             name = getattr(fc, "name", "")
                             seen_tool_ids.add(fc_id)
                             tool_starts[fc_id] = time.monotonic()
@@ -1013,7 +1043,8 @@ class GeminiChatEngine:
                             start = tool_starts.pop(fc_id, time.monotonic())
 
                             approved = True
-                            if _tool_call_requires_confirmation(name, args):
+                            needs_confirmation = _tool_call_requires_confirmation(name, args)
+                            if needs_confirmation:
                                 req = ToolConfirmRequired(
                                     id=fc_id, name=name, args=args,
                                 )
@@ -1063,6 +1094,7 @@ class GeminiChatEngine:
 
                             ui: dict[str, Any] | None = None
                             try:
+                                approval_in_flight = needs_confirmation and approved
                                 result = await session.call_tool(name, args)
                                 payload = _mcp_call_result_to_response(result)
                                 status = (
@@ -1084,6 +1116,8 @@ class GeminiChatEngine:
                             except Exception as e:  # noqa: BLE001
                                 payload = {"error": str(e)}
                                 status = "error"
+                            finally:
+                                approval_in_flight = False
                             duration = int((time.monotonic() - start) * 1000)
 
                             yield ToolCallEnd(

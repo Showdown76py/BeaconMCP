@@ -34,12 +34,15 @@ Outside the chat, BeaconMCP itself asks for a confirmation on a short list of to
 calls that carry host-reaching keys. MCP 2026-07-28 clients get it as an `input_required`
 round trip, the answer is bound to that exact call so it can't be replayed on other arguments.
 Clients without form elicitation (claude.ai today) are not
-asked and the tool runs; set `server.confirm_strict: true` to refuse instead. The dashboard chat and
-panels are not affected by strict mode: their sessions accept the server's dialog, and the chat
-card is raised for every call the server would ask about, so the human is still asked once.
+asked and the tool runs; set `server.confirm_strict: true` to refuse instead. Without an explicit
+`confirm_tools` override, strict mode also gates command execution, file operations and disruptive
+guest lifecycle operations. The dashboard chat requests an explicit decision before responding to
+the server form; panels do not answer server forms. A server-gated action must go through chat.
+Elicitation is a client-mediated safety prompt, not identity or authorization; only give trusted
+clients the privileges they need.
 
-The interactive panels are the one place a gated tool runs without that modal, and only for a
-closed list: starting, stopping and restarting a single guest, and resizing its CPU or memory.
+The interactive panels can act only on a closed list of explicitly allowed panel tools and,
+when the server does not require confirmation for the action, starting, stopping and restarting a single guest, and resizing its CPU or memory.
 That is a different question from the one the modal answers — the modal exists because the model's
 input is untrusted, and a panel button is a human click on a labelled control. Everything else a
 panel asks for is refused outright, including any `proxmox_vm_config` key that is not sizing. The

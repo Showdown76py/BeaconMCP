@@ -215,7 +215,7 @@ def test_backup_restore_without_force_not_gated() -> None:
 
 
 def test_dry_run_and_unlisted() -> None:
-    assert not _need("proxmox_vm_create", config={"hookscript": "x"}, dry_run=True)
+    assert _need("proxmox_vm_create", config={"hookscript": "x"}, dry_run=True)
     assert not _needs_confirmation("proxmox_vm_create", {"config": {"hookscript": "x"}}, [])
 
 
@@ -368,7 +368,7 @@ def test_requires_confirmation_public_rule() -> None:
     from beaconmcp import confirm
 
     assert confirm.requires_confirmation("bmc_power_off", {})
-    assert not confirm.requires_confirmation("bmc_power_off", {"dry_run": True})
+    assert confirm.requires_confirmation("bmc_power_off", {"dry_run": True})
     assert not confirm.requires_confirmation("proxmox_vm_start", {"vmid": 1})
     assert confirm.requires_confirmation("proxmox_vm_start", {"vmid": 1}, tools={"proxmox_vm_start"})
 
@@ -639,3 +639,16 @@ async def test_hidden_param_not_in_input_schema() -> None:
         tools = {t.name: t for t in (await client.list_tools()).tools}
     assert set(tools["bmc_power_off"].input_schema["properties"]) == {"device_id", "force"}
     assert RESOLVE_KW not in tools["proxmox_vm_start"].input_schema.get("properties", {})
+
+
+def test_strict_defaults_expand_confirmation_policy() -> None:
+    from beaconmcp import confirm
+
+    try:
+        active = confirm.set_active_tools(None, strict=True)
+        assert {"ssh_run", "proxmox_run", "vm_bulk_action", "proxmox_vm_stop"} <= active
+        assert confirm.requires_confirmation("ssh_run", {"command": "ls"})
+        assert not confirm.requires_confirmation("ssh_run", {"exec_id": "test"})
+        assert confirm.set_active_tools(["ssh_run"], strict=True) == frozenset({"ssh_run"})
+    finally:
+        confirm.set_active_tools(None)

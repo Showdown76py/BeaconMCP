@@ -722,12 +722,12 @@ function renderToolCard(tc, msgId) {
   }
   if (tc.status === "awaiting_confirm") {
     const approve = h("button", {
-      type: "button", class: "btn btn-approve",
-      onClick: () => sendConfirmation(tc.id, true, approve, reject),
+      type: "button", class: "btn btn-approve", disabled: !tc.approval_id,
+      onClick: () => sendConfirmation(tc.approval_id, true, approve, reject),
     }, [icon("check", 13), h("span", { text: "Approve" })]);
     const reject = h("button", {
-      type: "button", class: "btn btn-reject",
-      onClick: () => sendConfirmation(tc.id, false, approve, reject),
+      type: "button", class: "btn btn-reject", disabled: !tc.approval_id,
+      onClick: () => sendConfirmation(tc.approval_id, false, approve, reject),
     }, [icon("x", 13), h("span", { text: "Reject" })]);
     inner.append(h("div", { class: "confirm-actions", style: { marginTop: "10px" } }, [approve, reject]));
   }
@@ -745,12 +745,12 @@ function renderConfirmCard(tc, msgId) {
 
   const actions = h("div", { class: "confirm-actions" });
   const approve = h("button", {
-    type: "button", class: "btn btn-approve",
-    onClick: () => sendConfirmation(tc.id, true, approve, reject),
+    type: "button", class: "btn btn-approve", disabled: !tc.approval_id,
+    onClick: () => sendConfirmation(tc.approval_id, true, approve, reject),
   }, [icon("check", 13), h("span", { text: "Approve and run" })]);
   const reject = h("button", {
-    type: "button", class: "btn btn-reject",
-    onClick: () => sendConfirmation(tc.id, false, approve, reject),
+    type: "button", class: "btn btn-reject", disabled: !tc.approval_id,
+    onClick: () => sendConfirmation(tc.approval_id, false, approve, reject),
   }, [icon("x", 13), h("span", { text: "Reject" })]);
   actions.append(approve, reject);
 
@@ -1625,7 +1625,8 @@ function handleEvent({ event, data }, assistantMsg, row, toolCardMap, thinkingCt
         closeStreamingBody(layout);
         const tc = {
           id: data.id, name: data.name, args: data.args || {},
-          status: "awaiting_confirm", preview: null, duration_ms: null,
+          status: "awaiting_confirm", approval_id: data.approval_id,
+          preview: null, duration_ms: null,
         };
         assistantMsg.tool_calls.push(tc);
         const card = renderToolCard(tc, assistantMsg.id);
@@ -1633,6 +1634,9 @@ function handleEvent({ event, data }, assistantMsg, row, toolCardMap, thinkingCt
         insertStreamNode(layout.row, card);
       } else {
         entry.tc.status = "awaiting_confirm";
+        entry.tc.approval_id = data.approval_id;
+        entry.tc.name = data.name;
+        entry.tc.args = data.args || {};
         const fresh = renderToolCard(entry.tc, assistantMsg.id);
         entry.card.replaceWith(fresh);
         entry.card = fresh;

@@ -14,6 +14,8 @@ pending call.
 from __future__ import annotations
 
 import asyncio
+import secrets
+import time
 from dataclasses import dataclass
 
 
@@ -21,25 +23,34 @@ from dataclasses import dataclass
 class _Pending:
     future: asyncio.Future[bool]
     session_id: str
+    deadline: float
 
 
 class ConfirmationStore:
-    """Maps tool-call ids to pending approval futures."""
+    """Maps unguessable, server-issued approval IDs to session-bound futures."""
 
     def __init__(self) -> None:
         self._pending: dict[str, _Pending] = {}
 
-    def create(self, *, call_id: str, session_id: str) -> asyncio.Future[bool]:
+    def create(self, *, session_id: str) -> tuple[str, asyncio.Future[bool]]:
         """Register a pending approval. Returns the future the engine awaits."""
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         fut: asyncio.Future[bool] = loop.create_future()
-        self._pending[call_id] = _Pending(future=fut, session_id=session_id)
-        return fut
+        call_id = secrets.token_urlsafe(32)
+        while call_id in self._pending:
+            call_id = secrets.token_urlsafe(32)
+        self._pending[call_id] = _Pending(future=fut, session_id=session_id, deadline=time.monotonic() + 300)
+        return call_id, fut
 
     def resolve(self, *, call_id: str, session_id: str, approved: bool) -> bool:
         """Resolve a pending approval. Returns True if the call existed."""
         entry = self._pending.get(call_id)
-        if entry is None or entry.session_id != session_id:
+        if type(approved) is not bool or entry is None or entry.session_id != session_id:
+            return False
+        if entry.deadline <= time.monotonic():
+            if not entry.future.done():
+                entry.future.set_result(False)
+            self._pending.pop(call_id, None)
             return False
         if entry.future.done():
             return False
@@ -47,10 +58,13 @@ class ConfirmationStore:
         self._pending.pop(call_id, None)
         return True
 
-    def cancel(self, call_id: str) -> None:
+    def cancel(self, call_id: str, *, session_id: str) -> None:
         """Drop a pending entry without resolving it (stream aborted, etc)."""
-        entry = self._pending.pop(call_id, None)
-        if entry and not entry.future.done():
+        entry = self._pending.get(call_id)
+        if entry is None or entry.session_id != session_id:
+            return
+        self._pending.pop(call_id)
+        if not entry.future.done():
             entry.future.cancel()
 
     def pending_for(self, session_id: str) -> list[str]:

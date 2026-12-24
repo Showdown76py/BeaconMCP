@@ -1532,10 +1532,12 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         if deps.confirmations is None:
             return _json({"error": "chat_disabled"}, status=503)
         body = await _read_json(request)
-        call_id = str(body.get("call_id") or "").strip()
-        if not call_id:
+        call_id = body.get("call_id")
+        if not isinstance(call_id, str) or not call_id or len(call_id) > 128:
             return _json({"error": "invalid_request"}, status=400)
-        approved = bool(body.get("approve"))
+        approved = body.get("approve")
+        if type(approved) is not bool:
+            return _json({"error": "invalid_request"}, status=400)
         ok = deps.confirmations.resolve(
             call_id=call_id,
             session_id=session.session_id,
@@ -1607,23 +1609,28 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             usage_event: UsageAccumulated | None = None
 
             confirmations = deps.confirmations
+            # Associate each emitted request object with its own immutable
+            # argument snapshot and one server-generated approval token.
+            # The provider's call ID is only for display/correlation.
+            pending: dict[int, tuple[ToolConfirmRequired, str, str, asyncio.Future[bool]]] = {}
             issued_call_ids: list[str] = []
 
+            def _confirmation_snapshot(req: ToolConfirmRequired) -> str:
+                return json.dumps([req.name, req.args], sort_keys=True, allow_nan=False)
+
             async def _confirm(req: ToolConfirmRequired) -> bool:
-                if confirmations is None:
+                entry = pending.pop(id(req), None)
+                if entry is None or confirmations is None:
                     return False
-                fut = confirmations.create(
-                    call_id=req.id, session_id=session.session_id,
-                )
-                issued_call_ids.append(req.id)
+                original, approval_id, snapshot, fut = entry
                 try:
-                    # 5 minute ceiling matches the upstream MCP SSE
-                    # read timeout; anything longer and the browser
-                    # connection tends to time out anyway.
-                    return await asyncio.wait_for(fut, timeout=300)
-                except (asyncio.TimeoutError, asyncio.CancelledError):
-                    confirmations.cancel(req.id)
+                    if original is not req or _confirmation_snapshot(req) != snapshot:
+                        return False
+                    return (await asyncio.wait_for(fut, timeout=300)) is True
+                except asyncio.TimeoutError:
                     return False
+                finally:
+                    confirmations.cancel(approval_id, session_id=session.session_id)
 
             turn = TurnInput(
                 history=history,
@@ -1649,8 +1656,15 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                             "id": event.id, "name": event.name, "args": event.args,
                         })
                     elif isinstance(event, ToolConfirmRequired):
+                        approval_id = None
+                        if confirmations is not None:
+                            snapshot = _confirmation_snapshot(event)
+                            approval_id, fut = confirmations.create(session_id=session.session_id)
+                            issued_call_ids.append(approval_id)
+                            pending[id(event)] = (event, approval_id, snapshot, fut)
                         yield _sse("tool_confirm_required", {
-                            "id": event.id, "name": event.name, "args": event.args,
+                            "id": event.id, "approval_id": approval_id,
+                            "name": event.name, "args": event.args,
                         })
                     elif isinstance(event, ToolCallEnd):
                         yield _sse("tool_result", {
@@ -1686,7 +1700,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                 # disconnected before approving, engine errored mid-loop).
                 if confirmations is not None:
                     for cid in issued_call_ids:
-                        confirmations.cancel(cid)
+                        confirmations.cancel(cid, session_id=session.session_id)
 
             from .chat import assemble_assistant_message  # local to avoid cycle
             content, tool_calls, thinking = assemble_assistant_message(collected)
@@ -1860,17 +1874,9 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
 
         start = time.monotonic()
         try:
-            # Accepting the server's confirmation dialog is consistent here:
-            # panel_call_allowed above only lets through the closed list of
-            # calls a panel may make unattended (lifecycle of one guest,
-            # sizing keys), the same calls the operator already allowed to
-            # skip the modal. Anything the server rule would ask about
-            # beyond that was refused with 403 before reaching this point.
-            # Note the call comes from the panel's script, not necessarily a
-            # click: the panel document is served by the MCP server itself.
+            # The panel may never answer the server's confirmation form.
             async with mcp_bridge.open_session(
                 _resolve_mcp_url(request, deps), session.mcp_bearer or "",
-                elicitation_callback=mcp_bridge.approve_server_confirmation,
             ) as mcp_session:
                 result = await mcp_session.call_tool(name, args)
         except Exception as exc:  # noqa: BLE001

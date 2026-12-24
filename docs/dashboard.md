@@ -138,13 +138,13 @@ What is left is `postMessage` to the parent. Every tool call a panel makes there
 
 ### What a panel may call on its own
 
-A panel button is a labelled control a human clicked, so the approval modal — which exists because the *model's* input is untrusted — would restate the click rather than check it. Panel calls are therefore not gated. What is *not* granted is a blanket exemption for anything running in a frame: a `ui://` document is HTML the server wrote, and this dashboard is a general MCP host, so a blanket rule would hand every connected server a way around the gate it is documented to be subject to.
+A panel button is a labelled control a human clicked, so the approval modal — which exists because the *model's* input is untrusted — would restate the click rather than check it. A panel does not bypass the configured server approval policy. What is *not* granted is a blanket exemption for anything running in a frame: a `ui://` document is HTML the server wrote, and this dashboard is a general MCP host, so a blanket rule would hand every connected server a way around the gate it is documented to be subject to.
 
 The exemption is a closed list, enforced server-side in `panel_call_allowed()`:
 
 - `proxmox_vm_start` / `_stop` / `_restart` — one guest per call, visible in the panel, reversible from it.
 - `proxmox_vm_config`, but only when every key in `updates` is sizing (`cores`, `sockets`, `memory`, `balloon`, `cpulimit`, `cpuunits`). Exempting the tool itself would exempt `hookscript`, raw QEMU `args` and device passthrough along with it.
-- Everything that was never gated in the first place — the read-only tools, including the three panel tools themselves.
+- The three read-only panel tools themselves. All other tool names are refused. Forced lifecycle actions are not approved by the panel.
 
 Anything else is refused with `403 confirmation_required`, and the panel shows the reason. It is refused rather than prompted because there is no turn in flight to hang a modal on — and because the panel already has a way through: `ui/message` hands the request to the model, which puts it back under the modal where it belongs.
 
