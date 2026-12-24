@@ -1,0 +1,13 @@
+<nav class="console-nav" aria-label="BeaconMCP">
+  <a class="console-brand" href="/app/overview">BeaconMCP</a>
+  <div class="console-nav-links">
+    <a href="/app/overview"{% if console_view == "overview" %} aria-current="page"{% endif %}>Overview</a>
+    {% if chat_enabled %}<a href="/app/chat">Assistant</a>{% endif %}
+    <a href="/app/usage"{% if console_view == "usage" %} aria-current="page"{% endif %}>Usage &amp; cost</a>
+    <a href="/app/tokens"{% if console_view == "access" %} aria-current="page"{% endif %}>API access</a>
+  </div>
+  <form method="POST" action="/app/logout">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <button class="console-signout" type="submit">Sign out</button>
+  </form>
+</nav>

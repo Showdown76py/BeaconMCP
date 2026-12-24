@@ -43,7 +43,7 @@
   --shadow-lg: 0 1px 2px rgba(20, 14, 8, 0.04), 0 8px 32px rgba(20, 14, 8, 0.1), 0 20px 60px rgba(20, 14, 8, 0.08);
   --shadow-pop: 0 1px 3px rgba(20, 14, 8, 0.08), 0 12px 40px rgba(20, 14, 8, 0.12);
 
-  --font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --font: "Rund", "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
 
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
@@ -2622,4 +2622,120 @@ a.cta:hover { background: var(--accent-hover); }
 .auth-card .update-note:hover {
   background: var(--accent-soft);
   color: var(--fg);
+}
+
+/* Read-only overview, usage and accessible API setup navigation. */
+.console-nav {
+  max-width: 1240px;
+  margin: 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 18px;
+  padding: 16px 24px;
+  border-bottom: 1px solid var(--border);
+}
+.console-brand { font-size: 17px; font-weight: 700; letter-spacing: -.025em; color: var(--fg); text-decoration: none; }
+.console-nav-links { display: flex; flex: 1; flex-wrap: wrap; align-items: center; gap: 3px; }
+.console-nav a:not(.console-brand), .console-signout {
+  min-height: 44px;
+  display: inline-flex;
+  align-items: center;
+  padding: 8px 12px;
+  color: var(--fg-mid);
+  border-radius: 7px;
+  text-decoration: none;
+  font-size: 13px;
+}
+.console-nav a[aria-current="page"] { background: var(--accent-softer); color: var(--fg); font-weight: 650; }
+.console-nav a:hover, .console-signout:hover { background: var(--bg-softer); color: var(--fg); }
+.console-signout { background: transparent; border: 1px solid var(--border-strong); cursor: pointer; font-family: inherit; }
+.console-page :is(button, a, input, [tabindex]):focus-visible,
+.chat-page .confirm-card :is(button, summary):focus-visible,
+.chat-page .tool-card .confirm-actions button:focus-visible {
+  outline: 2px solid var(--fg);
+  outline-offset: 3px;
+}
+.console-wrap { max-width: 1240px; margin: 0 auto; padding: 38px 24px 72px; }
+.console-page .tk-wrap { padding-top: 36px; }
+.console-header { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 16px; align-items: flex-start; }
+.console-header h1 { margin: 0 0 8px; font-size: 32px; line-height: 1.15; letter-spacing: -.03em; color: var(--fg); }
+.console-header p, .console-muted { margin: 0; font-size: 14px; color: var(--fg-mid); }
+.console-refresh { min-height: 44px; padding: 10px 18px; border: 1px solid var(--border-strong); background: var(--bg-elev); color: var(--fg); font: 600 14px var(--font); border-radius: 7px; cursor: pointer; }
+.console-refresh:disabled { opacity: .55; cursor: progress; }
+.console-status { border: 1px solid var(--border-strong); border-radius: 8px; margin: 20px 0 24px; padding: 12px 14px; font-size: 13px; color: var(--fg-mid); overflow-wrap: anywhere; }
+.console-metrics, .console-usage-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.console-metrics > div, .console-section { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 10px; padding: 18px; min-width: 0; }
+.console-metrics span { color: var(--fg-mid); font-size: 13px; }
+.console-metrics strong { display: block; font-size: 28px; line-height: 1.3; margin: 5px 0; font-variant-numeric: tabular-nums; color: var(--fg); }
+.console-metrics p { margin: 0; color: var(--fg-muted); font-size: 12px; }
+.console-section { margin: 20px 0; }
+.console-section h2 { margin: 0 0 6px; font-size: 19px; letter-spacing: -.015em; }
+.console-table-scroll { overflow-x: auto; margin-top: 16px; border: 1px solid var(--border); border-radius: 8px; }
+.console-table { width: 100%; border-collapse: collapse; text-align: left; font-size: 14px; min-width: 500px; }
+.console-table th { background: var(--bg-soft); color: var(--fg-mid); font-weight: 600; }
+.console-table th, .console-table td { padding: 12px 14px; overflow-wrap: anywhere; }
+.console-table td { border-top: 1px solid var(--border); }
+.console-state { display: inline-block; color: var(--fg); border: 1px solid var(--border-strong); border-radius: 7px; padding: 4px 9px; font-size: 12px; font-weight: 600; }
+.console-state[data-state="ok"] { background: var(--success-soft); }
+.console-state[data-state="unknown"] { background: var(--warn-soft); }
+.console-usage-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.console-usage-amounts { display: grid; gap: 12px; margin: 22px 0; }
+.console-usage-amounts > div { padding-top: 14px; border-top: 1px solid var(--border); }
+.console-usage-amounts dt { color: var(--fg-mid); font-size: 13px; }
+.console-usage-amounts dd { margin: 5px 0 0; color: var(--fg); font: 650 26px var(--font); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+/* Keep native radio semantics and reflect focus on their visible labels. */
+#view-method:focus-visible ~ .view-switch label[for="view-method"],
+#view-platform:focus-visible ~ .view-switch label[for="view-platform"],
+#tab-oauth:focus-visible ~ .inner-tabs label[for="tab-oauth"],
+#tab-dcr:focus-visible ~ .inner-tabs label[for="tab-dcr"],
+#tab-bearer:focus-visible ~ .inner-tabs label[for="tab-bearer"],
+#p-assistant:focus-visible ~ .inner-tabs label[for="p-assistant"],
+#p-chatgpt:focus-visible ~ .inner-tabs label[for="p-chatgpt"],
+#p-gemini:focus-visible ~ .inner-tabs label[for="p-gemini"],
+#p-mistral:focus-visible ~ .inner-tabs label[for="p-mistral"],
+#p-opencode:focus-visible ~ .inner-tabs label[for="p-opencode"],
+#p-vscode:focus-visible ~ .inner-tabs label[for="p-vscode"],
+#p-cursor:focus-visible ~ .inner-tabs label[for="p-cursor"],
+#p-other:focus-visible ~ .inner-tabs label[for="p-other"] {
+  outline: 2px solid var(--fg);
+  outline-offset: 2px;
+}
+.console-page .views .view-tab, .console-page .inner-tab { min-height: 44px; }
+.console-page .inner-tab { line-height: 1.35; }
+.console-page .tokens-form input { min-height: 44px; font-size: 16px; min-width: 0; }
+.console-page .tokens-form button, .console-page .btn-copy,
+.console-page .btn-danger { min-height: 44px; }
+.console-page .token-row-head, .console-page .token-row-meta, .console-page .passkey-meta { overflow-wrap: anywhere; min-width: 0; }
+.console-page .copy-feedback { margin: 8px 0 0; font-size: 13px; color: var(--fg-mid); }
+
+/* Presentation only: the existing approval request and handler remain authoritative. */
+.chat-page .confirm-card,
+[data-theme="dark"] .chat-page .confirm-card { background: var(--bg-elev); box-shadow: none; border: 1px solid var(--warn); animation: none; }
+.chat-page .confirm-card::before { display: none; }
+.chat-page .confirm-icon { background: var(--warn-soft); color: var(--fg); box-shadow: none; }
+.chat-page .confirm-title { font-size: 16px; line-height: 1.35; overflow-wrap: anywhere; }
+.chat-page .confirm-sub, .chat-page .confirm-args { overflow-wrap: anywhere; }
+.chat-page .confirm-sub .host { color: var(--fg); }
+.chat-page .confirm-actions { flex-wrap: wrap; }
+.chat-page .confirm-actions .btn { min-height: 44px; justify-content: center; }
+.chat-page .confirm-actions .btn-approve,
+.console-page .tokens-form button { background: #ff852f; border-color: #ff852f; color: #321b0b; }
+.chat-page .confirm-actions .btn-approve:hover:not(:disabled),
+.console-page .tokens-form button:hover:not(:disabled) { background: #ff984f; border-color: #ff984f; }
+@media (max-width: 680px) {
+  .console-nav { padding: 14px 18px; gap: 8px; }
+  .console-nav-links { order: 3; flex-basis: 100%; gap: 2px; }
+  .console-nav form { margin-left: auto; }
+  .console-nav a:not(.console-brand) { padding-inline: 9px; }
+  .console-wrap { padding: 28px 18px 48px; }
+  .console-metrics, .console-usage-grid { grid-template-columns: 1fr; gap: 10px; }
+  .console-section { padding: 14px; }
+  .console-page .endpoint-row, .console-page .token-value-wrap { flex-wrap: wrap; }
+  .console-page .endpoint-row code, .console-page .token-value { flex: 1 1 100%; min-width: 0; }
+  .console-page .view-switch { display: flex; width: 100%; }
+  .console-page .view-tab { flex: 1; text-align: center; display: grid; place-items: center; }
+  .console-page .tokens-list li, .console-page .passkey-row { flex-wrap: wrap; gap: 8px; }
+  .chat-page .confirm-actions .btn { flex: 1 1 140px; }
 }

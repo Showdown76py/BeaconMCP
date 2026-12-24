@@ -1,9 +1,11 @@
 # BeaconMCP web dashboard
 
-Optional web panel served by BeaconMCP on the same origin as the MCP endpoint (`https://<your-host>/app/...`). Three pages:
+Optional web panel served by BeaconMCP on the same origin as the MCP endpoint (`https://<your-host>/app/...`). Main pages:
 
 - **`/app/login`** — exchanges a client id + client secret + a second factor (TOTP code or passkey) for an MCP bearer, and stores it in a 90-day HttpOnly session cookie. Removes the need to issue `curl` requests from a phone.
+- **`/app/overview`** — read-only cluster snapshot, showing reported Proxmox nodes, guests and storage. Measurements can be incomplete; unavailable data is not displayed as zero.
 - **`/app/chat`** — multi-conversation chat with Gemini 3.6 Flash / 3.5 Flash-Lite (GA) or Gemini 3.1 Pro (preview, Google allowlist required). **Requires `GEMINI_API_KEY`.**
+- **`/app/usage`** — reported 5-hour and weekly Gemini cost estimates and limits when chat usage tracking is available.
 - **`/app/tokens`** — generates named bearers so external MCP clients (Gemini web, ChatGPT, Assistant Desktop) can be wired up without the OAuth dance. **Works without `GEMINI_API_KEY`.**
 
 ## Enabling
@@ -12,8 +14,8 @@ The dashboard is on by default as long as a `BEACONMCP_SESSION_KEY` is set. Two 
 
 | Mode | Condition | Active pages |
 |------|-----------|--------------|
-| **Full** | `GEMINI_API_KEY` set | `/app/login`, `/app/chat`, `/app/tokens` |
-| **Tokens only** | `GEMINI_API_KEY` absent | `/app/login`, `/app/tokens` (chat redirects to tokens) |
+| **Full** | `GEMINI_API_KEY` set | `/app/login`, `/app/overview`, `/app/chat`, `/app/usage`, `/app/tokens` |
+| **Tokens only** | `GEMINI_API_KEY` absent | `/app/login`, `/app/overview`, `/app/usage` (tracking unavailable), `/app/tokens` (chat redirects to tokens) |
 
 1. *(optional)* Add a Gemini API key to enable the integrated chat:
    ```env
@@ -33,18 +35,22 @@ Dashboard: http://0.0.0.0:8420/app/login (chat: enabled)
 
 or `(chat: disabled, tokens only)` when the Gemini key is missing, or `disabled` when `BEACONMCP_DASHBOARD_ENABLED=false`.
 
+## Typography
+
+The dashboard prefers locally installed Rund. No Rund font files are included in this repository; without a licensed local installation, authenticated pages fall back to Inter and sign-in uses the system sans-serif stack (no external font request). The design concepts in [dashboard demo](dashboard-demo/README.md) show the layout using an available fallback; they are not browser screenshots.
+
 ## Flow
 
 1. Navigate to `https://<your-host>/` on any device — the root path redirects to `/app/login`.
 2. Enter client id + client secret, then the current TOTP code — or use a passkey instead, from the
-   link under the code boxes (see [Passkeys](#passkeys)). <kbd>Enter</kbd> validates as soon as the
-   sixth digit lands.
+   **Use a registered passkey** button below the code field (see [Passkeys](#passkeys)). The single six-digit field supports paste
+   and device one-time-code autofill; submit with **Verify and sign in** or <kbd>Enter</kbd>.
 3. A confirmation screen shows when the MCP access and the signed-in session expire, offers to
-   register a passkey on this device, and waits for **Finish signing in**.
+   register a passkey on this device, and waits for **Open BeaconMCP**.
 4. Land on `/app/chat` (or `/app/tokens` in tokens-only mode) with the conversation history restored.
 5. Every 24 hours the underlying MCP bearer expires. The dashboard prompts only for a fresh TOTP code on `/app/refresh`; the client id and secret remain encrypted server-side.
 
-With JavaScript disabled the page falls back to the previous behaviour: a plain form POST that
+With JavaScript disabled the page falls back to a native form with all three fields visible and a plain POST that
 redirects straight to the landing page, no confirmation screen and no passkeys.
 
 With SSO (`server.auth_mode` `both` or `sso` and an identity rule), the login page also shows
@@ -58,7 +64,7 @@ provider sign-in instead of a TOTP code. See
 
 A passkey replaces the 6-digit code, not the client secret — signing in still needs both factors.
 Enrol one from the confirmation screen right after a normal sign-in, then on the next visit use
-**Use a passkey instead** under the code boxes.
+**Use a registered passkey** below the code field.
 
 The same option is on the OAuth consent page (`/oauth/authorize`), which now also confirms before
 redirecting: it shows when the granted access expires, offers passkey enrolment, and only mints the

@@ -221,6 +221,7 @@ def _render(
     context["asset_v"] = ASSET_VERSION
     context.setdefault("sso_label", deps.sso_label)
     context.setdefault("builtin_login", deps.builtin_login)
+    context.setdefault("chat_enabled", deps.engine is not None)
     response = _TEMPLATES.TemplateResponse(
         request, template, context, status_code=status_code
     )

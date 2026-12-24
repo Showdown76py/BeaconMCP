@@ -200,6 +200,55 @@ def test_login_page_renders(client):
     assert r.cookies.get(CSRF_COOKIE)
 
 
+def _markup_controls(html):
+    """Read the delivered markup, not a string fixture or simulated JS."""
+    from html.parser import HTMLParser
+
+    class Controls(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.ids = {}
+
+        def handle_starttag(self, tag, attrs):
+            attrs = dict(attrs)
+            if "id" in attrs:
+                self.ids[attrs["id"]] = (tag, attrs)
+
+    parser = Controls()
+    parser.feed(html)
+    return parser.ids
+
+
+def test_native_login_form_remains_usable_without_js(client):
+    response = client.get("/app/login")
+    controls = _markup_controls(response.text)
+    assert "hidden" not in controls["step-1"][1]
+    assert "hidden" not in controls["step-2"][1]
+    assert "hidden" in controls["to-step-2"][1]
+    code = controls["totp"][1]
+    assert code["name"] == "totp" and code["type"] == "text"
+    assert code["autocomplete"] == "one-time-code"
+    assert code["pattern"] == "[0-9]{6}"
+    assert "disabled" not in controls["verify-btn"][1]
+    assert "Keep me signed in" not in response.text
+    assert "fonts.googleapis.com" not in response.text
+
+
+def test_console_pages_render_for_tokens_only_client(tokens_only_client):
+    token = _csrf(tokens_only_client)
+    tokens_only_client.post("/app/login", data=_login_form(token))
+    for route, view in [("/app/overview", "overview"), ("/app/usage", "usage")]:
+        response = tokens_only_client.get(route)
+        assert response.status_code == 200
+        assert f'data-console-view="{view}"' in response.text
+        assert 'href="/app/chat"' not in response.text
+        assert 'href="/app/overview"' in response.text
+        assert 'href="/app/tokens"' in response.text
+        assert 'action="/app/logout"' in response.text
+        assert "Coming soon" not in response.text
+    assert tokens_only_client.get("/app/api/usage").json()["usage"]["limit_5h_usd"] == 0
+
+
 def test_login_post_csrf_required(client):
     r = client.post(
         "/app/login",

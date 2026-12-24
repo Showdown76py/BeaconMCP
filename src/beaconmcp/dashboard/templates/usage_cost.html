@@ -1,50 +1,42 @@
 {% extends "base.html" %}
 {% block title %}Usage & Cost · BeaconMCP{% endblock %}
-{% block body_class %}tokens-page{% endblock %}
+{% block body_class %}tokens-page console-page{% endblock %}
 {% block body %}
-<svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-  <symbol id="i-chev-l" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></symbol>
-</svg>
-
-<div class="tk-wrap">
-  <div class="tk-top">
-    <div class="name">BeaconMCP</div>
-    <div class="sp"></div>
-    <a href="/app/chat" class="back">
-      <svg width="13" height="13"><use href="#i-chev-l"/></svg>
-      Back to chat
-    </a>
-  </div>
-
-  <h1>Usage & Cost Tracking UI</h1>
-  <p class="tk-lede">
-    Monitor token usage and estimated LLM costs.
-  </p>
-
-  <div class="endpoint-hero">
-    <div class="eyebrow">Current Billing Cycle (Estimated)</div>
-    <div class="endpoint-row">
-      <div class="val" style="font-size: 2rem; font-weight: 700; color: var(--text-muted);">Coming soon</div>
+{% set console_view = "usage" %}
+{% include "console_nav.html" %}
+<main class="console-wrap" id="console-view" data-console-view="usage">
+  <header class="console-header">
+    <div>
+      <h1>Usage &amp; cost</h1>
+      <p>Estimated Gemini costs for your signed-in client, not an invoice.</p>
     </div>
+    <button type="button" class="console-refresh" id="console-refresh">Refresh</button>
+  </header>
+  <p class="console-status" id="console-status" role="status">Waiting for usage data…</p>
+  <noscript>JavaScript is required to load the latest usage values.</noscript>
+  <div id="console-content" hidden>
+    <div class="console-usage-grid">
+      <section class="console-section">
+        <h2>Current 5-hour session</h2>
+        <p class="console-muted">A session opens with the first request after an idle period.</p>
+        <dl class="console-usage-amounts">
+          <div><dt>Reported spend</dt><dd id="spent-5h">—</dd></div>
+          <div><dt>Limit reported by server</dt><dd id="limit-5h">—</dd></div>
+        </dl>
+        <p id="usage-5h-note" class="console-muted"></p>
+      </section>
+      <section class="console-section">
+        <h2>Rolling 7 days</h2>
+        <p class="console-muted">Sum over the last seven days.</p>
+        <dl class="console-usage-amounts">
+          <div><dt>Reported spend</dt><dd id="spent-week">—</dd></div>
+          <div><dt>Limit reported by server</dt><dd id="limit-week">—</dd></div>
+        </dl>
+        <p id="usage-week-note" class="console-muted"></p>
+      </section>
+    </div>
+    <p class="console-muted">A zero limit means no cap is reported for that window. If usage tracking is disabled, the server returns zeros. These figures do not verify how a deployment enforces its configured limits.</p>
   </div>
-
-  <div style="margin-top: 2rem;">
-    <h3>Token Consumption</h3>
-    <table style="width: 100%; text-align: left; border-collapse: collapse;">
-      <thead>
-        <tr style="border-bottom: 1px solid var(--border-color);">
-          <th style="padding: 0.5rem 0;">Date</th>
-          <th style="padding: 0.5rem 0;">Model</th>
-          <th style="padding: 0.5rem 0;">Input Tokens</th>
-          <th style="padding: 0.5rem 0;">Output Tokens</th>
-        </tr>
-      </thead>
-      <tbody style="color: var(--text-muted);">
-        <tr>
-          <td colspan="4" style="padding: 1rem 0; text-align: center;">(Data pipeline coming soon)</td>
-        </tr>
-      </tbody>
-    </table>
-  </div>
-</div>
+</main>
+<script src="/app/static/console.js?v={{ asset_v }}"></script>
 {% endblock %}

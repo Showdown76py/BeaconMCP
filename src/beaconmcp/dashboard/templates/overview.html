@@ -1,46 +1,59 @@
 {% extends "base.html" %}
-{% block title %}Status Overview · BeaconMCP{% endblock %}
-{% block body_class %}tokens-page{% endblock %}
+{% block title %}Overview · BeaconMCP{% endblock %}
+{% block body_class %}tokens-page console-page{% endblock %}
+{% block head %}
+<meta name="csrf-token" content="{{ csrf_token }}">
+{% endblock %}
 {% block body %}
-<svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-  <symbol id="i-chev-l" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></symbol>
-</svg>
-
-<div class="tk-wrap">
-  <div class="tk-top">
-    <div class="name">BeaconMCP</div>
-    <div class="sp"></div>
-    <a href="/app/chat" class="back">
-      <svg width="13" height="13"><use href="#i-chev-l"/></svg>
-      Back to chat
-    </a>
-  </div>
-
-  <h1>Status Overview Hub</h1>
-  <p class="tk-lede">
-    System health, Proxmox cluster status, and hardware metrics overview.
-  </p>
-
-  <div class="endpoint-hero">
-    <div class="eyebrow">Overall Health</div>
-    <div class="endpoint-row">
-      <div class="val" style="color: var(--text-muted); font-weight: 600;">Status gathering coming soon</div>
+{% set console_view = "overview" %}
+{% include "console_nav.html" %}
+<main class="console-wrap" id="console-view" data-console-view="overview">
+  <header class="console-header">
+    <div>
+      <h1>Overview</h1>
+      <p>Proxmox nodes, guests and storage reported by your server.</p>
     </div>
+    <button type="button" class="console-refresh" id="console-refresh">Refresh</button>
+  </header>
+  <p class="console-status" id="console-status" role="status">Waiting for cluster data…</p>
+  <noscript>JavaScript is required to load the cluster snapshot.</noscript>
+  <div id="console-content" hidden>
+    <section class="console-metrics" aria-label="Reported cluster summary">
+      <div><span>Nodes online</span><strong id="nodes-online">—</strong><p>Of the nodes returned</p></div>
+      <div><span>Guests reported</span><strong id="guests-reported">—</strong><p>Inventory may be incomplete</p></div>
+      <div><span>Running guests</span><strong id="guests-running">—</strong><p>Of the guests returned</p></div>
+    </section>
+    <section class="console-section">
+      <h2>Proxmox nodes</h2>
+      <p class="console-muted">Unknown measurements are not presented as zero.</p>
+      <div class="console-table-scroll" role="region" aria-label="Proxmox nodes" tabindex="0">
+        <table class="console-table">
+          <thead><tr><th scope="col">Node</th><th scope="col">Status</th><th scope="col">CPU</th><th scope="col">Memory</th></tr></thead>
+          <tbody id="node-rows"></tbody>
+        </table>
+      </div>
+    </section>
+    <section class="console-section">
+      <h2>Guests</h2>
+      <p class="console-muted">Only guests returned by the latest snapshot are listed.</p>
+      <div class="console-table-scroll" role="region" aria-label="Guest inventory" tabindex="0">
+        <table class="console-table">
+          <thead><tr><th scope="col">Guest</th><th scope="col">Node</th><th scope="col">Type</th><th scope="col">Status</th></tr></thead>
+          <tbody id="guest-rows"></tbody>
+        </table>
+      </div>
+    </section>
+    <section class="console-section">
+      <h2>Storage pools</h2>
+      <p class="console-muted">Per-pool capacity, not a sum across potentially shared storage.</p>
+      <div class="console-table-scroll" role="region" aria-label="Storage pools" tabindex="0">
+        <table class="console-table">
+          <thead><tr><th scope="col">Pool</th><th scope="col">Node</th><th scope="col">Capacity</th><th scope="col">Used</th></tr></thead>
+          <tbody id="storage-rows"></tbody>
+        </table>
+      </div>
+    </section>
   </div>
-
-  <div style="margin-top: 2rem; display: flex; gap: 1rem;">
-    <div style="flex: 1; padding: 1.5rem; background: var(--bg-surface); border: 1px solid var(--border-color); border-radius: 8px;">
-      <h3 style="margin-top: 0;">Proxmox Nodes</h3>
-      <ul style="margin: 0; padding-left: 1.5rem; color: var(--text-muted);">
-        <li>(Coming soon)</li>
-      </ul>
-    </div>
-    <div style="flex: 1; padding: 1.5rem; background: var(--bg-surface); border: 1px solid var(--border-color); border-radius: 8px;">
-      <h3 style="margin-top: 0;">Hardware BMCs</h3>
-      <ul style="margin: 0; padding-left: 1.5rem; color: var(--text-muted);">
-        <li>(Coming soon)</li>
-      </ul>
-    </div>
-  </div>
-</div>
+</main>
+<script src="/app/static/console.js?v={{ asset_v }}"></script>
 {% endblock %}
