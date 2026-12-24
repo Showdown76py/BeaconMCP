@@ -97,7 +97,7 @@ def test_sso_user_is_stable_and_survives_reload(tmp_path: Path) -> None:
     assert reloaded.check_totp(a, "123456") is TotpResult.INVALID
 
 
-def test_open_dcr_bind_first_wins_and_prune(tmp_path: Path) -> None:
+def test_open_dcr_bind_first_wins_and_prune(tmp_path: Path, monkeypatch) -> None:
     store = ClientStore(tmp_path / "clients.json")
     alice = store.ensure_sso_user("https://idp#u1", "alice")
     bob = store.ensure_sso_user("https://idp#u2", "bob")
@@ -109,8 +109,10 @@ def test_open_dcr_bind_first_wins_and_prune(tmp_path: Path) -> None:
     builtin, _, _ = store.create("ops")
     assert not store.bind_owner(builtin, alice)
 
-    stale, _ = store.create_open_dcr(name="old")
-    store.get(stale).created_at = time.time() - auth.OPEN_DCR_UNBOUND_TTL - 1
+    with monkeypatch.context() as patch:
+        old_time = time.time() - auth.OPEN_DCR_UNBOUND_TTL - 1
+        patch.setattr(auth.time, "time", lambda: old_time)
+        stale, _ = store.create_open_dcr(name="old")
     store.create_open_dcr(name="new")
     assert store.get(stale) is None
     assert store.get(cid) is not None  # bound ones are kept
@@ -592,3 +594,20 @@ async def test_unverified_email_not_used_as_name(
         await _idp_round_trip(b, idp, "/app/sso", {})
     users = [c for c in ClientStore(tmp_path / "clients.json").list_clients() if c["sso_subject"]]
     assert [u["name"] for u in users] == ["Mallory"]
+
+
+async def test_registered_redirect_uri_required_at_authorization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, _ = _build(tmp_path, monkeypatch)
+    async with _browser(app) as browser:
+        registration = await _register(browser)
+        assert registration.status_code == 201
+        params = _authorize_params(registration.json()["client_id"])
+        page = await browser.get("/oauth/authorize", params=params)
+        assert page.status_code == 200
+        other = await browser.get("/oauth/authorize", params={
+            **params, "redirect_uri": REDIRECT + "/different",
+        })
+        assert other.status_code == 400
+        assert other.json()["error"] == "invalid_request"

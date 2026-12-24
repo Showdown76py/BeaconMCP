@@ -272,6 +272,12 @@ def _load_session(request: Request, deps: DashboardDeps) -> Session | None:
         return None
     session = deps.session_store.load(session_id)
     if session:
+        exists = getattr(deps.client_store, "exists", None)
+        if callable(exists) and not exists(session.client_id):
+            bearer = deps.session_store.delete(session.session_id)
+            if bearer:
+                deps.token_store.revoke(bearer)
+            return None
         sso_session = _is_sso_user(deps, session.client_id)
         stale_kind = (not deps.builtin_login and not sso_session) or (
             sso_session and not deps.sso_label

@@ -24,8 +24,10 @@ import os
 import secrets
 import sqlite3
 import threading
+import tempfile
 import time
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
@@ -34,6 +36,11 @@ from typing import Any
 from urllib.parse import urlparse
 
 import pyotp
+
+try:
+    import fcntl
+except ImportError:  # non-POSIX: do not fall back to unsafe writes
+    fcntl = None  # type: ignore[assignment]
 
 _logger = logging.getLogger("beaconmcp.auth")
 
@@ -206,6 +213,7 @@ class Client:
     # "<issuer>#<sub>" for the hidden client of an sso user (see
     # ClientStore.ensure_sso_user). no secret anyone knows, no totp seed
     sso_subject: str | None = None
+    redirect_uris: tuple[str, ...] | None = None
 
     @property
     def is_sso_user(self) -> bool:
@@ -354,13 +362,46 @@ class ClientStore:
         self._totp_lock = threading.Lock()
         self._load()
 
-    def _stat_sig(self) -> tuple[int, int, int] | None:
+    @contextmanager
+    def _transaction(self):
+        """Serialize read-modify-write across the CLI and server processes."""
+        if fcntl is None:
+            raise RuntimeError("ClientStore writes require a POSIX host (Linux, Docker or macOS)")
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self._path.with_name(self._path.name + ".lock")
+        callbacks = None
+        with self._lock:
+            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                before = set(self._clients)
+                # Always reread under the inter-process lock. Never mutate
+                # a cached snapshot if the persisted store cannot be read.
+                self._load()
+                if before - set(self._clients):
+                    callbacks = self.on_clients_removed
+                try:
+                    yield
+                except BaseException:
+                    self._load()
+                    raise
+            finally:
+                os.close(fd)
+        if callbacks is not None:
+            callbacks(set(self._clients))
+
+    def _stat_sig(self, *, strict: bool = False) -> tuple[int, int, int] | None:
         """Cheap change detector for the file: mtime alone is not enough,
         two CLI writes inside one kernel tick share it, so size and inode
         (``_save`` replaces the file, so the inode moves) are folded in."""
         try:
             st = self._path.stat()
+        except FileNotFoundError:
+            return None
         except OSError:
+            if strict:
+                raise
             return None
         return (st.st_mtime_ns, st.st_size, st.st_ino)
 
@@ -394,8 +435,9 @@ class ClientStore:
             callback(set(self._clients))
 
     def _load(self) -> None:
-        sig = self._stat_sig()
+        sig = self._stat_sig(strict=True)
         if sig is None:
+            self._clients = {}
             self._disk_sig = None
             return
         try:
@@ -436,6 +478,7 @@ class ClientStore:
                     logo_uri=c.get("logo_uri"),
                     client_uri=c.get("client_uri"),
                     sso_subject=c.get("sso_subject"),
+                    redirect_uris=tuple(c["redirect_uris"]) if c.get("redirect_uris") is not None else None,
                 )
             except (KeyError, TypeError):
                 revoked.append(f"{c.get('client_id', '?')} ({c.get('name', '?')})")
@@ -448,7 +491,8 @@ class ClientStore:
                 "Recreate them with `beaconmcp auth create`: %s",
                 len(revoked), ", ".join(revoked),
             )
-            self._save()
+            # Invalid legacy entries are ignored; the next locked mutation
+            # persists the sanitized store. Never rewrite during a read.
 
     def _save(self) -> None:
         """Write the file atomically, owner-only. Caller holds the lock."""
@@ -466,19 +510,27 @@ class ClientStore:
                     **({"logo_uri": c.logo_uri} if c.logo_uri else {}),
                     **({"client_uri": c.client_uri} if c.client_uri else {}),
                     **({"sso_subject": c.sso_subject} if c.sso_subject else {}),
+                    **({"redirect_uris": list(c.redirect_uris)} if c.redirect_uris is not None else {}),
                 }
                 for c in self._clients.values()
             ]
         }
         # Write atomically with restrictive permissions: the file holds secret
         # hashes and must not be world-readable.
-        tmp = self._path.with_suffix(self._path.suffix + ".tmp")
-        tmp.write_text(json.dumps(data, indent=2))
+        fd, tmp = tempfile.mkstemp(prefix=self._path.name + ".", dir=self._path.parent)
         try:
-            os.chmod(tmp, 0o600)
-        except OSError:
-            pass
-        os.replace(tmp, self._path)
+            with os.fdopen(fd, "w", encoding="utf-8") as file:
+                json.dump(data, file, indent=2)
+                file.flush()
+                os.fsync(file.fileno())
+            os.replace(tmp, self._path)
+            dir_fd = os.open(self._path.parent, os.O_RDONLY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
         # Our own write is not a change worth reloading.
         self._disk_sig = self._stat_sig()
 
@@ -493,8 +545,7 @@ class ClientStore:
         client_secret = "sk_" + secrets.token_hex(32)
         totp_secret = pyotp.random_base32()
 
-        self._maybe_reload()
-        with self._lock:
+        with self._transaction():
             self._clients[client_id] = Client(
                 client_id=client_id,
                 client_secret_hash=_hash_secret(client_secret),
@@ -625,8 +676,7 @@ class ClientStore:
         it (a derived client can't authenticate without the owner's TOTP
         seed anyway — leaving orphaned rows around is pure clutter).
         """
-        self._maybe_reload()
-        with self._lock:
+        with self._transaction():
             client = self._clients.get(client_id)
             if client is None:
                 return False
@@ -650,6 +700,7 @@ class ClientStore:
         registration_source: str,
         logo_uri: str | None = None,
         client_uri: str | None = None,
+        redirect_uris: tuple[str, ...] | None = None,
     ) -> tuple[str, str]:
         """Provision a derived OAuth client for DCR.
 
@@ -657,8 +708,7 @@ class ClientStore:
         seed of its own; ``verify_totp`` for this client delegates to
         ``owner_client_id``'s seed. The owner MUST already exist.
         """
-        self._maybe_reload()
-        with self._lock:
+        with self._transaction():
             if owner_client_id not in self._clients:
                 raise ValueError(f"unknown owner_client_id: {owner_client_id!r}")
             client_id = "beaconmcp_" + secrets.token_hex(8)
@@ -673,6 +723,7 @@ class ClientStore:
                 registration_source=registration_source,
                 logo_uri=logo_uri,
                 client_uri=client_uri,
+                redirect_uris=redirect_uris,
             )
             self._save()
         return client_id, client_secret
@@ -684,8 +735,7 @@ class ClientStore:
     def ensure_sso_user(self, subject: str, name: str) -> str:
         """hidden client of the sso account ``subject`` ("<issuer>#<sub>"),
         created on first sign-in. returns its client_id."""
-        self._maybe_reload()
-        with self._lock:
+        with self._transaction():
             for c in self._clients.values():
                 if c.sso_subject == subject:
                     if name and c.name != name:
@@ -712,12 +762,12 @@ class ClientStore:
         name: str,
         logo_uri: str | None = None,
         client_uri: str | None = None,
+        redirect_uris: tuple[str, ...] | None = None,
     ) -> tuple[str, str]:
         """client from the open ``POST /oauth/register``. unowned until the
         first sso user authorizes it (see ``bind_owner``). returns (id, secret)."""
-        self._maybe_reload()
         now = time.time()
-        with self._lock:
+        with self._transaction():
             # a registration grants nothing, but nobody should fill the file
             stale = [
                 c.client_id for c in self._clients.values()
@@ -745,6 +795,7 @@ class ClientStore:
                 registration_source=OPEN_DCR_SOURCE,
                 logo_uri=logo_uri,
                 client_uri=client_uri,
+                redirect_uris=redirect_uris,
             )
             self._save()
         return client_id, client_secret
@@ -752,8 +803,7 @@ class ClientStore:
     def bind_owner(self, client_id: str, owner_client_id: str) -> bool:
         """give an unowned open dcr client to an sso user. true when it is
         (now or already) owned by ``owner_client_id``."""
-        self._maybe_reload()
-        with self._lock:
+        with self._transaction():
             client = self._clients.get(client_id)
             owner = self._clients.get(owner_client_id)
             if client is None or owner is None or not client.is_open_dcr:
@@ -1174,32 +1224,27 @@ class TokenStore:
             self._db_write("DELETE FROM oauth_tokens WHERE family_id = ?", (family_id,))
 
     def revoke_client(self, client_id: str) -> int:
-        """Drop every OAuth access and refresh token held by ``client_id``.
-
-        Called when the client itself is deleted. Returns the number of
-        access tokens dropped.
-        """
+        """Drop all access and refresh tokens held by a deleted client."""
         with self._lock:
-            hashes = [h for h, at in self._oauth_tokens.items()
-                      if at.client_id == client_id]
+            if self._db is not None:
+                with self._db:
+                    for table in ("named_tokens", "oauth_tokens", "refresh_tokens"):
+                        self._db.execute(f"DELETE FROM {table} WHERE client_id = ?", (client_id,))
+            hashes = [h for h, at in self._oauth_tokens.items() if at.client_id == client_id]
+            tokens = [h for h, at in self._tokens.items() if at.client_id == client_id]
             for h in hashes:
                 del self._oauth_tokens[h]
-            for h in [h for h, rt in self._refresh_tokens.items()
-                      if rt.client_id == client_id]:
+            for h in tokens:
+                del self._tokens[h]
+            for h in [h for h, rt in self._refresh_tokens.items() if rt.client_id == client_id]:
                 del self._refresh_tokens[h]
-            self._db_write("DELETE FROM oauth_tokens WHERE client_id = ?", (client_id,))
-            self._db_write("DELETE FROM refresh_tokens WHERE client_id = ?", (client_id,))
-            return len(hashes)
+            return len(hashes) + len(tokens)
 
     def prune_unknown_clients(self, known_client_ids: set[str]) -> int:
-        """Drop OAuth tokens of clients that no longer exist.
-
-        Covers clients deleted while the server was down or from another
-        process (``beaconmcp auth revoke``). Returns the number of clients
-        pruned.
-        """
+        """Drop tokens held by clients that no longer exist."""
         with self._lock:
             owners = {at.client_id for at in self._oauth_tokens.values()}
+            owners |= {at.client_id for at in self._tokens.values()}
             owners |= {rt.client_id for rt in self._refresh_tokens.values()}
             stale = owners - known_client_ids
             for cid in stale:

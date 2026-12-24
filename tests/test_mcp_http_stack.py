@@ -423,3 +423,30 @@ def test_serving_hides_link_tokens_from_the_access_log(stack, caplog: pytest.Log
         )
     assert token not in caplog.text
     assert "/transfers/download/<redacted>" in caplog.text
+
+
+async def test_session_remains_usable_after_same_client_token_rotation(stack) -> None:
+    from beaconmcp import auth
+
+    app = stack["app"]
+    async with app.router.lifespan_context(app), _client(app) as client:
+        headers = await _handshake(client, stack["token"])
+        replacement, _ = auth._active_token_store.issue(stack["client_id"])
+        headers["Authorization"] = f"Bearer {replacement}"
+        response = await client.post("/mcp", headers=headers, json=_rpc("tools/list", 2))
+    assert response.status_code == 200
+    assert _body(response)["result"]["tools"]
+
+async def test_mcp_session_is_scoped_to_client_principal(stack, tmp_path) -> None:
+    from beaconmcp import auth
+
+    another_client, _, _ = auth.ClientStore(tmp_path / "clients.json").create("second fixture")
+    another_token, _ = auth._active_token_store.issue(another_client)
+    app = stack["app"]
+    async with app.router.lifespan_context(app), _client(app) as client:
+        headers = await _handshake(client, stack["token"])
+        other_headers = {**headers, "Authorization": f"Bearer {another_token}"}
+        response = await client.post("/mcp", headers=other_headers, json=_rpc("tools/list", 2))
+        assert response.status_code == 404
+        still_valid = await client.post("/mcp", headers=headers, json=_rpc("tools/list", 3))
+    assert still_valid.status_code == 200

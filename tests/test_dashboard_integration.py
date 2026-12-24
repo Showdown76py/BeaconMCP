@@ -48,6 +48,9 @@ class FakeClientStore:
             }
         }
 
+    def exists(self, client_id):
+        return client_id in self.clients
+
     def verify(self, client_id, secret):
         c = self.clients.get(client_id)
         return bool(c and c["secret"] == secret)
@@ -510,3 +513,17 @@ def test_csrf_cookie_secure_flag_follows_trusted_proxies(deps):
     # https, for the CSRF cookie exactly as for the session cookie.
     assert _csrf_cookie_is_secure(deps, ()) is True
     assert _csrf_cookie_is_secure(deps, ("10.0.0.0/8",)) is False
+
+
+def test_deleted_client_session_is_removed(client, deps):
+    token = _csrf(client)
+    assert client.post("/app/login", data=_login_form(token)).status_code == 303
+    sessions = deps.session_store.list_for_client("beaconmcp_test")
+    assert len(sessions) == 1
+    bearer = sessions[0].mcp_bearer
+    deps.client_store.clients.pop("beaconmcp_test")
+    response = client.get("/app/chat")
+    assert response.status_code == 302
+    assert response.headers["location"] == "/app/login"
+    assert deps.session_store.list_for_client("beaconmcp_test") == []
+    assert bearer in deps.token_store.revoked

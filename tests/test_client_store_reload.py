@@ -137,3 +137,44 @@ def test_file_created_after_startup_is_picked_up(tmp_path: Path) -> None:
     assert server.list_clients() == []
     cid, secret, _ = ClientStore(path).create("first")
     assert server.verify(cid, secret)
+
+def test_concurrent_creations_preserve_every_client(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / "clients.json"
+    stores = [ClientStore(path) for _ in range(8)]
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        ids = list(executor.map(lambda store: store.create("client")[0], stores))
+    assert {row["client_id"] for row in ClientStore(path).list_clients()} == set(ids)
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_new_dynamic_registration_preserves_callback_metadata(tmp_path: Path) -> None:
+    path = tmp_path / "clients.json"
+    store = ClientStore(path)
+    cid, _ = store.create_open_dcr(
+        name="connector", redirect_uris=("https://client.example/callback",),
+    )
+    client = ClientStore(path).get(cid)
+    assert client is not None
+    assert client.redirect_uris == ("https://client.example/callback",)
+
+
+def test_stat_failure_prevents_rewrite(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+
+    path = tmp_path / "clients.json"
+    store = ClientStore(path)
+    client_id, _, _ = store.create("existing")
+    original_stat = Path.stat
+
+    def denied(self, *args, **kwargs):
+        if self == path:
+            raise PermissionError("test: inaccessible client store")
+        return original_stat(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", denied)
+        with pytest.raises(PermissionError):
+            store.create("new")
+    assert [row["client_id"] for row in ClientStore(path).list_clients()] == [client_id]

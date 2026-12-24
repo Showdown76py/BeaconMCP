@@ -683,3 +683,16 @@ def test_wizard_input_rejects_out_of_range_refresh_ttl() -> None:
     assert typed("0") == ""
     assert typed("86401") == ""
     assert typed("2592000") == ""
+
+
+def test_prune_removes_named_and_internal_credentials(tmp_path: Path) -> None:
+    db = tmp_path / "tokens.db"
+    store = TokenStore(db_path=db)
+    retained, _ = store.issue("retained", name="laptop")
+    named, _ = store.issue("retired", name="laptop")
+    internal, _ = store.issue("retired")
+    assert store.prune_unknown_clients({"retained"}) == 1
+    assert store.validate(retained) == "retained"
+    assert store.validate(named) is None
+    assert store.validate(internal) is None
+    assert TokenStore(db_path=db).validate(named) is None

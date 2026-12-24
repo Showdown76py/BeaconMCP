@@ -872,6 +872,9 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             return {}, JSONResponse({"error": "unsupported_response_type"}, status_code=400)
         if not client_id or not client_store.exists(client_id):
             return {}, JSONResponse({"error": "unauthorized_client"}, status_code=400)
+        registered = client_store.get(client_id)
+        if registered is None or (registered.redirect_uris is not None and redirect_uri not in registered.redirect_uris):
+            return {}, JSONResponse({"error": "invalid_request", "error_description": "redirect_uri not registered for client"}, status_code=400)
         parsed = urlparse(redirect_uri)
         if parsed.scheme not in ("https", "http") or not parsed.netloc:
             return {}, JSONResponse(
@@ -1801,6 +1804,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 name=meta["client_name"],
                 logo_uri=meta["logo_uri"],
                 client_uri=meta["client_uri"],
+                redirect_uris=tuple(meta["redirect_uris"]),
             )
         except auth.OpenDcrFull:
             return JSONResponse(
@@ -1926,6 +1930,17 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                     "WWW-Authenticate": f'Bearer realm="beaconmcp", error="invalid_token", resource_metadata="{resource_meta}"',
                 },
             )
+
+        # Populate the SDK's transport principal after BeaconMCP has
+        # authenticated the request. The SDK binds legacy sessions to this
+        # stable client identity; rotating a token for the same client does
+        # not change the principal. No additional privileges are granted.
+        from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
+        from mcp.server.auth.provider import AccessToken as MCPAccessToken
+
+        request.scope["user"] = AuthenticatedUser(MCPAccessToken(
+            token=bearer, client_id=client_id, scopes=[],
+        ))
 
         # Expose the bearer to downstream MCP tools via ContextVar so
         # security_end_session can revoke it after responding.
@@ -2062,6 +2077,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 registration_source=f"chatgpt:{slug}",
                 logo_uri=meta["logo_uri"],
                 client_uri=meta["client_uri"],
+                redirect_uris=tuple(meta["redirect_uris"]),
             )
         except ValueError:
             return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
