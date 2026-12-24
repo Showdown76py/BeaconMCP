@@ -140,7 +140,8 @@ def deps(tmp_path, engine):
 @pytest.fixture()
 def app_and_client(deps):
     app = Starlette(routes=build_dashboard_routes(deps))
-    return app, TestClient(app, follow_redirects=False)
+    with TestClient(app, follow_redirects=False) as client:
+        yield app, client
 
 
 def _login(client):
@@ -1090,3 +1091,36 @@ def test_chat_self_update_preview_needs_card():
 
     assert _tool_call_requires_confirmation("beaconmcp_self_update", {"confirm": False})
     assert _tool_call_requires_confirmation("beaconmcp_self_update", {})
+
+
+@pytest.mark.parametrize("value", ["false", 1, None, [], {}])
+def test_confirm_endpoint_requires_json_boolean(app_and_client, value):
+    _, client = app_and_client
+    csrf = _login(client)
+    response = client.post(
+        "/app/api/chat/confirm",
+        headers={"X-CSRF-Token": csrf, "Content-Type": "application/json"},
+        json={"call_id": "test", "approve": value},
+    )
+    assert response.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_confirmation_ids_are_unique_and_session_scoped():
+    store = ConfirmationStore()
+    a, af = store.create(session_id="test-a")
+    b, bf = store.create(session_id="test-a")
+    c, cf = store.create(session_id="test-b")
+    assert len({a, b, c}) == 3
+    assert not store.resolve(call_id=c, session_id="test-a", approved=True)
+    store.cancel(c, session_id="test-a")
+    assert not cf.done()
+    assert store.resolve(call_id=b, session_id="test-a", approved=True)
+    assert await bf is True
+    assert not af.done()
+    assert not store.resolve(call_id=b, session_id="test-a", approved=False)
+    store.cancel(a, session_id="test-a")
+    assert af.cancelled()
+    assert store.resolve(call_id=c, session_id="test-b", approved=False)
+    assert await cf is False
+    assert not store.pending_for("test-a")

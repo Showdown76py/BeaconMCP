@@ -168,8 +168,10 @@ _orig_tool = mcp.tool
 # input schema by the SDK) so sensitive tools can ask for a confirmation
 _CTX_KW = "_beacon_ctx"
 
-_confirm_tools = confirm.set_active_tools(config.server.confirm_tools)
 _confirm_strict = bool(config.server.confirm_strict)
+_confirm_tools = confirm.set_active_tools(
+    config.server.confirm_tools, profile=config.server.confirm_profile,
+)
 
 def _metric_tool(*args, **kwargs):
     def decorator(func):

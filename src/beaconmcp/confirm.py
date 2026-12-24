@@ -32,6 +32,19 @@ DEFAULT_CONFIRM_TOOLS: tuple[str, ...] = (
 )
 
 
+# The opt-in extended profile covers commands, file operations and other
+# disruptive lifecycle changes. It selects which tools ask, independently of
+# the strict policy for clients that cannot display the question.
+EXTENDED_CONFIRM_TOOLS = DEFAULT_CONFIRM_TOOLS + (
+    "ssh_run", "proxmox_run", "proxmox_vm_stop", "proxmox_vm_restart",
+    "vm_bulk_action", "proxmox_vm_migrate", "proxmox_vm_clone",
+    "proxmox_read_file", "proxmox_write_file", "proxmox_upload_file",
+    "proxmox_download_file", "proxmox_fetch_url", "proxmox_delete_transfer",
+    "proxmox_upload_link", "proxmox_download_link", "proxmox_backup_create",
+    "bmc_power_on",
+)
+
+
 class ConfirmationDeclined(ToolError):
     """The user said no (or dismissed the dialog). Not an error."""
 
@@ -247,7 +260,10 @@ _CONDITIONS: dict[str, Callable[[dict], bool]] = {
 
 
 def _needs_confirmation(tool: str, kw: dict, tools: Collection[str]) -> bool:
-    if tool not in tools or kw.get("dry_run"):
+    if tool not in tools or (
+        tool in {"proxmox_snapshot_create", "proxmox_snapshot_rollback", "proxmox_snapshot_delete"}
+        and kw.get("dry_run") is True
+    ):
         return False
     condition = _CONDITIONS.get(tool)
     return condition(kw) if condition else True
@@ -259,10 +275,16 @@ def _needs_confirmation(tool: str, kw: dict, tools: Collection[str]) -> bool:
 _active_tools: frozenset[str] = frozenset(DEFAULT_CONFIRM_TOOLS)
 
 
-def set_active_tools(configured: Collection[str] | None) -> frozenset[str]:
-    """Set the tool list from ``server.confirm_tools`` (None = defaults)."""
+def set_active_tools(configured: Collection[str] | None, *, profile: str = "default") -> frozenset[str]:
+    """Select the profile's list unless ``server.confirm_tools`` is set."""
     global _active_tools
-    _active_tools = frozenset(DEFAULT_CONFIRM_TOOLS if configured is None else configured)
+    if profile == "extended":
+        defaults = EXTENDED_CONFIRM_TOOLS
+    elif profile == "default":
+        defaults = DEFAULT_CONFIRM_TOOLS
+    else:
+        raise ValueError(f"Unknown confirmation profile: {profile!r}")
+    _active_tools = frozenset(defaults if configured is None else configured)
     return _active_tools
 
 

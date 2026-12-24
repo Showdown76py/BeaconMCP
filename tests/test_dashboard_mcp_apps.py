@@ -636,3 +636,18 @@ async def test_approval_callback_answers_the_confirm_form():
     result = await mcp_bridge.approve_server_confirmation(None, params)
     assert result.action == "accept"
     assert _Confirm(**result.content).confirm is True
+
+
+def test_panel_policy_is_explicit_and_respects_server_guard():
+    from beaconmcp import confirm
+
+    assert not panel_call_allowed("new_tool", {})
+    assert not panel_call_allowed("proxmox_vm_stop", {"node": "lab", "vmid": 1, "force": False})
+    try:
+        confirm.set_active_tools(None)
+        assert panel_call_allowed("proxmox_vm_stop", {"node": "lab", "vmid": 1})
+        confirm.set_active_tools(None, profile="extended")
+        assert not panel_call_allowed("proxmox_vm_stop", {"node": "lab", "vmid": 1})
+        assert panel_call_allowed("proxmox_vm_panel", {"node": "lab", "vmid": 1})
+    finally:
+        confirm.set_active_tools(None)

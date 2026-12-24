@@ -751,6 +751,33 @@ def test_confirm_tools_default_and_override(tmp_path: Path) -> None:
     assert cfg.server.confirm_tools == ["bmc_power_off"]
 
 
+@pytest.mark.parametrize("strict", [False, True])
+def test_confirm_profile_is_independent_of_confirm_strict(tmp_path: Path, strict: bool) -> None:
+    base = "version: 1\nssh:\n  hosts:\n    - name: v\n      host: 198.51.100.10\n      user: root\n      password: pw\n"
+    raw = base + f"server:\n  confirm_strict: {str(strict).lower()}\n"
+    cfg = Config.load(config_path=_write(tmp_path / "default.yaml", raw))
+    assert cfg.server.confirm_strict is strict
+    assert cfg.server.confirm_profile == "default"
+    assert cfg.server.confirm_tools is None
+    assert cfg.redacted()["server"]["confirm_profile"] == "default"
+    cfg = Config.load(config_path=_write(tmp_path / "extended.yaml", raw + "  confirm_profile: extended\n"))
+    assert cfg.server.confirm_strict is strict
+    assert cfg.server.confirm_profile == "extended"
+    assert cfg.server.confirm_tools is None
+    cfg = Config.load(config_path=_write(
+        tmp_path / "custom.yaml", raw + "  confirm_profile: extended\n  confirm_tools: []\n",
+    ))
+    assert cfg.server.confirm_profile == "extended"
+    assert cfg.server.confirm_tools == []
+
+
+@pytest.mark.parametrize("value", ["unknown", "true", "[extended]", "''"])
+def test_unknown_confirm_profile_is_rejected(tmp_path: Path, value: str) -> None:
+    raw = "version: 1\nssh:\n  hosts:\n    - name: v\n      host: 198.51.100.10\n      user: root\n      password: pw\n"
+    with pytest.raises(ConfigError, match="server.confirm_profile"):
+        Config.load(config_path=_write(tmp_path / "invalid.yaml", raw + f"server:\n  confirm_profile: {value}\n"))
+
+
 def test_confirm_strict_default_and_override(tmp_path: Path) -> None:
     base = "version: 1\nssh:\n  hosts:\n    - name: v\n      host: 198.51.100.10\n      user: root\n      password: pw\n"
     cfg = Config.load(config_path=_write(tmp_path / "a.yaml", base))

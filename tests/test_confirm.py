@@ -215,7 +215,7 @@ def test_backup_restore_without_force_not_gated() -> None:
 
 
 def test_dry_run_and_unlisted() -> None:
-    assert not _need("proxmox_vm_create", config={"hookscript": "x"}, dry_run=True)
+    assert _need("proxmox_vm_create", config={"hookscript": "x"}, dry_run=True)
     assert not _needs_confirmation("proxmox_vm_create", {"config": {"hookscript": "x"}}, [])
 
 
@@ -368,7 +368,7 @@ def test_requires_confirmation_public_rule() -> None:
     from beaconmcp import confirm
 
     assert confirm.requires_confirmation("bmc_power_off", {})
-    assert not confirm.requires_confirmation("bmc_power_off", {"dry_run": True})
+    assert confirm.requires_confirmation("bmc_power_off", {"dry_run": True})
     assert not confirm.requires_confirmation("proxmox_vm_start", {"vmid": 1})
     assert confirm.requires_confirmation("proxmox_vm_start", {"vmid": 1}, tools={"proxmox_vm_start"})
 
@@ -540,6 +540,10 @@ def _server(ran: list, *, tools=DEFAULT_CONFIRM_TOOLS, strict=False) -> MCPServe
     async def proxmox_vm_start(node: str, vmid: int) -> str:
         return "started"
 
+    @tool
+    async def proxmox_vm_restart(node: str, vmid: int) -> str:
+        return "restarted"
+
     return server
 
 
@@ -639,3 +643,71 @@ async def test_hidden_param_not_in_input_schema() -> None:
         tools = {t.name: t for t in (await client.list_tools()).tools}
     assert set(tools["bmc_power_off"].input_schema["properties"]) == {"device_id", "force"}
     assert RESOLVE_KW not in tools["proxmox_vm_start"].input_schema.get("properties", {})
+
+
+def test_extended_confirmation_profile_is_independent_of_strict() -> None:
+    from beaconmcp import confirm
+
+    try:
+        assert confirm.set_active_tools(None) == frozenset(DEFAULT_CONFIRM_TOOLS)
+        assert not confirm.requires_confirmation("ssh_run", {"command": "ls"})
+        active = confirm.set_active_tools(None, profile="extended")
+        assert {"ssh_run", "proxmox_run", "vm_bulk_action", "proxmox_vm_stop"} <= active
+        assert confirm.requires_confirmation("ssh_run", {"command": "ls"})
+        assert not confirm.requires_confirmation("ssh_run", {"exec_id": "test"})
+        assert confirm.set_active_tools(["ssh_run"], profile="extended") == frozenset({"ssh_run"})
+        assert confirm.set_active_tools([], profile="extended") == frozenset()
+        with pytest.raises(ValueError, match="confirmation profile"):
+            confirm.set_active_tools(None, profile="unsupported")
+    finally:
+        confirm.set_active_tools(None)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("profile", ["default", "extended"])
+@pytest.mark.parametrize("strict", [False, True])
+async def test_sdk_confirmation_profile_and_strict_are_independent(mode, profile, strict) -> None:
+    from beaconmcp import confirm
+
+    try:
+        tools = confirm.set_active_tools(None, profile=profile)
+        ran = []
+        async with Client(_server(ran, tools=tools, strict=strict), mode=mode) as client:
+            args = {"node": "pve1", "vmid": 7}
+            # This tool is intentionally never profile-gated. The old strict
+            # flag must not broaden the default list.
+            start = await client.call_tool("proxmox_vm_start", args)
+            assert not start.is_error
+            # A restart is newly gated only when the extended profile is chosen.
+            restart = await client.call_tool("proxmox_vm_restart", args)
+            blocked = profile == "extended" and strict
+            assert restart.is_error is blocked
+            assert len(ran) == (1 if blocked else 2)
+            if blocked:
+                assert "confirm_strict" in restart.content[0].text
+            ran.clear()
+            # Legacy gated actions must still refuse under strict, regardless
+            # of the profile.
+            off = await client.call_tool("bmc_power_off", {"device_id": "x"})
+            assert off.is_error is strict
+            assert (ran == []) is strict
+    finally:
+        confirm.set_active_tools(None)
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_extended_profile_asks_when_client_supports_dialog_even_without_strict(mode) -> None:
+    from beaconmcp import confirm
+
+    try:
+        tools = confirm.set_active_tools(None, profile="extended")
+        ran, asked = [], []
+        async with Client(
+            _server(ran, tools=tools), mode=mode,
+            elicitation_callback=_answer(asked, action="decline"),
+        ) as client:
+            result = await client.call_tool("proxmox_vm_restart", {"node": "pve1", "vmid": 7})
+        assert result.is_error and len(asked) == 1
+        assert ran == []
+    finally:
+        confirm.set_active_tools(None)
