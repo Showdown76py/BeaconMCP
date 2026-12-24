@@ -15,6 +15,7 @@ the old ``PVE*_``, ``ILO_``, and ``SSH_`` variables and emits a
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import sys
@@ -366,6 +367,32 @@ class Config:
         return None
 
     @classmethod
+    def resolve_clients_file(cls, override: Path | None = None,
+                             config: Config | None = None) -> Path:
+        """Resolve the same client store for CLI and HTTP, without requiring
+        unrelated infrastructure secrets when managing identities offline."""
+        if override is not None:
+            return override.expanduser()
+        env = os.environ.get("BEACONMCP_CLIENTS_FILE")
+        if env:
+            return Path(env).expanduser()
+        if config is not None:
+            return config.server.clients_file.expanduser()
+        path = cls._resolve_config_path(None)
+        if path is not None:
+            raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+            if not isinstance(raw, dict) or not isinstance(raw.get("server", {}), dict):
+                raise ConfigError("Expected configuration and server mappings")
+            value = raw.get("server", {}).get("clients_file", ServerConfig().clients_file)
+            value = _resolve_env_refs(value, path=path, _crumbs=("server", "clients_file"))
+            return Path(value).expanduser()
+        return ServerConfig().clients_file
+
+    @property
+    def ssh_available(self) -> bool:
+        return bool(self.features.ssh_enabled and self.ssh and self.ssh.hosts)
+
+    @classmethod
     def _from_yaml(cls, path: Path) -> Config:
         with open(path) as f:
             raw = yaml.safe_load(f) or {}
@@ -458,6 +485,9 @@ class Config:
             )
             for n in nodes_raw
         ]
+
+        if len({node.name for node in pve_nodes}) != len(pve_nodes):
+            raise ConfigError("duplicate Proxmox node name")
 
         bmc_raw = (raw.get("bmc") or {}).get("devices") or []
         bmc_devices: list[BMCDevice] = []
@@ -624,8 +654,8 @@ class Config:
         server = ServerConfig(
             host=srv_raw.get("host", "0.0.0.0"),
             port=int(srv_raw.get("port", 8420)),
-            allowed_hosts=list(srv_raw.get("allowed_hosts") or []),
-            allowed_origins=list(srv_raw.get("allowed_origins") or []),
+            allowed_hosts=_str_list(srv_raw.get("allowed_hosts"), "server.allowed_hosts"),
+            allowed_origins=_str_list(srv_raw.get("allowed_origins"), "server.allowed_origins"),
             trusted_proxies=_parse_trusted_proxies(srv_raw.get("trusted_proxies")),
             clients_file=Path(
                 srv_raw.get("clients_file", "/opt/beaconmcp/clients.json")
@@ -664,9 +694,15 @@ class Config:
                 if isinstance(srv_raw.get("confirm_tools"), list)
                 else None
             ),
-            confirm_strict=bool(srv_raw.get("confirm_strict", False)),
+            confirm_strict=_bool(srv_raw.get("confirm_strict", False)),
             oidc=_parse_oidc(srv_raw.get("oidc")),
         )
+        if not 1 <= server.port <= 65535:
+            raise ConfigError("server.port must be between 1 and 65535")
+        if server.transfers_max_mb <= 0:
+            raise ConfigError("server.transfers_max_mb must be positive")
+        if srv_raw.get("confirm_tools") is not None and not isinstance(srv_raw["confirm_tools"], list):
+            raise ConfigError("server.confirm_tools must be a list")
         server.auth_mode = _parse_auth_mode(srv_raw.get("auth_mode"), server.oidc)
         if server.named_token_ttl is not None and server.named_token_ttl < 0:
             raise ConfigError(
@@ -693,6 +729,9 @@ class Config:
             public_url=dash_raw.get("public_url"),
             mcp_mode=(dash_raw.get("mcp_mode") or "local").strip().lower(),
         )
+        if any(not math.isfinite(value) or value < 0 for value in
+               (dashboard.limit_5h_usd, dashboard.limit_week_usd)):
+            raise ConfigError("dashboard budget limits must be finite and non-negative")
         updates_raw = feat_raw.get("updates") or {}
         update_channel = str(updates_raw.get("channel") or "branch").strip().lower()
         if update_channel not in UPDATE_CHANNELS:
@@ -715,7 +754,7 @@ class Config:
 
         # Require at least one capability to be configured. An empty server
         # would only expose security_end_session, which is useless in isolation.
-        if not pve_nodes and not bmc_devices and not (ssh and ssh.hosts):
+        if not pve_nodes and not bmc_devices and not (features.ssh_enabled and ssh and ssh.hosts):
             raise ConfigError(
                 "at least one capability must be configured: add entries "
                 "under 'proxmox.nodes:', 'ssh.hosts:', or 'bmc.devices:' "
@@ -733,6 +772,8 @@ class Config:
         # load-time error instead of a runtime BMCTunnelError at first use.
         ssh_host_names = {h.name for h in ssh.hosts} if ssh else set()
         for d in bmc_devices:
+            if d.jump_host and not features.ssh_enabled:
+                raise ConfigError("BMC jump_host requires features.ssh.enabled")
             if d.jump_host and d.jump_host not in ssh_host_names:
                 raise ConfigError(
                     f"bmc.devices[{d.id}].jump_host={d.jump_host!r} does not "
@@ -1168,7 +1209,12 @@ def _parse_oidc(raw: Any) -> OidcConfig:
 def _bool(value: Any) -> bool:
     if isinstance(value, bool):
         return value
-    return str(value).strip().lower() in ("1", "true", "yes", "on")
+    normalized = str(value).strip().lower()
+    if normalized in ("1", "true", "yes", "on"):
+        return True
+    if normalized in ("0", "false", "no", "off"):
+        return False
+    raise ConfigError("expected an explicit boolean value")
 
 
 _TRUE_STRINGS = ("1", "true", "yes", "on")

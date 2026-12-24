@@ -759,3 +759,30 @@ def test_confirm_strict_default_and_override(tmp_path: Path) -> None:
         tmp_path / "b.yaml", base + "server:\n  confirm_strict: true\n",
     ))
     assert cfg.server.confirm_strict is True
+
+
+def test_clients_file_resolution_without_infrastructure_secrets(tmp_path, monkeypatch):
+    cfg = _write(tmp_path / "beaconmcp.yaml", """
+        server:
+          clients_file: ${CLIENT_STORE}
+        proxmox:
+          nodes:
+            - token_secret: ${UNSET_INFRA_SECRET}
+    """)
+    monkeypatch.setenv("BEACONMCP_CONFIG", str(cfg))
+    monkeypatch.setenv("CLIENT_STORE", str(tmp_path / "yaml.json"))
+    monkeypatch.delenv("BEACONMCP_CLIENTS_FILE", raising=False)
+    assert Config.resolve_clients_file() == tmp_path / "yaml.json"
+    monkeypatch.setenv("BEACONMCP_CLIENTS_FILE", str(tmp_path / "env.json"))
+    assert Config.resolve_clients_file() == tmp_path / "env.json"
+    assert Config.resolve_clients_file(tmp_path / "explicit.json") == tmp_path / "explicit.json"
+
+
+def test_feature_values_and_strict_boolean(monkeypatch):
+    monkeypatch.delenv("BEACONMCP_DASHBOARD_ENABLED", raising=False)
+    from beaconmcp.dashboard import is_enabled
+    assert is_enabled(False) is False
+    from beaconmcp.config import _bool
+    assert _bool("false") is False
+    with pytest.raises(ConfigError):
+        _bool("typo")

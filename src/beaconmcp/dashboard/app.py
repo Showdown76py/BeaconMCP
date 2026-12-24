@@ -94,6 +94,7 @@ class DashboardDeps:
     # any API key). "remote": pass an McpServer to Gemini with a public
     # URL so Google's backend calls MCP directly (Gemini 3 native).
     mcp_mode: str = "local"
+    mcp_local_url: str | None = None
     # Slug store for OAuth DCR bootstrap URLs (ChatGPT). When unset, the
     # /app/connectors page is hidden and the slug-scoped OAuth endpoints
     # are not mounted.
@@ -2102,6 +2103,8 @@ def _resolve_mcp_url(request: Request, deps: DashboardDeps) -> str:
         scheme = forwarded_scheme(request, deps.trusted_proxies)
         host = forwarded_host(request, deps.trusted_proxies)
         return f"{scheme}://{host}/mcp"
+    if deps.mcp_local_url is not None:
+        return deps.mcp_local_url
     import os as _os
     port = _os.environ.get("BEACONMCP_PORT", "8420")
     return f"http://127.0.0.1:{port}/mcp"

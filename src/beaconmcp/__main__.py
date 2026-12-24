@@ -325,7 +325,7 @@ def _cmd_doctor(args):
         print("  - No Proxmox nodes configured.")
 
     print(f"\nSSH Hosts ({len(cfg.ssh.hosts) if cfg.ssh else 0}):")
-    if cfg.ssh and cfg.ssh.hosts:
+    if cfg.ssh_available:
         ssh_client = SSHClient(cfg)
 
         async def check_ssh() -> None:
@@ -431,8 +431,7 @@ def _cmd_check_startup(args):
 
     with tempfile.TemporaryDirectory(prefix="beaconmcp-check-") as tmp:
         scratch = Path(tmp)
-        env_cf = os.environ.get("BEACONMCP_CLIENTS_FILE")
-        clients_src = Path(env_cf) if env_cf else cfg.server.clients_file
+        clients_src = Config.resolve_clients_file(config=cfg)
         clients_copy = scratch / "clients.json"
         if clients_src and Path(clients_src).is_file():
             shutil.copy2(clients_src, clients_copy)
@@ -499,7 +498,9 @@ def _cmd_serve(args):
 def _cmd_auth(args):
     from .auth import OPEN_DCR_SOURCE, ClientStore
 
-    store = ClientStore(getattr(args, "clients_file", None))
+    from .config import Config
+
+    store = ClientStore(Config.resolve_clients_file(getattr(args, "clients_file", None)))
 
     if args.auth_command == "create":
         import pyotp
@@ -565,8 +566,15 @@ def _cmd_auth(args):
         try:
             from .config import Config
 
-            _configure_audit_log(Config.load().server.audit_log)
-        except Exception:  # noqa: BLE001
+            path = Config._resolve_config_path(None)
+            if path is not None:
+                import yaml
+                from .config import _resolve_env_refs
+                value = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("server", {}).get("audit_log")
+                _configure_audit_log(_resolve_env_refs(value, path=path))
+            else:
+                _configure_audit_log()
+        except (Exception, SystemExit):  # noqa: BLE001
             _configure_audit_log()
         if store.revoke(args.client_id):
             audit.emit("auth.client.revoke", client_id=args.client_id, via="cli")
@@ -694,8 +702,8 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     _token_limiter = RateLimiter(limit=30, window_seconds=60.0)
     _login_limiter = RateLimiter(limit=10, window_seconds=60.0)
 
-    env_cf = os.environ.get("BEACONMCP_CLIENTS_FILE")
-    clients_path = Path(env_cf) if env_cf else config.server.clients_file
+    from .config import Config
+    clients_path = Config.resolve_clients_file(config=config)
     client_store = ClientStore(clients_path)
     # Persist named API tokens so a restart/redeploy no longer silently
     # invalidates tokens users pasted into external clients. Resolution:
@@ -763,7 +771,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
 
     shared_database = None
     _database_required = (
-        _dashboard_mod.is_enabled() or config.server.allow_dynamic_registration
+        _dashboard_mod.is_enabled(config.features.dashboard.enabled) or config.server.allow_dynamic_registration
     )
     try:
         shared_database = _Database()
@@ -1111,7 +1119,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             kinds=oauth_ui.capability_kinds(
                 proxmox=bool(config.pve_nodes),
                 bmc=bool(config.bmc_devices),
-                ssh=bool(config.ssh and config.ssh.hosts),
+                ssh=config.ssh_available,
             ),
             hidden_inputs=hidden,
             banner=banner,
@@ -1944,7 +1952,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     # lives in the dashboard's SQLite db, opened above).
     dyn_reg_store = None
     if config.server.allow_dynamic_registration:
-        if not _dashboard_mod.is_enabled():
+        if not _dashboard_mod.is_enabled(config.features.dashboard.enabled):
             print(
                 "ERROR: server.allow_dynamic_registration requires the dashboard "
                 "(BEACONMCP_DASHBOARD_ENABLED=true). DCR state lives in the "
@@ -2157,6 +2165,9 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         sso_hooks=sso_hooks,
         sso_label=config.server.oidc.label if config.server.sso_identity else None,
         builtin_login=config.server.builtin_login,
+        dashboard_config=config.features.dashboard,
+        session_key=config.server.session_key,
+        mcp_local_url=_local_health_url(host, port).removesuffix("/health") + "/mcp",
     )
 
     app = Starlette(
@@ -2228,7 +2239,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     print(f"Token:     http://{host}:{port}/oauth/token")
     print(f"Health:    http://{host}:{port}/health")
     if dashboard_routes:
-        chat_status = "enabled" if os.environ.get("GEMINI_API_KEY") else "disabled, tokens only"
+        chat_status = "enabled" if os.environ.get("GEMINI_API_KEY", config.features.dashboard.gemini_api_key) else "disabled, tokens only"
         print(f"Dashboard: http://{host}:{port}/app/login (chat: {chat_status})")
     else:
         print("Dashboard: disabled (BEACONMCP_DASHBOARD_ENABLED=false)")
@@ -2270,21 +2281,24 @@ def _build_dashboard_routes(client_store, token_store, totp_locked,
                              login_limiter=None, trusted_proxies=(),
                              passkey_service=None, updates=None,
                              config_path=None, sso_hooks=None, sso_label=None,
-                             builtin_login=True):
+                             builtin_login=True, dashboard_config=None, session_key=None,
+                             mcp_local_url=None):
     """Build dashboard routes if enabled. Returns [] when disabled."""
     from . import dashboard
-    if not dashboard.is_enabled():
+    from .config import DashboardConfig
+    dashboard_config = dashboard_config or DashboardConfig()
+    if not dashboard.is_enabled(dashboard_config.enabled):
         return []
     from .dashboard.app import DashboardDeps, build_dashboard_routes
     from .dashboard.chat import GeminiChatEngine
     from .dashboard.confirmations import ConfirmationStore
     from .dashboard.conversations import ConversationStore
     from .dashboard.db import Database
-    from .dashboard.session import SessionStore
+    from .dashboard.session import SessionStore, load_session_key
     from .dashboard.usage import Budget, UsageStore
 
     database = shared_database if shared_database is not None else Database()
-    session_store = SessionStore(database)
+    session_store = SessionStore(database, key=load_session_key(session_key))
     conversations = ConversationStore(database)
     confirmations = ConfirmationStore()
 
@@ -2297,7 +2311,11 @@ def _build_dashboard_routes(client_store, token_store, totp_locked,
         if not raw:
             return default
         try:
-            return float(raw)
+            import math
+            value = float(raw)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError
+            return value
         except ValueError:
             print(
                 f"WARNING: {name}={raw!r} is not a valid float; "
@@ -2307,15 +2325,15 @@ def _build_dashboard_routes(client_store, token_store, totp_locked,
             return default
 
     budget = Budget(
-        limit_5h_usd=_float_env("BEACONMCP_DASHBOARD_LIMIT_5H_USD", 2.0),
-        limit_week_usd=_float_env("BEACONMCP_DASHBOARD_LIMIT_WEEK_USD", 10.0),
+        limit_5h_usd=_float_env("BEACONMCP_DASHBOARD_LIMIT_5H_USD", dashboard_config.limit_5h_usd),
+        limit_week_usd=_float_env("BEACONMCP_DASHBOARD_LIMIT_WEEK_USD", dashboard_config.limit_week_usd),
     )
     usage = UsageStore(database, budget)
 
-    api_key = os.environ.get("GEMINI_API_KEY", "")
+    api_key = os.environ.get("GEMINI_API_KEY", dashboard_config.gemini_api_key)
     engine = GeminiChatEngine(api_key=api_key) if api_key else None
-    mcp_public_url = os.environ.get("BEACONMCP_DASHBOARD_PUBLIC_URL", "").strip() or None
-    mcp_mode = os.environ.get("BEACONMCP_DASHBOARD_MCP_MODE", "local").strip().lower()
+    mcp_public_url = os.environ.get("BEACONMCP_DASHBOARD_PUBLIC_URL", dashboard_config.public_url or "").strip() or None
+    mcp_mode = os.environ.get("BEACONMCP_DASHBOARD_MCP_MODE", dashboard_config.mcp_mode).strip().lower()
     if mcp_mode not in ("local", "remote"):
         mcp_mode = "local"
     if mcp_mode == "remote":
@@ -2340,6 +2358,7 @@ def _build_dashboard_routes(client_store, token_store, totp_locked,
         usage=usage,
         mcp_public_url=mcp_public_url,
         mcp_mode=mcp_mode,
+        mcp_local_url=mcp_local_url,
         dyn_reg=dyn_reg,
         login_limiter=login_limiter,
         trusted_proxies=trusted_proxies,

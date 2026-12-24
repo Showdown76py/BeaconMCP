@@ -136,3 +136,50 @@ def test_render_yaml_round_trips_verify_ssl_ca_and_explicit_strict_false(
     assert reloaded.verify_ssl_ca == "/etc/beaconmcp/pve-root-ca.pem"
     assert reloaded.ssh.strict_host_key_checking == "false"
     assert render_yaml(reloaded) == yaml_text
+
+
+def test_edit_retains_unrepresented_security_and_infrastructure(tmp_path):
+    import yaml
+    path = tmp_path / "config.yaml"
+    path.write_text("""
+version: 1
+server:
+  host: 127.0.0.1
+  port: 8420
+  confirm_strict: true
+  clients_file: /state/clients.json
+  oidc:
+    enabled: true
+    allow: []
+features:
+  ssh:
+    enabled: false
+  updates:
+    require_signed: true
+    allow_self_update: false
+bmc:
+  devices:
+    - id: device
+      type: redfish
+      host: example.invalid
+      user: fixture
+      password: fixture
+      verify_tls: true
+infrastructure:
+  label: fixture
+""")
+    draft = load_yaml_into_draft(path)
+    assert render_yaml(draft) == path.read_text()
+    draft.server.port = 18420
+    draft.bmc_devices[0].host = "new.example.invalid"
+    result = yaml.safe_load(render_yaml(draft))
+    assert result["server"]["confirm_strict"] is True
+    assert result["server"]["clients_file"] == "/state/clients.json"
+    assert result["server"]["oidc"]["enabled"] is True
+    assert result["server"]["port"] == 18420
+    assert result["features"]["ssh"]["enabled"] is False
+    assert result["features"]["updates"]["allow_self_update"] is False
+    assert result["features"]["updates"]["require_signed"] is True
+    assert result["bmc"]["devices"][0]["verify_tls"] is True
+    assert result["bmc"]["devices"][0]["host"] == "new.example.invalid"
+    assert result["infrastructure"]["label"] == "fixture"

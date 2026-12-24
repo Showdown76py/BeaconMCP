@@ -98,7 +98,7 @@ def _build_instructions() -> str:
             f"{'s' if node_count > 1 else ''}) via proxmox_* tools"
         )
         entry.append("proxmox_list_nodes to see the cluster")
-    if config.ssh and config.ssh.hosts:
+    if config.ssh_available:
         host_count = len(config.ssh.hosts)
         blurbs.append(
             f"{host_count} SSH host{'s' if host_count > 1 else ''} via "
@@ -250,7 +250,7 @@ def beaconmcp_context() -> str:
         topology_lines.append(
             "Proxmox nodes: " + ", ".join(n.name for n in config.pve_nodes)
         )
-    if config.ssh and config.ssh.hosts:
+    if config.ssh_available:
         topology_lines.append(
             "SSH hosts: " + ", ".join(h.name for h in config.ssh.hosts)
         )
@@ -283,7 +283,7 @@ def beaconmcp_context() -> str:
             "vm_bulk_action(vmids=[...], action='stop'). "
             "Consider taking a snapshot or proxmox_backup_create before a risky operation if relevant."
         )
-    if config.pve_nodes and config.ssh and config.ssh.hosts:
+    if config.pve_nodes and config.ssh_available:
         steps.append(
             "If a Proxmox node is unreachable via API, try ssh_run against "
             "the matching ssh.hosts entry."
@@ -294,14 +294,14 @@ def beaconmcp_context() -> str:
             "includes BMC facts; otherwise use bmc_list_devices + "
             "bmc_health_status / bmc_power_status."
         )
-    if config.pve_nodes and config.ssh and config.ssh.hosts:
+    if config.pve_nodes and config.ssh_available:
         steps.append(
             "For in-VM issues, prefer proxmox_run (QEMU Guest Agent) or ssh_run. "
             "Both auto-switch to async on timeout and accept exec_id for polling."
         )
     elif config.pve_nodes:
         steps.append("For in-VM issues, use proxmox_run (QEMU Guest Agent).")
-    elif config.ssh and config.ssh.hosts:
+    elif config.ssh_available:
         steps.append(
             "Use ssh_run on declared hosts. Pass wait=False for long commands; "
             "poll with ssh_run(exec_id=...)."
@@ -339,11 +339,11 @@ if config.pve_nodes:
     register_monitoring_tools(mcp, proxmox_client)
     register_vm_tools(mcp, proxmox_client)
     register_panel_tools(mcp, proxmox_client)
-    register_system_tools(mcp, proxmox_client, ssh_client if config.ssh and config.ssh.hosts else None)
+    register_system_tools(mcp, proxmox_client, ssh_client if config.ssh_available else None)
     # Aggregators ride on top of the Proxmox client and opportunistically
     # pull BMC facts when the registry is non-empty.
     register_aggregator_tools(mcp, proxmox_client, config, bmc_registry)
-if config.ssh and config.ssh.hosts:
+if config.ssh_available:
     register_ssh_tools(mcp, ssh_client)
 if bmc_registry:
     register_bmc_tools(mcp, bmc_registry)

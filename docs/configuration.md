@@ -263,3 +263,16 @@ modal — is in [dashboard.md](dashboard.md).
 | `features.updates.require_signed` | Default `false`. When `true`, an update whose target is not signed by a key this host trusts is refused: `git verify-tag` on the release tag, `git verify-commit` on the branch tip. Trust comes from the service user's git setup (GPG keyring where the key is valid, lsigned by a local ultimately trusted key or given ultimate trust, since a key merely present in the keyring is refused, see [updates.md](updates.md); or `gpg.format=ssh` with `gpg.ssh.allowedSignersFile`). |
 
 See [updates.md](updates.md) for the notice, the MCP tools, and what the self-update does.
+
+### Effective feature and identity configuration
+
+The HTTP server and `beaconmcp auth create/list/revoke` resolve the same
+client registry. The explicit CLI `--clients-file` takes precedence for
+identity commands, then `BEACONMCP_CLIENTS_FILE`, then YAML
+`server.clients_file`, then the legacy default. The dashboard's YAML
+feature setting applies unless explicitly overridden by
+`BEACONMCP_DASHBOARD_ENABLED`; its YAML limits, Gemini key, public URL and
+mode are defaults for the corresponding environment overrides.
+`features.ssh.enabled: false` disables the externally exposed SSH tools
+and Proxmox SSH fallback. A BMC jump host requires SSH enabled; the server
+rejects contradictory settings instead of silently bypassing the tunnel.

@@ -23,14 +23,14 @@ from .db import Database
 SESSION_TTL_SECONDS = 90 * 24 * 3600  # 90 days
 
 
-def load_session_key() -> bytes:
+def load_session_key(configured: str | None = None) -> bytes:
     """Load the AES master key from the env, returning 32 raw bytes.
 
     Raises ``RuntimeError`` if the env var is missing or malformed. We
     refuse to start with no key rather than auto-generate a fresh one,
     because that would silently invalidate every existing session.
     """
-    raw = os.environ.get("BEACONMCP_SESSION_KEY", "").strip()
+    raw = os.environ.get("BEACONMCP_SESSION_KEY", configured or "").strip()
     if not raw:
         raise RuntimeError(
             "BEACONMCP_SESSION_KEY is required to enable the dashboard. "
