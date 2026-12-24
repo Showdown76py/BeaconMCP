@@ -1092,3 +1092,54 @@ async def test_node_copy_is_private_even_with_permissive_umask(env, tmp_path):
     assert target.read_bytes() == b"data"
     assert target.stat().st_mode & 0o777 == 0o600
     assert subprocess.run(["sh", "-c", script]).returncode != 0
+
+
+@pytest.mark.parametrize('vmid', [CT, VM])
+@pytest.mark.parametrize('suffix', ['', '.part'])
+async def test_mint_cleanup_preserves_preexisting_staging_file(env, monkeypatch, vmid, suffix):
+    monkeypatch.setattr(transfers, 'new_link_id', lambda: '0123456789ab')
+    directory = env.staging / transfers.DOWNLOAD_SUBDIR
+    directory.mkdir(parents=True, exist_ok=True)
+    existing = directory / ('dlink-0123456789ab' + suffix)
+    existing.write_bytes(b'preexisting')
+    result = await _mint(env, vmid=vmid)
+    assert result['status'] == 'error'
+    assert existing.read_bytes() == b'preexisting'
+    assert list(directory.iterdir()) == [existing]
+
+
+async def test_authenticated_staging_separate_from_other_clients_and_stdio(env, monkeypatch):
+    from beaconmcp import auth
+
+    env.staging.mkdir(parents=True, exist_ok=True)
+    (env.staging / 'legacy').write_bytes(b'legacy')
+    list_files = env.tools['proxmox_list_transfers']
+    delete = env.tools['proxmox_delete_transfer']
+    download = env.tools['proxmox_download_file']
+    monkeypatch.setattr(auth, 'current_client_id', lambda: 'alice')
+    assert list_files()['files'] == []
+    assert (await download(node=NODE, vmid=VM, source=SRC, dest='same'))['status'] == 'success'
+    alice = Path(list_files()['transfers_dir'])
+    assert alice.name == hashlib.sha256(b'alice').hexdigest()
+    assert [row['name'] for row in list_files()['files']] == ['same']
+    monkeypatch.setattr(auth, 'current_client_id', lambda: 'bob')
+    assert list_files()['files'] == []
+    assert delete(name='same')['status'] == 'error'
+    assert (await download(node=NODE, vmid=VM, source=SRC, dest='same'))['status'] == 'success'
+    assert delete(name='same')['status'] == 'success'
+    assert (alice / 'same').exists()
+    monkeypatch.setattr(auth, 'current_client_id', lambda: None)
+    assert [row['name'] for row in list_files()['files']] == ['legacy']
+    assert delete(name=transfers.CLIENT_SUBDIR)['status'] == 'error'
+
+
+def test_sweep_checks_authenticated_staging_namespaces(tmp_path):
+    owner_dir = tmp_path / transfers.CLIENT_SUBDIR / hashlib.sha256(b'alice').hexdigest()
+    downloads = owner_dir / transfers.DOWNLOAD_SUBDIR
+    downloads.mkdir(parents=True)
+    old = downloads / 'dlink-0123456789ab.part'
+    old.write_bytes(b'old')
+    when = time.time() - transfers.ORPHAN_AGE - 1
+    os.utime(old, (when, when))
+    assert transfers.sweep_orphan_downloads(tmp_path) == 1
+    assert not old.exists()

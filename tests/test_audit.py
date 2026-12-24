@@ -67,3 +67,12 @@ def test_compact_args_always_collapses_content_keys() -> None:
     assert out["command"] == "<str:26 chars>"
     assert out["content"] == "<str:19 chars>"
     assert out["path"] == "/root/.env"
+
+
+def test_compact_nested_payloads() -> None:
+    data = audit.compact_args({"nested": {"command": "private", "cipassword": "dummy"},
+                               "config": {"custom": "dummy"}, "url": "https://example.invalid"})
+    assert data["nested"]["command"] == "<str:7 chars>"
+    assert data["nested"]["cipassword"] == "***"
+    assert data["config"] == "<payload omitted>"
+    assert "example.invalid" not in repr(data)

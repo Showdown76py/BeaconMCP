@@ -101,3 +101,13 @@ def parse_since(value: Any, now: float | None = None) -> int | None:
         f"Unsupported 'since' type {type(value).__name__}. "
         "Expected str, int, or float."
     )
+
+
+def session_owner() -> str | None:
+    """Get the verified request principal; None is reserved for local callers."""
+    from .auth import current_bearer_token, current_client_id
+
+    owner = current_client_id()
+    if owner is None and current_bearer_token.get() is not None:
+        raise PermissionError("The request identity is no longer valid.")
+    return owner

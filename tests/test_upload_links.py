@@ -581,3 +581,15 @@ async def test_fetch_url_refuses_the_hosts_own_lan_address(env, remote) -> None:
     assert res["status"] == "error"
     assert "not allowed" in res["error"]
     assert env.ssh.guest_files == {}
+
+
+@pytest.mark.parametrize('suffix', ['', '.part'])
+async def test_upload_cleanup_preserves_preexisting_staging_file(env, monkeypatch, suffix):
+    monkeypatch.setattr(transfers, 'staged_name', lambda link: 'upload-fixed')
+    link = await _mint(env)
+    existing = env.staging / ('upload-fixed' + suffix)
+    existing.write_bytes(b'preexisting')
+    response = await env.http.put(link['url'], content=b'new')
+    assert response.status_code == 500
+    assert existing.read_bytes() == b'preexisting'
+    assert list(env.staging.iterdir()) == [existing]

@@ -107,6 +107,18 @@ which is the same snapshot as data. Nothing breaks; you just don't get the frame
 | `proxmox_fetch_url` | Have the server download an http(s) URL and write it into a VM/CT, same cap and checksum. URLs resolving to loopback or link-local addresses (the BeaconMCP host itself, cloud metadata) are refused, redirects included; private LAN addresses are allowed. |
 | `proxmox_delete_transfer` | Delete a staged file by basename. |
 
+### Staging isolation
+
+Authenticated clients now have separate staging directories under
+`server.transfers_dir/.clients/<SHA-256 of client ID>`. Uploads, downloads,
+listing, deletion, fetches and transfer links use the issuing client's
+namespace. Local stdio calls continue to use the original staging directory.
+Existing staged files are not moved automatically: an administrator can use
+`proxmox_list_transfers` as the intended client to discover its exact directory,
+then copy any files explicitly authorized for that client there with private
+permissions. Link URLs remain one-shot bearer capabilities until expiry.
+Staging basenames cannot be symbolic links.
+
 ### Sending a local file into a guest
 
 MCP tool arguments are JSON, so a file can only ride inside a tool call as text. To send a real

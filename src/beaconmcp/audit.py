@@ -38,6 +38,7 @@ _REDACT_KEYS = frozenset({
     # OAuth / session material: a code_verifier or a session_id is as good
     # as a credential to whoever reads the log.
     "code_verifier", "session_id", "session_key", "private_key",
+    "cipassword", "ssh_password", "client_password", "passphrase", "access_key",
 })
 
 
@@ -57,7 +58,7 @@ def _redact(value: Any) -> Any:
 # lines). Their values routinely embed secrets that key-based redaction
 # cannot see (``content="DB_PASSWORD=..."``), so :func:`compact_args` always
 # collapses them to a length marker regardless of size.
-_CONTENT_KEYS = frozenset({"content", "command", "script"})
+_CONTENT_KEYS = frozenset({"content", "command", "script", "url", "source_url", "config", "updates", "environment", "env", "data", "payload", "stdin"})
 
 
 def compact_args(kwargs: dict) -> dict:
@@ -67,15 +68,21 @@ def compact_args(kwargs: dict) -> dict:
     (:data:`_CONTENT_KEYS`) are collapsed unconditionally so shell command
     lines and file payloads never reach the audit sink verbatim.
     """
-    out = {}
-    for k, v in kwargs.items():
-        if isinstance(v, str) and (
-            len(v) > 120 or k.lower() in _CONTENT_KEYS
-        ):
-            out[k] = f"<str:{len(v)} chars>"
-        else:
-            out[k] = v
-    return out
+    def compact(key: str, value: Any) -> Any:
+        key = key.lower()
+        if key in _REDACT_KEYS:
+            return "***"
+        if key in _CONTENT_KEYS and not isinstance(value, str):
+            return "<payload omitted>"
+        if isinstance(value, str) and (len(value) > 120 or key in _CONTENT_KEYS):
+            return f"<str:{len(value)} chars>"
+        if isinstance(value, dict):
+            return {k: compact(str(k), v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [compact(key, v) for v in value]
+        return value
+
+    return {k: compact(str(k), v) for k, v in kwargs.items()}
 
 
 def emit(event: str, **fields: Any) -> None:

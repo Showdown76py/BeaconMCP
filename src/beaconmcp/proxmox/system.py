@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import asyncio
 import hashlib
+import os
 import ipaddress
 import socket
 import time
@@ -19,6 +20,7 @@ from mcp.server.mcpserver import MCPServer
 
 from .. import transfers
 from ..ssh.client import SFTPTooLarge
+from ..utils import session_owner
 from .client import ProxmoxClient
 
 
@@ -35,6 +37,7 @@ class ExecSession:
     exit_code: int | None = None
     pid: int | None = None
     started_at: float = field(default_factory=time.time)
+    owner: str | None = None
 
 
 _exec_sessions: dict[str, ExecSession] = {}
@@ -133,11 +136,33 @@ def _guest_argv(
     return ["/bin/sh", "-c", command], None
 
 
+def _publish_staged(part: Path, dest: Path, overwrite: bool) -> None:
+    """Publish a complete file atomically, retaining no-clobber semantics."""
+    part.chmod(0o600)
+    if overwrite:
+        part.replace(dest)
+    else:
+        os.link(part, dest)
+        part.unlink()
+
+
 def _staging_dir(client: ProxmoxClient) -> Path:
     """Return the resolved staging directory, creating it on first use."""
     base = Path(client._config.server.transfers_dir).expanduser().resolve()
-    base.mkdir(parents=True, exist_ok=True)
-    return base
+    base.mkdir(parents=True, exist_ok=True, mode=0o700)
+    owner = session_owner()
+    if owner is None:
+        return base
+    # Never use an identifier supplied by a tool argument as a path.
+    directory = base / transfers.CLIENT_SUBDIR
+    directory.mkdir(mode=0o700, exist_ok=True)
+    if directory.is_symlink():
+        raise ValueError("Client staging directory must not be a symlink.")
+    scoped = directory / hashlib.sha256(owner.encode()).hexdigest()
+    scoped.mkdir(mode=0o700, exist_ok=True)
+    if scoped.is_symlink():
+        raise ValueError("Client staging directory must not be a symlink.")
+    return scoped
 
 
 #: ``stat -L`` follows a symlink: the size is the target's, which is what
@@ -161,7 +186,9 @@ def _check_source_stat(stdout: str | None, source: str) -> tuple[int, str | None
 def _download_dir(client: ProxmoxClient) -> Path:
     """Where download-link files are staged, out of the transit tools' reach."""
     path = _staging_dir(client) / transfers.DOWNLOAD_SUBDIR
-    path.mkdir(parents=True, exist_ok=True)
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if path.is_symlink():
+        raise ValueError("Download staging directory must not be a symlink.")
     return path
 
 
@@ -173,14 +200,17 @@ def _staging_path(client: ProxmoxClient, name: str) -> Path:
     """
     if not isinstance(name, str) or not name or name in (".", ".."):
         raise ValueError("staging filename must be a non-empty basename")
-    if name == transfers.DOWNLOAD_SUBDIR:
+    if name in (transfers.DOWNLOAD_SUBDIR, transfers.CLIENT_SUBDIR):
         raise ValueError("staging filename is reserved")
     if "/" in name or "\\" in name or name.startswith(".."):
         raise ValueError(
             "staging filename must be a plain basename (no slashes, no '..')"
         )
     base = _staging_dir(client)
-    target = (base / name).resolve()
+    target = base / name
+    if target.is_symlink():
+        raise ValueError("staging filename must not be a symlink")
+    target = target.resolve()
     try:
         target.relative_to(base)
     except ValueError as exc:
@@ -746,7 +776,8 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
 
     async def _pull_to_staging(
         node: str, vmid: int, source: str, local_path: Path, verify_checksum: bool,
-        budget: int | None = None,
+        budget: int | None = None, overwrite: bool = False,
+        published: set[Path] | None = None,
     ) -> dict[str, Any]:
         """Bound the whole pull by ``_PULL_TIMEOUT``.
 
@@ -757,7 +788,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         try:
             return await asyncio.wait_for(
                 _pull_to_staging_unbounded(
-                    node, vmid, source, local_path, verify_checksum, budget,
+                    node, vmid, source, local_path, verify_checksum, budget, overwrite, published,
                 ),
                 _PULL_TIMEOUT,
             )
@@ -780,7 +811,8 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
 
     async def _pull_to_staging_unbounded(
         node: str, vmid: int, source: str, local_path: Path, verify_checksum: bool,
-        budget: int | None = None,
+        budget: int | None = None, overwrite: bool = False,
+        published: set[Path] | None = None,
     ) -> dict[str, Any]:
         """Pull ``source`` out of a guest into ``local_path`` (the staging dir).
 
@@ -851,8 +883,9 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             node_tmp = f"/tmp/beaconmcp-download-{uuid.uuid4().hex[:12]}"
             # Stream into a sibling .part file and rename on success so an
             # interrupted transfer never leaves a half-written file at dest.
-            tmp_path = local_path.with_name(local_path.name + ".part")
-            done = False
+            part_name = local_path.name + ".part" if local_path.parent.name == transfers.DOWNLOAD_SUBDIR else f"{local_path.name}.{uuid.uuid4().hex}.part"
+            tmp_path = local_path.with_name(part_name)
+            owns_part = False
             try:
                 # Capped copy: `head -c` stops one byte past the cap whatever the
                 # source became after the pre-flight stat. `pct pull` has no
@@ -883,6 +916,8 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 if node_size > max_bytes:
                     return {"status": "error", "error": too_big()}
                 try:
+                    tmp_path.touch(mode=0o600, exist_ok=False)
+                    owns_part = True
                     await ssh_client.sftp_get(node, node_tmp, str(tmp_path), max_bytes=max_bytes)
                 except SFTPTooLarge:
                     return {"status": "error", "error": too_big()}
@@ -898,13 +933,18 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                         "error": f"Checksum mismatch after download: remote={remote_sha} local={local_sha}",
                         "bytes": size,
                     }
-                tmp_path.replace(local_path)
-                done = True
+                try:
+                    _publish_staged(tmp_path, local_path, overwrite)
+                except FileExistsError:
+                    return {"status": "error", "error": "Staging destination already exists."}
+                owns_part = False
+                if published is not None:
+                    published.add(local_path)
             finally:
                 # Whatever the exit (error, cancellation), leave nothing behind:
                 # the node's /tmp copy and the half-written .part file.
                 await ssh_client.sftp_remove(node, node_tmp)
-                if not done:
+                if owns_part:
                     tmp_path.unlink(missing_ok=True)
             result: dict[str, Any] = {
                 "status": "success", "vmid": vmid, "node": node,
@@ -956,12 +996,15 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 remote_sha = sum_res["stdout"].split()[0]
         # Stream into a sibling .part file and rename on success so an
         # interrupted transfer never leaves a half-written file at dest.
-        tmp_path = local_path.with_name(local_path.name + ".part")
-        done = False
+        part_name = local_path.name + ".part" if local_path.parent.name == transfers.DOWNLOAD_SUBDIR else f"{local_path.name}.{uuid.uuid4().hex}.part"
+        tmp_path = local_path.with_name(part_name)
+        owns_part = False
         try:
             try:
                 # Capped read: a source swapped after the pre-flight stat (a
                 # symlink to /dev/zero) is cut one chunk past the cap.
+                tmp_path.touch(mode=0o600, exist_ok=False)
+                owns_part = True
                 await ssh_client.sftp_get(str(vmid), source, str(tmp_path), max_bytes=max_bytes)
             except SFTPTooLarge:
                 return {"status": "error", "error": too_big()}
@@ -977,10 +1020,15 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                     "error": f"Checksum mismatch after download: remote={remote_sha} local={local_sha}",
                     "bytes": size,
                 }
-            tmp_path.replace(local_path)
-            done = True
+            try:
+                _publish_staged(tmp_path, local_path, overwrite)
+            except FileExistsError:
+                return {"status": "error", "error": "Staging destination already exists."}
+            owns_part = False
+            if published is not None:
+                published.add(local_path)
         finally:
-            if not done:
+            if owns_part:
                 tmp_path.unlink(missing_ok=True)
         result: dict[str, Any] = {
             "status": "success", "vmid": vmid, "node": node,
@@ -1050,7 +1098,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         if not isinstance(source, str) or not source.startswith("/"):
             return {"status": "error", "error": "`source` must be an absolute path inside the guest."}
 
-        return await _pull_to_staging(node, vmid, source, local_path, verify_checksum)
+        return await _pull_to_staging(node, vmid, source, local_path, verify_checksum, overwrite=overwrite)
 
     @mcp.tool()
     def proxmox_list_transfers() -> dict[str, Any]:
@@ -1064,7 +1112,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         base = _staging_dir(client)
         entries: list[dict[str, Any]] = []
         for entry in sorted(base.iterdir()):
-            if not entry.is_file():
+            if entry.is_symlink() or not entry.is_file():
                 continue
             stat = entry.stat()
             entries.append({
@@ -1245,10 +1293,11 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             new_id = transfers.new_link_id()
             staged = _download_dir(client) / transfers.download_staged_name(new_id)
             issued = False
+            published: set[Path] = set()
             try:
                 pulled = await _pull_to_staging(
                     node, vmid, source, staged, verify_checksum,
-                    budget=max_total - store.pending_bytes(),
+                    budget=max_total - store.pending_bytes(), published=published,
                 )
                 if pulled.get("status") != "success":
                     return pulled
@@ -1265,11 +1314,10 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                     return {"status": "error", "error": str(e)}
                 issued = True
             finally:
-                if not issued:
-                    # Refused, failed or cancelled (a client that gave up on a slow
-                    # pull): no link owns these files, so nothing may outlive the call.
+                if not issued and staged in published:
+                    # The pull owns its partial file; this call only owns a
+                    # completed file published by that pull.
                     staged.unlink(missing_ok=True)
-                    staged.with_name(staged.name + ".part").unlink(missing_ok=True)
 
         path = f"{transfers.DOWNLOAD_PATH_PREFIX}{link.token}"
         base = transfers.public_base_url(client._config.features.dashboard.public_url)
@@ -1340,6 +1388,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         staged = _staging_dir(client) / f"fetch-{uuid.uuid4().hex[:12]}"
         part = staged.with_name(staged.name + ".part")
         received = 0
+        owns_part = owns_staged = False
         started = time.monotonic()
         try:
             async with httpx.AsyncClient(
@@ -1356,7 +1405,9 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                             "status": "error",
                             "error": f"Remote file is {declared} bytes, over the {max_bytes} byte transfer cap.",
                         }
-                    with open(part, "wb") as fh:
+                    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    owns_part = True
+                    with os.fdopen(fd, "wb") as fh:
                         async for chunk in resp.aiter_bytes():
                             received += len(chunk)
                             if received > max_bytes:
@@ -1365,7 +1416,10 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                                     "error": f"Download exceeded the {max_bytes} byte transfer cap.",
                                 }
                             fh.write(chunk)
-            part.replace(staged)
+            os.link(part, staged)
+            owns_staged = True
+            part.unlink()
+            owns_part = False
             fetch_s = round(time.monotonic() - started, 2)
             result = await _push_staged(
                 client, ssh_client, node, vmid, staged, dest, verify_checksum,
@@ -1374,9 +1428,13 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             return {"status": "error", "error": f"Download of {url} failed: {e}"}
         except _LocalTargetRefused as e:
             return {"status": "error", "error": str(e)}
+        except FileExistsError:
+            return {"status": "error", "error": "Temporary staging file already exists."}
         finally:
-            part.unlink(missing_ok=True)
-            staged.unlink(missing_ok=True)
+            if owns_part:
+                part.unlink(missing_ok=True)
+            if owns_staged:
+                staged.unlink(missing_ok=True)
         result["source_url"] = url
         result["fetch_s"] = fetch_s
         return result
@@ -1446,15 +1504,16 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             })
         return {"node": node, "interfaces": interfaces}
 
-    def _start_async_qemu(node: str, vmid: int, command: str) -> dict[str, Any]:
+    def _start_async_qemu(node: str, vmid: int, command: str, owner: str | None) -> dict[str, Any]:
         _prune_exec_sessions()
-        exec_id = str(uuid.uuid4())[:8]
+        exec_id = uuid.uuid4().hex
         session = ExecSession(
             exec_id=exec_id,
             node=node,
             vmid=vmid,
             vm_type="qemu",
             command=command,
+            owner=owner,
         )
         _exec_sessions[exec_id] = session
 
@@ -1470,9 +1529,9 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         session.pid = result.get("pid") if isinstance(result, dict) else None
         return {"exec_id": exec_id, "status": "running"}
 
-    def _poll_session(exec_id: str) -> dict[str, Any]:
+    def _poll_session(exec_id: str, owner: str | None) -> dict[str, Any]:
         session = _exec_sessions.get(exec_id)
-        if not session:
+        if not session or session.owner != owner:
             return {"status": "error", "error": f"No command found with exec_id '{exec_id}'."}
 
         if session.status != "running":
@@ -1560,7 +1619,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
 
         if exec_id:
             if exec_id in _exec_sessions:
-                return await loop.run_in_executor(None, _poll_session, exec_id)
+                return await loop.run_in_executor(None, _poll_session, exec_id, session_owner())
             if ssh_client:
                 ssh_sess = ssh_client.get_session(exec_id)
                 if ssh_sess:
@@ -1609,7 +1668,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 "hint": "Command still running. Call proxmox_run(exec_id=...) to poll.",
             }
         else:
-            started = await loop.run_in_executor(None, _start_async_qemu, node, vmid, command)
+            started = await loop.run_in_executor(None, _start_async_qemu, node, vmid, command, session_owner())
             if started.get("status") == "failed":
                 return started
             new_id = started["exec_id"]
@@ -1619,7 +1678,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
 
             deadline = time.time() + max_timeout
             while time.time() < deadline:
-                result = await loop.run_in_executor(None, _poll_session, new_id)
+                result = await loop.run_in_executor(None, _poll_session, new_id, session_owner())
                 if result["status"] != "running":
                     return result
                 await asyncio.sleep(1)

@@ -41,6 +41,7 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from . import audit
 from .ratelimit import client_ip
+from .utils import session_owner
 
 #: Path prefix of the upload route. The auth middleware lets it through.
 UPLOAD_PATH_PREFIX = "/transfers/upload/"
@@ -82,6 +83,7 @@ class UploadLink:
     verify_checksum: bool
     expires_at: float
     created_at: float = field(default_factory=time.time)
+    owner: str | None = None
     status: str = "pending"  # pending -> uploading -> success | error
     result: dict[str, Any] | None = None
     finished_at: float | None = None
@@ -137,7 +139,7 @@ class UploadLinkStore:
         now = time.time()
         with self._lock:
             self._prune(now)
-            pending = sum(1 for link in self._by_id.values() if link.status == "pending")
+            pending = sum(1 for link in self._by_id.values() if link.status in ("pending", "uploading"))
             if pending >= MAX_PENDING_LINKS:
                 raise RuntimeError(
                     f"Too many pending upload links ({pending}). Use or let "
@@ -153,6 +155,7 @@ class UploadLinkStore:
                 staging_dir=staging_dir,
                 verify_checksum=verify_checksum,
                 expires_at=now + ttl,
+                owner=session_owner(),
             )
             self._by_token[link.token] = link
             self._by_id[link.link_id] = link
@@ -178,7 +181,8 @@ class UploadLinkStore:
     def get(self, link_id: str) -> UploadLink | None:
         with self._lock:
             self._prune(time.time())
-            return self._by_id.get(link_id)
+            link = self._by_id.get(link_id)
+            return link if link is not None and link.owner == session_owner() else None
 
 
 _store = UploadLinkStore()
@@ -244,7 +248,10 @@ def make_upload_endpoint(trusted_proxies: tuple[str, ...] = ()):
         # request cancelled by a restart included.
         result, status_code = _error("Upload interrupted (server shutting down)."), 500
         try:
-            result, status_code = await _receive_and_push(request, link)
+            with anyio.fail_after(1800):
+                result, status_code = await _receive_and_push(request, link)
+        except TimeoutError:
+            result, status_code = _error("Upload timed out; remote completion is unconfirmed."), 504
         finally:
             _store.finish(link, result)
             audit.emit(
@@ -281,12 +288,15 @@ async def _receive_and_push(request: Request, link: UploadLink) -> tuple[dict[st
     if _pusher is None:
         return _error("File transfer tools are not available on this server."), 503
 
-    link.staging_dir.mkdir(parents=True, exist_ok=True)
+    link.staging_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     staged = link.staging_dir / staged_name(link)
     part = staged.with_name(staged.name + ".part")
     received = 0
+    owns_part = owns_staged = False
     try:
-        with open(part, "wb") as fh:
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        owns_part = True
+        with os.fdopen(fd, "wb") as fh:
             async for chunk in request.stream():
                 received += len(chunk)
                 if received > link.max_bytes:
@@ -296,13 +306,18 @@ async def _receive_and_push(request: Request, link: UploadLink) -> tuple[dict[st
                 fh.write(chunk)
         if received == 0:
             return _error("Empty request body."), 400
-        part.replace(staged)
+        os.link(part, staged)
+        owns_staged = True
+        part.unlink()
+        owns_part = False
         result = await _pusher(link.node, link.vmid, staged, link.dest, link.verify_checksum)
     except Exception as exc:  # noqa: BLE001 -- the link must always settle
         result = _error(f"Upload failed: {exc}")
     finally:
-        part.unlink(missing_ok=True)
-        staged.unlink(missing_ok=True)
+        if owns_part:
+            part.unlink(missing_ok=True)
+        if owns_staged:
+            staged.unlink(missing_ok=True)
 
     result.setdefault("bytes", received)
     result["link_id"] = link.link_id
@@ -348,6 +363,8 @@ def is_link_path(path: str) -> bool:
 #: Staged files live in this sub folder of ``server.transfers_dir``. The
 #: transit tools only take plain basenames, so they cannot name anything in it.
 DOWNLOAD_SUBDIR = ".dlinks"
+CLIENT_SUBDIR = ".clients"
+_CLIENT_DIR_RE = re.compile(r"^[0-9a-f]{64}$")
 
 #: Staged files are named ``dlink-<link_id>``; nothing else is ever swept.
 _STAGED_RE = re.compile(r"^dlink-[0-9a-f]{12}(\.part)?$")
@@ -374,6 +391,7 @@ class DownloadLink:
     sha256: str | None
     expires_at: float
     created_at: float = field(default_factory=time.time)
+    owner: str | None = None
     status: str = "pending"  # pending -> downloading -> success | error | expired
     result: dict[str, Any] | None = None
     finished_at: float | None = None
@@ -448,19 +466,33 @@ def sweep_orphan_downloads(transfers_dir: Path, now: float | None = None) -> int
     """
     now = time.time() if now is None else now
     removed = 0
+    base = Path(transfers_dir).expanduser()
+    roots = [base]
     try:
-        entries = list((Path(transfers_dir).expanduser() / DOWNLOAD_SUBDIR).iterdir())
+        clients = base / CLIENT_SUBDIR
+        if not clients.is_symlink():
+            roots.extend(path for path in clients.iterdir()
+                         if _CLIENT_DIR_RE.fullmatch(path.name)
+                         and not path.is_symlink() and path.is_dir())
     except OSError:
-        return 0
-    for entry in entries:
-        if not _STAGED_RE.match(entry.name):
+        pass
+    for root in roots:
+        directory = root / DOWNLOAD_SUBDIR
+        if directory.is_symlink():
             continue
         try:
-            if entry.is_file() and now - entry.stat().st_mtime > ORPHAN_AGE:
-                entry.unlink()
-                removed += 1
+            entries = list(directory.iterdir())
         except OSError:
-            pass
+            continue
+        for entry in entries:
+            if not _STAGED_RE.match(entry.name):
+                continue
+            try:
+                if not entry.is_symlink() and entry.is_file() and now - entry.stat().st_mtime > ORPHAN_AGE:
+                    entry.unlink()
+                    removed += 1
+            except OSError:
+                pass
     return removed
 
 
@@ -619,6 +651,7 @@ class DownloadLinkStore:
                 sha256=sha256,
                 expires_at=now + ttl,
                 created_at=now,
+                owner=session_owner(),
             )
             # No request may ever come: the timer drops the staged file at
             # expiry all the same.
@@ -667,7 +700,8 @@ class DownloadLinkStore:
     def get(self, link_id: str) -> DownloadLink | None:
         with self._lock:
             self._prune(self._clock())
-            return self._by_id.get(link_id)
+            link = self._by_id.get(link_id)
+            return link if link is not None and link.owner == session_owner() else None
 
 
 #: Every verb is routed to the endpoint so that a wrong one gets a 405 there,
