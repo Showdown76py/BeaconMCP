@@ -354,8 +354,17 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
             storage: The storage pool where the backup will be saved (e.g. 'local', 'pbs', 'nfs').
             mode: 'stop', 'suspend', or 'snapshot' (default is 'snapshot' for zero downtime).
             compress: Compression algorithm ('zstd', 'lzo', 'gzip', or '0' for none).
-            notes: Optional description for the backup.
+            notes: Optional backup notes template (Proxmox variables such as {{guestname}}
+                   are expanded). Pass literal newlines and backslashes; BeaconMCP escapes
+                   them for the API. The escaped template must not exceed 1024 characters.
         """
+        if notes:
+            # PVE accepts a single-line notes-template with escaped newlines and
+            # literal backslashes. Escape before checking the API size limit.
+            notes_template = notes.replace("\r\n", "\n").replace("\r", "\n").replace("\\", "\\\\").replace("\n", "\\n")
+            if len(notes_template) > 1024:
+                return {"status": "error", "error": "Backup notes template exceeds 1024 characters after escaping."}
+
         vm_type = _detect_vm_type(client, node, vmid)
         if not vm_type:
             return {"error": f"VM/CT {vmid} not found on node '{node}'. Check VMID and node name."}
@@ -367,7 +376,7 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
             "compress": compress,
         }
         if notes:
-            params["notes"] = notes
+            params["notes-template"] = notes_template
 
         result = client.post(node, f"nodes/{node}/vzdump", **params)
         if isinstance(result, dict) and "error" in result:
@@ -429,10 +438,14 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
 
         params = {
             "vmid": vmid,
-            "archive": archive,
             "force": 1 if force else 0,
             "storage": storage,
         }
+
+        if guest_type == "lxc":
+            params.update(ostemplate=archive, restore=1)
+        else:
+            params["archive"] = archive
 
         result = client.post(node, endpoint, **params)
         if isinstance(result, dict) and "error" in result:

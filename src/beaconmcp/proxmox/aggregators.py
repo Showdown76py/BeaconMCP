@@ -158,16 +158,25 @@ def _collect_storage_summaries(client: ProxmoxClient) -> list[dict[str, Any]]:
     return rows
 
 
-def _find_vm_location(client: ProxmoxClient, vmid: int) -> tuple[str, str] | None:
-    """Return (node, vm_type) for a VMID; None if not found."""
+def _guest_locations(client: ProxmoxClient) -> dict[int, list[tuple[str, str]]]:
+    """Collect complete inventory once before resolving any bulk target."""
+    locations: dict[int, list[tuple[str, str]]] = {}
     for n in client.configured_nodes:
         for vm_type in ("qemu", "lxc"):
-            data = client.get(n, f"nodes/{n}/{vm_type}/{vmid}/status/current")
-            if isinstance(data, dict) and "error" in data:
-                continue
-            if isinstance(data, dict) and data.get("status"):
-                return (n, vm_type)
-    return None
+            data = client.get(n, f"nodes/{n}/{vm_type}")
+            if not isinstance(data, list):
+                raise ValueError(
+                    f"Cannot establish unique guest location: inventory unavailable for {n}/{vm_type}. "
+                    "Verify the target and use an explicit node with a single-guest tool."
+                )
+            for vm in data:
+                if not isinstance(vm, dict) or not str(vm.get("vmid", "")).isdigit():
+                    raise ValueError(
+                        f"Cannot establish unique guest location: incomplete inventory for {n}/{vm_type}. "
+                        "Verify the target and use an explicit node with a single-guest tool."
+                    )
+                locations.setdefault(int(vm["vmid"]), []).append((n, vm_type))
+    return locations
 
 
 async def _bmc_summary(bmc_registry: dict, config: Config, node: str) -> dict[str, Any] | None:
@@ -345,14 +354,21 @@ def register_aggregator_tools(
     ) -> dict[str, Any]:
         """Run ``start``/``stop``/``restart`` on many VMs/CTs in parallel.
 
-        Locates each VMID across the cluster, fires the action, and collects
-        per-VM UPIDs (or errors) in one response. ``force`` applies to stop
-        and restart actions. Capped at 50 VMs per call to prevent runaway
-        fan-out; split larger lists client-side.
+        Locates each VMID across all configured nodes, fires the action, and
+        collects per-VM UPIDs (or errors). Without a complete inventory it cannot
+        distinguish a unique guest from another guest with the same ID on an
+        independent Proxmox installation. If a node is unreachable, verify the
+        intended target and use an explicit node with a single-guest tool.
+        ``force`` applies only to stop.
+        Restart is always a graceful reboot; forced restart is not supported.
+        Capped at 50 VMs per call to prevent runaway fan-out; split larger lists client-side.
         """
         valid_actions = {"start", "stop", "restart"}
         if action not in valid_actions:
             return {"error": f"Unsupported action {action!r}. Use one of {sorted(valid_actions)}."}
+
+        if force and action != "stop":
+            return {"error": "force is supported only with stop; restart is graceful."}
 
         # Hard cap. A typo like `vm_bulk_action(range(1, 10000), "stop")` should
         # fail loud, not take down a cluster. 50 covers legit bulk ops on any
@@ -368,21 +384,29 @@ def register_aggregator_tools(
         seen: set[int] = set()
         unique_vmids = [v for v in vmids if not (v in seen or seen.add(v))]
 
+        try:
+            locations = _guest_locations(proxmox_client)
+        except ValueError as exc:
+            return {"action": action, "total": len(unique_vmids), "ok": 0,
+                    "results": [{"vmid": v, "error": str(exc)} for v in unique_vmids]}
+
         def _one(vmid: int) -> dict[str, Any]:
-            location = _find_vm_location(proxmox_client, vmid)
-            if not location:
+            matches = locations.get(vmid, [])
+            if len(matches) > 1:
+                return {"vmid": vmid, "error": "Guest ID is ambiguous across configured nodes; use an explicit node with a single-guest tool."}
+            if not matches:
                 return {"vmid": vmid, "error": "not found"}
-            n, vm_type = location
-            endpoint = f"nodes/{n}/{vm_type}/{vmid}/status/{action}"
-            params: dict[str, Any] = {}
-            if action in ("stop", "restart") and force:
-                params["forceStop"] = 1
-            resp = proxmox_client.post(n, endpoint, **params)
+            n, vm_type = matches[0]
+            verb = {"start": "start", "stop": "stop" if force else "shutdown", "restart": "reboot"}[action]
+            endpoint = f"nodes/{n}/{vm_type}/{vmid}/status/{verb}"
+            resp = proxmox_client.post(n, endpoint)
             if isinstance(resp, dict) and "error" in resp:
                 return {"vmid": vmid, "node": n, "error": resp["error"]}
             upid = resp if isinstance(resp, str) else (
                 resp.get("upid") if isinstance(resp, dict) else None
             )
+            if not upid:
+                return {"vmid": vmid, "node": n, "error": "Operation submission not confirmed."}
             return {"vmid": vmid, "node": n, "type": vm_type, "upid": upid}
 
         results = _parallel_map(_one, unique_vmids)

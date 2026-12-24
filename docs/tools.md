@@ -19,7 +19,14 @@ tools below exist for when you already know what you're looking at.
 | `cluster_overview` | Nodes, VMs and (optionally) storage in a single call. Replaces `proxmox_list_nodes` + `proxmox_list_vms` + `proxmox_storage_status`. `fields=[...]` trims each entry to the keys you need. |
 | `cluster_health` | Metrics, BMC health and recent errors for one node or all of them. BMC data is attached only for nodes that have a device declared with `jump_host: <node>`. |
 | `vm_find` | Find VMs and containers by name, glob (`web-*`) or substring. Returns a compact hit list. |
-| `vm_bulk_action` | `start` / `stop` / `restart` across many VMIDs in parallel, returning per-VM UPIDs or errors. Capped at 50 per call. |
+| `vm_bulk_action` | `start` / `stop` / `restart` across many VMIDs in parallel, returning per-VM UPIDs or errors. Capped at 50 per call. Requires complete inventory and a unique guest match; stop is graceful unless force is true, restart is graceful. |
+
+**Upgrade note — lifecycle actions:** Bulk `stop` without `force` now requests a graceful
+shutdown rather than an immediate hard stop. Scripts that relied on hard stops must explicitly
+request `force=true`; prefer the graceful default to avoid data loss. Bulk operations also require
+complete inventory, because VMIDs can overlap across independent Proxmox installations. If one
+node cannot be queried, verify the intended guest and use a single-guest lifecycle tool with
+its explicit node name instead of guessing its location.
 
 ## Proxmox — monitoring (6)
 
@@ -47,7 +54,7 @@ tools below exist for when you already know what you're looking at.
 | `proxmox_snapshot_create` | Take a snapshot. |
 | `proxmox_snapshot_rollback` | Roll back to a snapshot. |
 | `proxmox_snapshot_delete` | Delete a snapshot. |
-| `proxmox_backup_create` | Trigger a backup. |
+| `proxmox_backup_create` | Trigger a backup. Optional notes are a Proxmox notes template; literal newlines and backslashes are escaped automatically (1024 characters maximum after escaping). |
 | `proxmox_backup_list` | List vzdump archives on a storage pool. |
 | `proxmox_backup_restore` | Restore from an archive. |
 

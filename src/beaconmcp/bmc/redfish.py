@@ -41,21 +41,29 @@ class RedfishBackend(BMCClient):
         except Exception as e:
             return {"error": f"Redfish API request failed: {e}"}
 
-    async def _get_system_path(self) -> str | None:
-        """Discover the URI of the primary computer system."""
-        # Standard Redfish path
+    async def _get_system_path(self) -> str | dict[str, Any]:
+        """Discover exactly one system, or explain why selection is unsafe."""
         res = await self._request("GET", "/redfish/v1/Systems")
         if "error" in res:
-            return None
+            return res
         members = res.get("Members", [])
-        if not members:
-            return None
-        return members[0].get("@odata.id")
+        if not isinstance(members, list):
+            return {"error": "Invalid Redfish Systems collection."}
+        paths = [member.get("@odata.id") for member in members if isinstance(member, dict)]
+        paths = [path for path in paths if isinstance(path, str) and path.startswith("/") and not path.startswith("//")]
+        if res.get("Members@odata.nextLink") or len(members) > 1:
+            return {
+                "error": "Cannot select a unique Redfish system: multiple systems or incomplete collection.",
+                "system_paths": paths,
+            }
+        if len(members) != 1 or len(paths) != 1:
+            return {"error": "No valid Redfish System path found."}
+        return paths[0]
 
     async def server_info(self) -> dict[str, Any]:
         system_path = await self._get_system_path()
-        if not system_path:
-            return {"error": "Failed to discover Redfish System path."}
+        if isinstance(system_path, dict):
+            return system_path
             
         res = await self._request("GET", system_path)
         if "error" in res:
@@ -121,19 +129,20 @@ class RedfishBackend(BMCClient):
 
     async def power_status(self) -> dict[str, Any]:
         system_path = await self._get_system_path()
-        if not system_path:
-            return {"error": "Failed to discover Redfish System path."}
+        if isinstance(system_path, dict):
+            return system_path
             
         res = await self._request("GET", system_path)
         if "error" in res:
             return res
             
-        return {"power_state": res.get("PowerState", "Unknown").lower()}
+        return {"power_state": res.get("PowerState", "Unknown").lower(),
+                "power_status": res.get("PowerState", "Unknown").lower()}
 
     async def _send_power_action(self, reset_type: str) -> dict[str, Any]:
         system_path = await self._get_system_path()
-        if not system_path:
-            return {"error": "Failed to discover Redfish System path."}
+        if isinstance(system_path, dict):
+            return system_path
             
         action_path = f"{system_path}/Actions/ComputerSystem.Reset"
         payload = {"ResetType": reset_type}

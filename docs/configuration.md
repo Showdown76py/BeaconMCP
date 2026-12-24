@@ -250,6 +250,7 @@ so your login app has to authenticate the user again instead of reusing its sess
 | Key | Notes |
 |-----|-------|
 | `bmc.devices[]` | Zero or more BMCs. `type` is `hp_ilo`, `ipmi`, `idrac`, `supermicro` or `redfish`. iDRAC (14G+) and Supermicro (X11+) are served by the Redfish backend. `jump_host` is optional: set it to a `proxmox.nodes[]` name to route the connection over an SSH tunnel, which is how you reach a management VLAN. |
+| `bmc.devices[].verify_tls` | For HTTPS BMCs (including HP iLO), set `true` to validate the controller certificate using system trust. With an iLO SSH tunnel, validation uses the declared BMC hostname rather than the local forwarding address. Provision a trusted CA and a matching certificate before enabling. The legacy default remains `false`; use that only in an explicitly isolated, trusted lab. |
 
 ## Dashboard
 
