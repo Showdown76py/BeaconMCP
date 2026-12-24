@@ -1,13 +1,16 @@
 import errno
 import os
 import sys
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from beaconmcp import auth, transfers
 from beaconmcp.proxmox.system import _publish_staged
 from beaconmcp.ssh import client as ssh
+from beaconmcp.ssh import tools as ssh_tools
 
 
 def test_session_and_link_status_are_owner_scoped(monkeypatch, tmp_path: Path):
@@ -60,3 +63,50 @@ def test_no_hard_links_preserves_atomic_no_replace(monkeypatch, tmp_path: Path):
     assert not part.exists()
     assert dest.read_bytes() == b"complete contents"
     assert dest.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.parametrize("at_deadline", [False, True])
+async def test_ssh_wait_retains_id_but_no_output_when_authorization_expires(monkeypatch, at_deadline):
+    owner = ["alice"]
+    monkeypatch.setattr(auth, "current_client_id", lambda: owner[0])
+    session = ssh.SSHExecSession("new-id", "test-host", "dummy", stdout="sensitive-output", owner="alice")
+    monkeypatch.setattr(ssh, "_ssh_sessions", {"new-id": session})
+    now = [time.time()]
+    monkeypatch.setattr(ssh_tools, "time", SimpleNamespace(time=lambda: now[0]))
+
+    async def start(host, command):
+        return session.exec_id
+
+    async def expire(seconds):
+        owner[0] = None
+        session.status = "completed"
+        session.exit_code = 0
+        if at_deadline:
+            now[0] += 2
+
+    monkeypatch.setattr(ssh_tools, "asyncio", SimpleNamespace(sleep=expire))
+    registered = {}
+
+    def tool():
+        def register(fn):
+            registered[fn.__name__] = fn
+            return fn
+        return register
+
+    ssh_tools.register_ssh_tools(SimpleNamespace(tool=tool), SimpleNamespace(exec_command_async=start))
+    run = registered["ssh_run"]
+    token = auth.current_bearer_token.set("synthetic-token")
+    try:
+        result = await run(host="test-host", command="dummy", timeout=1)
+        assert result["status"] == "error" and result["exec_id"] == "new-id"
+        assert "same client" in result["error"]
+        assert "stdout" not in result and "command" not in result and "host" not in result
+        with pytest.raises(PermissionError):
+            await run(exec_id="new-id")
+        owner[0] = "bob"
+        assert (await run(exec_id="new-id"))["status"] == "error"
+        owner[0] = "alice"
+        resumed = await run(exec_id="new-id")
+        assert resumed["status"] == "ok" and resumed["stdout"] == "sensitive-output"
+    finally:
+        auth.current_bearer_token.reset(token)

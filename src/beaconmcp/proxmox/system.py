@@ -1086,21 +1086,30 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 "error": "Large-file transfer requires SSH. Add an ssh.hosts[] entry for the Proxmox node (or the VM).",
             }
         try:
-            local_path = _staging_path(client, dest)
-        except ValueError as e:
-            return {"status": "error", "error": str(e)}
-        if local_path.exists() and not overwrite:
+            try:
+                local_path = _staging_path(client, dest)
+            except ValueError as e:
+                return {"status": "error", "error": str(e)}
+            if local_path.exists() and not overwrite:
+                return {
+                    "status": "error",
+                    "error": (
+                        f"Staging file {dest!r} already exists. "
+                        "Pass overwrite=True to replace it."
+                    ),
+                }
+            if not isinstance(source, str) or not source.startswith("/"):
+                return {"status": "error", "error": "`source` must be an absolute path inside the guest."}
+
+            return await _pull_to_staging(node, vmid, source, local_path, verify_checksum, overwrite=overwrite)
+        except PermissionError:
+            # session_owner() raises PermissionError for an invalid identity.
+            raise
+        except OSError:
             return {
                 "status": "error",
-                "error": (
-                    f"Staging file {dest!r} already exists. "
-                    "Pass overwrite=True to replace it."
-                ),
+                "error": "Could not stage the download. Check staging filesystem support and available space.",
             }
-        if not isinstance(source, str) or not source.startswith("/"):
-            return {"status": "error", "error": "`source` must be an absolute path inside the guest."}
-
-        return await _pull_to_staging(node, vmid, source, local_path, verify_checksum, overwrite=overwrite)
 
     @mcp.tool()
     def proxmox_list_transfers() -> dict[str, Any]:

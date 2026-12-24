@@ -1160,3 +1160,48 @@ async def test_download_on_mount_without_hard_links(env, monkeypatch):
     assert result["status"] == "success"
     assert (env.staging / "result.bin").is_file()
     assert not (env.staging / "result.bin.part").exists()
+
+
+@pytest.mark.parametrize("vmid", [CT, VM])
+async def test_download_file_publication_oserror_returns_safe_result(env, monkeypatch, vmid):
+    import errno
+
+    def refuse_publication(part, dest):
+        raise OSError(errno.ENOTSUP, "atomic publication unsupported", "/private/staging/path")
+
+    monkeypatch.setattr(transfers, "publish_noclobber", refuse_publication)
+    result = await env.tools["proxmox_download_file"](node=NODE, vmid=vmid, source=SRC, dest="result.bin")
+    assert result["status"] == "error"
+    assert "Could not stage the download" in result["error"]
+    assert "/private/staging/path" not in result["error"]
+    assert not list(env.staging.iterdir())
+    assert not env.ssh.node_files
+
+
+async def test_download_file_preserves_permission_failure(env, monkeypatch):
+    from beaconmcp import auth
+
+    monkeypatch.setattr(auth, "current_client_id", lambda: None)
+    token = auth.current_bearer_token.set("expired-test-token")
+    try:
+        with pytest.raises(PermissionError):
+            await env.tools["proxmox_download_file"](node=NODE, vmid=VM, source=SRC, dest="result.bin")
+    finally:
+        auth.current_bearer_token.reset(token)
+    assert env.ssh.sftp_gets == 0
+
+
+@pytest.mark.parametrize("vmid", [CT, VM])
+async def test_download_file_does_not_replace_concurrent_destination(env, monkeypatch, vmid):
+    publish = transfers.publish_noclobber
+
+    def concurrent_publication(part, dest):
+        dest.write_bytes(b"existing")
+        publish(part, dest)
+
+    monkeypatch.setattr(transfers, "publish_noclobber", concurrent_publication)
+    result = await env.tools["proxmox_download_file"](node=NODE, vmid=vmid, source=SRC, dest="result.bin")
+    assert result["status"] == "error" and "already exists" in result["error"]
+    assert (env.staging / "result.bin").read_bytes() == b"existing"
+    assert [p.name for p in env.staging.iterdir()] == ["result.bin"]
+    assert not env.ssh.node_files

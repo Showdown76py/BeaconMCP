@@ -73,6 +73,31 @@ _VM_CONFIG_INDEXED_FIELD = re.compile(
     r"(?:dev|efidisk|hostpci|ide|mp|net|parallel|sata|scsi|serial|tpmstate|unused|usb|virtio|virtiofs)[0-9]{1,3}",
 )
 
+# The confirmation gate covers every raw lxc.* option. Audit names only
+# selected documented LXC properties: an open-ended suffix (e.g. cgroup or
+# sysctl names) may itself be arbitrary user data, so keep unknowns in the count.
+# https://linuxcontainers.org/lxc/manpages/man5/lxc.container.conf.5.html
+_LXC_CONFIG_FIELDS = frozenset({
+    "lxc.apparmor.allow_incomplete", "lxc.apparmor.allow_nesting",
+    "lxc.apparmor.profile", "lxc.apparmor.raw", "lxc.autodev",
+    "lxc.cap.drop", "lxc.cap.keep", "lxc.cgroup.devices.allow", "lxc.cgroup.devices.deny",
+    "lxc.cgroup2.devices.allow", "lxc.cgroup2.devices.deny", "lxc.cgroup.dir",
+    "lxc.hook.autodev", "lxc.hook.clone", "lxc.hook.destroy", "lxc.hook.mount",
+    "lxc.hook.post-stop", "lxc.hook.pre-mount", "lxc.hook.pre-start",
+    "lxc.hook.start", "lxc.hook.start-host", "lxc.hook.stop", "lxc.hook.version",
+    "lxc.idmap", "lxc.include", "lxc.mount.auto", "lxc.mount.entry", "lxc.mount.fstab",
+    "lxc.namespace.clone", "lxc.namespace.keep", "lxc.namespace.share.net",
+    "lxc.namespace.share.pid", "lxc.namespace.share.user", "lxc.no_new_privs", "lxc.net",
+    "lxc.rootfs.managed", "lxc.rootfs.mount", "lxc.rootfs.options", "lxc.rootfs.path",
+    "lxc.seccomp.allow_nesting", "lxc.seccomp.notify.cookie", "lxc.seccomp.notify.proxy",
+    "lxc.seccomp.profile", "lxc.selinux.context", "lxc.selinux.context.keyring",
+})
+_LXC_CONFIG_INDEXED_FIELD = re.compile(
+    r"lxc\.net\.[0-9]{1,3}\.(?:type|flags|link|name|hwaddr|mtu|l2proxy|"
+    r"ipv[46]\.(?:address|gateway)|script\.(?:up|down)|veth\.(?:mode|pair|ipv[46]\.route|"
+    r"vlan\.(?:id|tagged\.id))|vlan\.id|macvlan\.mode|ipvlan\.(?:mode|isolation))",
+)
+
 
 
 def compact_args(kwargs: dict) -> dict:
@@ -89,7 +114,11 @@ def compact_args(kwargs: dict) -> dict:
         if key in {"config", "updates"} and isinstance(value, dict):
             fields = sorted(
                 k for k in value
-                if isinstance(k, str) and (k in _VM_CONFIG_FIELDS or _VM_CONFIG_INDEXED_FIELD.fullmatch(k))
+                if isinstance(k, str) and (
+                    k in _VM_CONFIG_FIELDS or k in _LXC_CONFIG_FIELDS
+                    or _VM_CONFIG_INDEXED_FIELD.fullmatch(k)
+                    or _LXC_CONFIG_INDEXED_FIELD.fullmatch(k)
+                )
             )[:64]
             return {"fields": fields, "other_fields": len(value) - len(fields)}
         if key in _CONTENT_KEYS and not isinstance(value, str):
