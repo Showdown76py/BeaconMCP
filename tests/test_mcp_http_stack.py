@@ -410,21 +410,6 @@ async def test_forwarded_proto_trust_when_proxies_declared(
     assert local.json()["issuer"] == f"https://{HOST}"
     assert public.json()["issuer"] == f"http://{HOST}"
 
-
-def test_serving_hides_link_tokens_from_the_access_log(stack, caplog: pytest.LogCaptureFixture) -> None:
-    # `_run_http` is what installs the redaction on uvicorn's access logger.
-    import logging
-
-    token = "B" * 43
-    with caplog.at_level(logging.INFO, logger="uvicorn.access"):
-        logging.getLogger("uvicorn.access").info(
-            '%s - "%s %s HTTP/%s" %d', "203.0.113.9:4444", "HEAD",
-            f"/transfers/download/{token}", "1.1", 200,
-        )
-    assert token not in caplog.text
-    assert "/transfers/download/<redacted>" in caplog.text
-
-
 async def test_session_remains_usable_after_same_client_token_rotation(stack) -> None:
     from beaconmcp import auth
 
@@ -450,3 +435,17 @@ async def test_mcp_session_is_scoped_to_client_principal(stack, tmp_path) -> Non
         assert response.status_code == 404
         still_valid = await client.post("/mcp", headers=headers, json=_rpc("tools/list", 3))
     assert still_valid.status_code == 200
+
+
+def test_serving_hides_link_tokens_from_the_access_log(stack, caplog: pytest.LogCaptureFixture) -> None:
+    # `_run_http` is what installs the redaction on uvicorn's access logger.
+    import logging
+
+    token = "B" * 43
+    with caplog.at_level(logging.INFO, logger="uvicorn.access"):
+        logging.getLogger("uvicorn.access").info(
+            '%s - "%s %s HTTP/%s" %d', "203.0.113.9:4444", "HEAD",
+            f"/transfers/download/{token}", "1.1", 200,
+        )
+    assert token not in caplog.text
+    assert "/transfers/download/<redacted>" in caplog.text
