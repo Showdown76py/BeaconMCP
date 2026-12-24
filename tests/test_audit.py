@@ -74,5 +74,15 @@ def test_compact_nested_payloads() -> None:
                                "config": {"custom": "dummy"}, "url": "https://example.invalid"})
     assert data["nested"]["command"] == "<str:7 chars>"
     assert data["nested"]["cipassword"] == "***"
-    assert data["config"] == "<payload omitted>"
+    assert data["config"] == {"fields": [], "other_fields": 1}
     assert "example.invalid" not in repr(data)
+
+def test_config_audit_keeps_known_field_names_without_payloads() -> None:
+    data = audit.compact_args({
+        "updates": {"hookscript": "private.path", "args": "secret", "hostpci0": "private-device",
+                    "cores": 4, "arbitrary-secret-as-key": "private", "cipassword": "dummy"},
+    })
+    assert data["updates"] == {
+        "fields": ["args", "cipassword", "cores", "hookscript", "hostpci0"],
+        "other_fields": 1,
+    }

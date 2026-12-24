@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from datetime import datetime, timezone
 from typing import Any
 
@@ -60,6 +61,19 @@ def _redact(value: Any) -> Any:
 # collapses them to a length marker regardless of size.
 _CONTENT_KEYS = frozenset({"content", "command", "script", "url", "source_url", "config", "updates", "environment", "env", "data", "payload", "stdin"})
 
+# Fixed Proxmox schema field names are useful during an audit, but even a
+# short value, or an arbitrary user-supplied key, can contain credentials.
+_VM_CONFIG_FIELDS = frozenset({
+    "archive", "args", "cicustom", "cipassword", "ciuser", "cores", "cpu",
+    "delete", "description", "features", "force", "hookscript", "hostname",
+    "memory", "name", "onboot", "ostemplate", "pool", "restore", "rootfs",
+    "sockets", "sshkeys", "storage", "tags", "unprivileged",
+})
+_VM_CONFIG_INDEXED_FIELD = re.compile(
+    r"(?:dev|efidisk|hostpci|ide|mp|net|parallel|sata|scsi|serial|tpmstate|unused|usb|virtio|virtiofs)[0-9]{1,3}",
+)
+
+
 
 def compact_args(kwargs: dict) -> dict:
     """Compact, log-safe view of tool kwargs.
@@ -72,6 +86,12 @@ def compact_args(kwargs: dict) -> dict:
         key = key.lower()
         if key in _REDACT_KEYS:
             return "***"
+        if key in {"config", "updates"} and isinstance(value, dict):
+            fields = sorted(
+                k for k in value
+                if isinstance(k, str) and (k in _VM_CONFIG_FIELDS or _VM_CONFIG_INDEXED_FIELD.fullmatch(k))
+            )[:64]
+            return {"fields": fields, "other_fields": len(value) - len(fields)}
         if key in _CONTENT_KEYS and not isinstance(value, str):
             return "<payload omitted>"
         if isinstance(value, str) and (len(value) > 120 or key in _CONTENT_KEYS):

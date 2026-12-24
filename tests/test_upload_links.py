@@ -593,3 +593,21 @@ async def test_upload_cleanup_preserves_preexisting_staging_file(env, monkeypatc
     assert response.status_code == 500
     assert existing.read_bytes() == b'preexisting'
     assert list(env.staging.iterdir()) == [existing]
+
+async def test_upload_link_on_mount_without_hard_links(env, monkeypatch):
+    import errno
+    import os
+    import sys
+
+    if sys.platform != "linux":
+        pytest.skip("exercises Linux atomic rename")
+
+    def refuse_hard_link(*args):
+        raise OSError(errno.EPERM, "hard links unsupported")
+
+    monkeypatch.setattr(os, "link", refuse_hard_link)
+    link = await _mint(env)
+    response = await env.http.put(link["url"], content=b"test bytes")
+    assert response.status_code == 200
+    assert response.json()["bytes"] == len(b"test bytes")
+    assert not list(env.staging.iterdir())

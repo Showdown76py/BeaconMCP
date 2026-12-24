@@ -1,3 +1,6 @@
+import errno
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -34,3 +37,26 @@ def test_publish_no_overwrite(tmp_path: Path):
     assert dest.read_bytes() == b"old"
     _publish_staged(part, dest, True)
     assert dest.read_bytes() == b"new"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="exercises Linux atomic rename")
+def test_no_hard_links_preserves_atomic_no_replace(monkeypatch, tmp_path: Path):
+    part = tmp_path / "part"
+    part.write_bytes(b"complete contents")
+    dest = tmp_path / "dest"
+    dest.write_bytes(b"existing")
+
+    def refuse_hard_link(*args):
+        raise OSError(errno.ENOTSUP, "hard links unsupported")
+
+    monkeypatch.setattr(os, "link", refuse_hard_link)
+    with pytest.raises(FileExistsError):
+        _publish_staged(part, dest, False)
+    assert part.read_bytes() == b"complete contents"
+    assert dest.read_bytes() == b"existing"
+
+    dest.unlink()
+    _publish_staged(part, dest, False)
+    assert not part.exists()
+    assert dest.read_bytes() == b"complete contents"
+    assert dest.stat().st_mode & 0o777 == 0o600

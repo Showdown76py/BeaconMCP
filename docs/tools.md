@@ -112,12 +112,20 @@ which is the same snapshot as data. Nothing breaks; you just don't get the frame
 Authenticated clients now have separate staging directories under
 `server.transfers_dir/.clients/<SHA-256 of client ID>`. Uploads, downloads,
 listing, deletion, fetches and transfer links use the issuing client's
-namespace. Local stdio calls continue to use the original staging directory.
+namespace. Connectors delegated by the same account are still separate
+clients: do not assume one can read the other's staging or command records.
+Local stdio calls continue to use the original staging directory.
 Existing staged files are not moved automatically: an administrator can use
 `proxmox_list_transfers` as the intended client to discover its exact directory,
 then copy any files explicitly authorized for that client there with private
 permissions. Link URLs remain one-shot bearer capabilities until expiry.
 Staging basenames cannot be symbolic links.
+Removing a client does not delete its staged files automatically: an
+administrator can archive or clean its retired staging directory after
+checking for outstanding transfers. To safely publish without overwriting,
+the staging volume must support hard links or atomic no-replace rename
+on Linux/macOS, and it must enforce private file permissions.
+One-shot uploads have a 30-minute total limit including the push to the guest.
 
 ### Sending a local file into a guest
 

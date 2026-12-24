@@ -1143,3 +1143,20 @@ def test_sweep_checks_authenticated_staging_namespaces(tmp_path):
     os.utime(old, (when, when))
     assert transfers.sweep_orphan_downloads(tmp_path) == 1
     assert not old.exists()
+
+async def test_download_on_mount_without_hard_links(env, monkeypatch):
+    import errno
+    import os
+    import sys
+
+    if sys.platform != "linux":
+        pytest.skip("exercises Linux atomic rename")
+
+    def refuse_hard_link(*args):
+        raise OSError(errno.ENOTSUP, "hard links unsupported")
+
+    monkeypatch.setattr(os, "link", refuse_hard_link)
+    result = await env.tools["proxmox_download_file"](node=NODE, vmid=VM, source=SRC, dest="result.bin")
+    assert result["status"] == "success"
+    assert (env.staging / "result.bin").is_file()
+    assert not (env.staging / "result.bin.part").exists()

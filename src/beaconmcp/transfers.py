@@ -20,11 +20,14 @@ links" section below.
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import ipaddress
 import logging
 import os
 import re
 import secrets
+import sys
 import threading
 import time
 import unicodedata
@@ -227,6 +230,35 @@ def staged_name(link: UploadLink) -> str:
     return f"upload-{link.link_id}"
 
 
+def publish_noclobber(part: Path, dest: Path) -> None:
+    """Expose a complete file without replacing an existing destination.
+
+    The caller owns cleanup of the partial path. If the filesystem refuses
+    hard links, use the platform's atomic no-replace rename where available.
+    A placeholder followed by replace is not equivalent: another writer could
+    remove the placeholder and put its own file there before the replace.
+    """
+    try:
+        os.link(part, dest)
+    except OSError as exc:
+        # Linux can report EPERM for filesystems without hard links.
+        if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.ENOSYS):
+            raise
+        libc = ctypes.CDLL(None, use_errno=True)
+        src, dst = os.fsencode(part), os.fsencode(dest)
+        if sys.platform == "linux" and (rename := getattr(libc, "renameat2", None)) is not None:
+            rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            rc = rename(-100, src, -100, dst, 1)  # AT_FDCWD, RENAME_NOREPLACE
+        elif sys.platform == "darwin" and (rename := getattr(libc, "renamex_np", None)) is not None:
+            rename.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+            rc = rename(src, dst, 4)  # RENAME_EXCL
+        else:
+            raise
+        if rc != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), str(dest)) from exc
+
+
 def make_upload_endpoint(trusted_proxies: tuple[str, ...] = ()):
     """Build the ``PUT|POST /transfers/upload/{token}`` Starlette endpoint."""
 
@@ -306,9 +338,9 @@ async def _receive_and_push(request: Request, link: UploadLink) -> tuple[dict[st
                 fh.write(chunk)
         if received == 0:
             return _error("Empty request body."), 400
-        os.link(part, staged)
+        publish_noclobber(part, staged)
         owns_staged = True
-        part.unlink()
+        part.unlink(missing_ok=True)
         owns_part = False
         result = await _pusher(link.node, link.vmid, staged, link.dest, link.verify_checksum)
     except Exception as exc:  # noqa: BLE001 -- the link must always settle

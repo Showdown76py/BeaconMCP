@@ -142,8 +142,8 @@ def _publish_staged(part: Path, dest: Path, overwrite: bool) -> None:
     if overwrite:
         part.replace(dest)
     else:
-        os.link(part, dest)
-        part.unlink()
+        transfers.publish_noclobber(part, dest)
+        part.unlink(missing_ok=True)
 
 
 def _staging_dir(client: ProxmoxClient) -> Path:
@@ -725,8 +725,9 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
     ) -> dict[str, Any]:
         """Upload a large file from the BeaconMCP staging dir into a VM/CT.
 
-        ``source`` must be a plain basename of a file present in
-        ``server.transfers_dir`` (default ``~/.cache/beaconmcp/transfers``).
+        ``source`` must be a plain basename in this client's staging directory.
+        Use ``proxmox_list_transfers`` to find the directory and available files.
+        Local stdio uses ``server.transfers_dir`` directly.
         ``dest`` is an absolute path inside the guest. Capped by
         ``server.transfers_max_mb`` (default 500 MB).
 
@@ -1056,8 +1057,9 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         """Download a large file from a VM/CT into the BeaconMCP staging dir.
 
         ``source`` is an absolute path inside the guest. ``dest`` is a plain
-        basename written under ``server.transfers_dir`` (default
-        ``~/.cache/beaconmcp/transfers``). Capped by
+        basename in this client's staging directory (see
+        ``proxmox_list_transfers``). Local stdio uses ``server.transfers_dir``
+        directly. Capped by
         ``server.transfers_max_mb`` (default 500 MB) — oversized sources
         are rejected before any data is moved.
 
@@ -1416,9 +1418,9 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                                     "error": f"Download exceeded the {max_bytes} byte transfer cap.",
                                 }
                             fh.write(chunk)
-            os.link(part, staged)
+            transfers.publish_noclobber(part, staged)
             owns_staged = True
-            part.unlink()
+            part.unlink(missing_ok=True)
             owns_part = False
             fetch_s = round(time.monotonic() - started, 2)
             result = await _push_staged(
@@ -1430,6 +1432,8 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             return {"status": "error", "error": str(e)}
         except FileExistsError:
             return {"status": "error", "error": "Temporary staging file already exists."}
+        except OSError as e:
+            return {"status": "error", "error": f"Could not stage the download: {e}"}
         finally:
             if owns_part:
                 part.unlink(missing_ok=True)
@@ -1580,6 +1584,15 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             "duration_s": elapsed,
         }
 
+    def _lost_wait_authorization(exec_id: str) -> dict[str, Any]:
+        return {
+            "status": "error", "exec_id": exec_id,
+            "error": (
+                "Request authorization expired or was revoked while waiting. "
+                "The command may still be running; poll with a valid token for the same client."
+            ),
+        }
+
     @mcp.tool()
     async def proxmox_run(
         node: str = "",
@@ -1652,13 +1665,16 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 return {"status": "running", "exec_id": new_id, "elapsed_s": 0}
 
             deadline = time.time() + max_timeout
-            while time.time() < deadline:
+            try:
+                while time.time() < deadline:
+                    session = ssh_client.get_session(new_id)
+                    if session and session.status != "running":
+                        return _format_ssh_result(new_id, session)
+                    await asyncio.sleep(1)
+
                 session = ssh_client.get_session(new_id)
-                if session and session.status != "running":
-                    return _format_ssh_result(new_id, session)
-                await asyncio.sleep(1)
-                
-            session = ssh_client.get_session(new_id)
+            except PermissionError:
+                return _lost_wait_authorization(new_id)
             if session and session.status != "running":
                 return _format_ssh_result(new_id, session)
             return {
@@ -1678,7 +1694,11 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
 
             deadline = time.time() + max_timeout
             while time.time() < deadline:
-                result = await loop.run_in_executor(None, _poll_session, new_id, session_owner())
+                try:
+                    owner = session_owner()
+                except PermissionError:
+                    return _lost_wait_authorization(new_id)
+                result = await loop.run_in_executor(None, _poll_session, new_id, owner)
                 if result["status"] != "running":
                     return result
                 await asyncio.sleep(1)
