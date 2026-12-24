@@ -27,7 +27,7 @@ def register_maintenance_tools(
         return
 
     @mcp.tool()
-    def beaconmcp_check_update() -> dict:
+    def beaconmcp_check_update(force: bool = False) -> dict:
         """Check whether a newer BeaconMCP revision is available.
 
         Reports the running version, how many commits this install is
@@ -44,9 +44,10 @@ def register_maintenance_tools(
 
         Read-only and safe to call at any time: it fetches git objects but
         never modifies the working tree. Results are cached for a few hours;
-        this returns the cached answer when it is still fresh.
+        this returns the cached answer when it is still fresh. Pass
+        ``force=True`` to fetch and check again before approving an update.
         """
-        info = updates.check_for_update(config_path=config_path)
+        info = updates.check_for_update(force=force, config_path=config_path)
         payload = info.to_json()
         payload["self_update_allowed"] = settings.allow_self_update
         if info.can_self_update and not settings.allow_self_update:
@@ -83,6 +84,12 @@ def register_maintenance_tools(
         call opens: call it directly, without asking in chat first. Other
         clients need ``confirm=True``, passed once the user agreed in chat.
 
+        This also applies to a legacy transport with no back-channel, even
+        when it declares form support, but only outside ``confirm_strict``.
+        Interactive refusals, cancellations or transport errors never count
+        as approval. A declared confirmation is not proof of human consent.
+        Use ``beaconmcp_check_update(force=True)`` for a fresh preview.
+
         Refuses to run when the checkout has uncommitted changes, or when
         this is not a git install; ``beaconmcp_check_update`` reports those
         blockers in advance along with manual instructions.
@@ -91,7 +98,7 @@ def register_maintenance_tools(
         reaches you before the process dies. After that, expect the server
         to be briefly unreachable.
         """
-        if not confirm:
+        if confirm is not True:
             info = updates.check_for_update(config_path=config_path)
             return {
                 "ok": False,

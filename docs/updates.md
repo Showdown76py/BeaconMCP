@@ -55,11 +55,21 @@ This release moves the SDK dependency to `mcp>=2.3,<3` (the server now builds on
 Two tools, registered on every deployment shape:
 
 - **`beaconmcp_check_update`** — read-only. Version, commits behind, changelog, new configuration,
-  and the commands for this install. Cached for a few hours.
-- **`beaconmcp_self_update`** — applies it. Requires `confirm=True`.
+  and the commands for this install. Cached for a few hours; pass `force=True` for a fresh check.
+- **`beaconmcp_self_update`** — applies it. Requires an interactive approval where available;
+  otherwise, under the non-strict policy described below, requires `confirm=True`.
 
 Ask your assistant to "check whether BeaconMCP has an update" and it will read the changelog and any
 new settings back to you before touching anything.
+
+For legacy clients whose request transport cannot deliver a server-initiated dialog, the existing
+chat confirmation contract also applies when the client declares form capability. With self-update
+allowed and `server.confirm_strict: false`, ask the user to approve the fresh preview, then pass the
+literal boolean `confirm: true`. Without it the tool only previews. This is a declared confirmation,
+not a signed or independently verified human approval. A dialog that can be delivered still takes
+precedence; refusals, cancellations, timeouts and other elicitation errors are never converted into
+approval. Modern `input_required` confirmations are unchanged. Strict mode refuses this fallback;
+use a client that supports confirmations or the dashboard instead.
 
 ## What the self-update actually does
 

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import inspect
 import re
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from typing import Annotated, Any
 
 from mcp.server.mcpserver import (
@@ -350,6 +350,35 @@ def add_confirm_param(
     wrapper.__annotations__ = {**getattr(wrapper, "__annotations__", {}), RESOLVE_KW: annotation}
 
 
+def _legacy_update_arguments_without_backchannel(ctx: Any) -> Mapping[str, Any] | None:
+    """Recognize a self-update request whose legacy dialog is impossible *before* asking.
+
+    The SDK may know a client's form capability even when the request channel
+    cannot deliver a server-initiated request. Never use an exception after
+    attempting a dialog as evidence of consent. Modern input_required clients
+    and calls without authoritative request metadata are not fallback cases.
+    """
+    try:
+        request = ctx.request_context
+        version = ctx.protocol_version
+        params = request.params
+        if (
+            not isinstance(version, str)
+            or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", version)
+            or _uses_input_required(ctx)
+            or request.session.can_send_request is not False
+            or request.method != "tools/call"
+            or request.request_id is None
+            or not isinstance(params, Mapping)
+            or params.get("name") != "beaconmcp_self_update"
+        ):
+            return None
+        arguments = params.get("arguments", {})
+        return arguments if isinstance(arguments, Mapping) else None
+    except (AttributeError, ValueError, LookupError):
+        return None
+
+
 async def confirm_destructive(
     ctx: Any, tool: str, kwargs: dict, tools: Collection[str] = DEFAULT_CONFIRM_TOOLS,
     strict: bool = False, answer: Any = None,
@@ -375,7 +404,11 @@ async def confirm_destructive(
             ctx.request_context
         except (AttributeError, ValueError, LookupError):
             has_context = False
-    if not has_context or not _supports_form(ctx):
+    # For self-update, a received resolver answer must be evaluated even if
+    # the client's capabilities have since changed. No fallback may discard it.
+    if (not has_context or not _supports_form(ctx)) and not (
+        tool == "beaconmcp_self_update" and answer is not None
+    ):
         if strict:
             audit.emit("tool.confirm.unavailable", tool=tool, error="no form elicitation")
             raise ConfirmationUnavailable(
@@ -383,6 +416,30 @@ async def confirm_destructive(
                 "confirmation and server.confirm_strict is on. Nothing was run."
             )
         return kwargs
+    if tool == "beaconmcp_self_update" and answer is None:
+        arguments = _legacy_update_arguments_without_backchannel(ctx)
+        if arguments is not None:
+            if strict:
+                audit.emit("tool.confirm.unavailable", tool=tool, error="no backchannel")
+                raise ConfirmationUnavailable(
+                    f"{tool} needs a confirmation but this client cannot show a "
+                    "confirmation and server.confirm_strict is on. Nothing was run."
+                )
+            if kwargs.get("confirm") is not True:
+                # Let the maintenance tool return its read-only preview.
+                return {**kwargs, "confirm": False}
+            # Inspect the original JSON value: the SDK's bool validation may
+            # coerce strings. Only a literal true on this exact call counts.
+            if arguments.get("confirm") is not True:
+                audit.emit("tool.confirm.unavailable", tool=tool, error="missing explicit boolean confirmation")
+                raise ConfirmationUnavailable(
+                    f"{tool} requires an explicit boolean confirm=True when "
+                    "the client cannot display a dialog. Nothing was run."
+                )
+            # This is the existing non-strict chat-confirmation contract, not
+            # an elicitation approval or a cryptographic proof of user intent.
+            audit.emit("tool.confirm.declared", tool=tool, method="no_backchannel")
+            return kwargs
     try:
         if answer is not None:
             result = answer
