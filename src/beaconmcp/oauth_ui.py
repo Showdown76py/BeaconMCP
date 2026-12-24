@@ -762,7 +762,10 @@ def totp_boxes(disabled: bool = False) -> str:
 
 # the auth pages must never render inside someone else's frame (clickjacking
 # the TOTP or passkey step)
+SENSITIVE_HEADERS = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+
 SECURITY_HEADERS = {
+    **SENSITIVE_HEADERS,
     "X-Frame-Options": "DENY",
     "Content-Security-Policy": "frame-ancestors 'none'",
     "Referrer-Policy": "no-referrer",

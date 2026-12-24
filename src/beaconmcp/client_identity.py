@@ -122,6 +122,7 @@ _SI_ALIASES: dict[str, str] = {
 }
 
 _MAX_LOGO_BYTES = 256 * 1024
+_LOGO_FETCH_TIMEOUT = 10.0
 _CACHE_TTL = 7 * 86400
 _NEGATIVE_TTL = 3600
 # anyone with a bearer can make the server cache icons: keep it bounded
@@ -198,6 +199,14 @@ async def safe_fetch(url: str, *, transport: Any = None) -> tuple[bytes, str]:
     HTTPS only, public hosts only, same-host redirects only, size-capped,
     and the bytes must sniff as PNG/JPEG/WebP/ICO (never SVG).
     """
+    try:
+        async with asyncio.timeout(_LOGO_FETCH_TIMEOUT):
+            return await _fetch_logo(url, transport=transport)
+    except TimeoutError as exc:
+        raise UnsafeLogoURL("logo fetch timed out") from exc
+
+
+async def _fetch_logo(url: str, *, transport: Any = None) -> tuple[bytes, str]:
     import httpx
 
     for _ in range(3):
@@ -210,10 +219,11 @@ async def safe_fetch(url: str, *, transport: Any = None) -> tuple[bytes, str]:
         pinned = parsed._replace(netloc=f"[{ip}]:{port}" if ":" in ip else f"{ip}:{port}")
         headers = {
             "Accept": "image/*",
+            "Accept-Encoding": "identity",
             "Host": host if parsed.port is None else f"{host}:{port}",
         }
         async with httpx.AsyncClient(
-            timeout=5.0, follow_redirects=False, transport=transport,
+            timeout=5.0, follow_redirects=False, transport=transport, trust_env=False,
         ) as client:
             async with client.stream(
                 "GET", urlunparse(pinned), headers=headers,
@@ -227,15 +237,24 @@ async def safe_fetch(url: str, *, transport: Any = None) -> tuple[bytes, str]:
                     continue
                 if res.status_code != 200:
                     raise UnsafeLogoURL(f"HTTP {res.status_code}")
-                data = b""
-                async for chunk in res.aiter_bytes():
-                    data += chunk
+                if res.headers.get("content-encoding", "identity").strip().lower() != "identity":
+                    raise UnsafeLogoURL("encoded logos are not supported")
+                data = bytearray()
+                if res.is_stream_consumed:
+                    # An in-process/mock transport can return an already buffered response.
+                    data.extend(res.content)
                     if len(data) > _MAX_LOGO_BYTES:
                         raise UnsafeLogoURL("logo too large")
-        ext = _sniff(data)
+                else:
+                    async for chunk in res.aiter_raw(chunk_size=16384):
+                        if len(data) + len(chunk) > _MAX_LOGO_BYTES:
+                            raise UnsafeLogoURL("logo too large")
+                        data.extend(chunk)
+        raw = bytes(data)
+        ext = _sniff(raw)
         if ext is None:
             raise UnsafeLogoURL("not a PNG/JPEG/WebP/ICO image")
-        return data, ext
+        return raw, ext
     raise UnsafeLogoURL("too many redirects")
 
 
