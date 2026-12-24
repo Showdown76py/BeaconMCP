@@ -129,7 +129,7 @@ async def test_logo_direct_identity_fetch(monkeypatch):
 
     def handler(req):
         assert req.headers["accept-encoding"] == "identity"
-        return httpx.Response(200, content=PNG)
+        return httpx.Response(200, stream=httpx.ByteStream(PNG))
 
     monkeypatch.setattr(httpx, "AsyncClient", make_client)
     assert await ci.safe_fetch("https://logo.example/icon", transport=httpx.MockTransport(handler)) == (

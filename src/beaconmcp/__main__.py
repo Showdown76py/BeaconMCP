@@ -873,7 +873,10 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         if not client_id or not client_store.exists(client_id):
             return {}, JSONResponse({"error": "unauthorized_client"}, status_code=400)
         registered = client_store.get(client_id)
-        if registered is None or (registered.redirect_uris is not None and redirect_uri not in registered.redirect_uris):
+        if registered is None or (
+            registered.redirect_uris is not None
+            and not auth.redirect_uri_registered(redirect_uri, registered.redirect_uris)
+        ):
             return {}, JSONResponse({"error": "invalid_request", "error_description": "redirect_uri not registered for client"}, status_code=400)
         parsed = urlparse(redirect_uri)
         if parsed.scheme not in ("https", "http") or not parsed.netloc:
@@ -1818,6 +1821,8 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 client_uri=meta["client_uri"],
                 redirect_uris=tuple(meta["redirect_uris"]),
             )
+        except auth.ClientRegistryUnavailable:
+            return JSONResponse({"error": "temporarily_unavailable"}, status_code=503)
         except auth.OpenDcrFull:
             return JSONResponse(
                 {"error": "temporarily_unavailable",
@@ -2091,6 +2096,8 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 client_uri=meta["client_uri"],
                 redirect_uris=tuple(meta["redirect_uris"]),
             )
+        except auth.ClientRegistryUnavailable:
+            return JSONResponse({"error": "temporarily_unavailable"}, status_code=503)
         except ValueError:
             return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
 

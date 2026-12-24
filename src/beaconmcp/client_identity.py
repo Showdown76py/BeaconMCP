@@ -240,16 +240,10 @@ async def _fetch_logo(url: str, *, transport: Any = None) -> tuple[bytes, str]:
                 if res.headers.get("content-encoding", "identity").strip().lower() != "identity":
                     raise UnsafeLogoURL("encoded logos are not supported")
                 data = bytearray()
-                if res.is_stream_consumed:
-                    # An in-process/mock transport can return an already buffered response.
-                    data.extend(res.content)
-                    if len(data) > _MAX_LOGO_BYTES:
+                async for chunk in res.aiter_raw(chunk_size=16384):
+                    if len(data) + len(chunk) > _MAX_LOGO_BYTES:
                         raise UnsafeLogoURL("logo too large")
-                else:
-                    async for chunk in res.aiter_raw(chunk_size=16384):
-                        if len(data) + len(chunk) > _MAX_LOGO_BYTES:
-                            raise UnsafeLogoURL("logo too large")
-                        data.extend(chunk)
+                    data.extend(chunk)
         raw = bytes(data)
         ext = _sniff(raw)
         if ext is None:

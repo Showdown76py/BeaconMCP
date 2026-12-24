@@ -696,3 +696,37 @@ def test_prune_removes_named_and_internal_credentials(tmp_path: Path) -> None:
     assert store.validate(named) is None
     assert store.validate(internal) is None
     assert TokenStore(db_path=db).validate(named) is None
+
+
+
+def test_client_revocation_evicts_memory_if_database_locked(tmp_path: Path, caplog) -> None:
+    import sqlite3
+
+    db = tmp_path / "tokens.db"
+    store = TokenStore(db_path=db)
+    named, _ = store.issue("retired", name="fixture")
+    internal, _ = store.issue("retired")
+    oauth = store.issue_oauth("retired", refresh=True)
+    retained, _ = store.issue("retained", name="fixture")
+    assert oauth.refresh_token is not None
+    assert store._db is not None
+    store._db.execute("PRAGMA busy_timeout=0")
+    blocker = sqlite3.connect(str(db))
+    try:
+        blocker.execute("BEGIN IMMEDIATE")
+        assert store.revoke_client("retired") == 3
+        assert all(store.validate(t) is None for t in (named, internal, oauth.access_token))
+        assert store.validate(retained) == "retained"
+        with pytest.raises(RefreshTokenError):
+            store.refresh(oauth.refresh_token, "retired")
+        assert "failed to delete persisted credentials for revoked client" in caplog.text
+    finally:
+        blocker.rollback()
+        blocker.close()
+    # The startup prune from the authoritative client registry can remove
+    # the stale persisted rows once SQLite is accessible.
+    reborn = TokenStore(db_path=db)
+    assert reborn.prune_unknown_clients({"retained"}) == 1
+    assert reborn.validate(named) is None
+    assert reborn.validate(oauth.access_token) is None
+    assert reborn.validate(retained) == "retained"

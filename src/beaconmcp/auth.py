@@ -29,11 +29,12 @@ import time
 from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import pyotp
 
@@ -189,6 +190,50 @@ def is_trusted_redirect_uri(
     return False
 
 
+
+def _loopback_redirect_key(uri: str) -> tuple[str, str, str] | None:
+    """The raw scheme, host and suffix of a valid HTTP loopback callback.
+
+    Compare these verbatim, omitting only the port.  In particular, retain
+    path parameters, percent encoding, and the presence/order of query
+    arguments instead of comparing normalized, parsed paths.
+    """
+    if not isinstance(uri, str) or "#" in uri or any(ord(c) <= 32 or ord(c) == 127 for c in uri):
+        return None
+    try:
+        parsed = urlsplit(uri)
+        port = parsed.port
+    except ValueError:
+        return None
+    if (parsed.scheme != "http" or parsed.hostname not in TRUSTED_LOOPBACK_HOSTS
+            or parsed.username is not None or parsed.password is not None):
+        return None
+    if port == 0 or parsed.netloc.endswith(":"):
+        return None
+    scheme, sep, remainder = uri.partition("://")
+    if not sep or not remainder.startswith(parsed.netloc):
+        return None
+    raw_host = parsed.netloc.rsplit(":", 1)[0] if port is not None else parsed.netloc
+    if raw_host.lower() not in {"localhost", "127.0.0.1", "[::1]"}:
+        return None
+    suffix = remainder[len(parsed.netloc):]
+    return scheme, raw_host, suffix
+
+
+def redirect_uri_registered(uri: str, registered: Iterable[str]) -> bool:
+    """Exact registration match except a loopback HTTP port (RFC 8252 §7.3).
+
+    This is only the registration check. The trusted-origin allowlist and
+    the exact redirect URI binding of each issued authorization code still
+    apply independently.
+    """
+    registered = tuple(registered)
+    if uri in registered:
+        return True
+    key = _loopback_redirect_key(uri)
+    return key is not None and any(_loopback_redirect_key(candidate) == key for candidate in registered)
+
+
 @dataclass
 class Client:
     client_id: str
@@ -230,6 +275,10 @@ OPEN_DCR_SOURCE = "dcr"
 OPEN_DCR_UNBOUND_TTL = 24 * 3600
 # cap on open dcr clients nobody authorized yet: registration is anonymous
 OPEN_DCR_UNBOUND_MAX = 200
+
+
+class ClientRegistryUnavailable(OSError):
+    """The previously loaded client registry disappeared; restore it before writing."""
 
 
 class OpenDcrFull(Exception):
@@ -370,26 +419,47 @@ class ClientStore:
         self._path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = self._path.with_name(self._path.name + ".lock")
         callbacks = None
-        with self._lock:
-            fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            try:
-                os.fchmod(fd, 0o600)
-                fcntl.flock(fd, fcntl.LOCK_EX)
-                before = set(self._clients)
-                # Always reread under the inter-process lock. Never mutate
-                # a cached snapshot if the persisted store cannot be read.
-                self._load()
-                if before - set(self._clients):
-                    callbacks = self.on_clients_removed
+        try:
+            with self._lock:
+                fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
                 try:
-                    yield
-                except BaseException:
-                    self._load()
-                    raise
-            finally:
-                os.close(fd)
-        if callbacks is not None:
-            callbacks(set(self._clients))
+                    os.fchmod(fd, 0o600)
+                    fcntl.flock(fd, fcntl.LOCK_EX)
+                    before = set(self._clients)
+                    # If a previously loaded registry disappears, neither
+                    # clearing it nor restoring a potentially stale snapshot
+                    # is safe. Continue reads, but fail closed on writes.
+                    if not self._load() and (self._disk_sig is not None or self._clients):
+                        raise ClientRegistryUnavailable(
+                            "Client registry disappeared; restore it before changing clients"
+                        )
+                    if before - set(self._clients):
+                        callbacks = self.on_clients_removed
+                    # Copy entries too: name/owner updates mutate a Client in place.
+                    snapshot = deepcopy(self._clients)
+                    snapshot_sig = self._disk_sig
+                    try:
+                        yield
+                    except BaseException:
+                        # A save can fail after os.replace, so prefer the
+                        # durable state if it is readable, otherwise restore
+                        # the pre-mutation snapshot (including first use).
+                        try:
+                            loaded = self._load()
+                        except Exception:
+                            _logger.exception("could not reload client registry after failed mutation")
+                            loaded = False
+                        if not loaded:
+                            self._clients = snapshot
+                            self._disk_sig = snapshot_sig
+                        raise
+                finally:
+                    os.close(fd)
+        finally:
+            if callbacks is not None:
+                # An external revocation observed on reload still applies
+                # even if this process's subsequent mutation failed.
+                callbacks(set(self._clients))
 
     def _stat_sig(self, *, strict: bool = False) -> tuple[int, int, int] | None:
         """Cheap change detector for the file: mtime alone is not enough,
@@ -434,12 +504,12 @@ class ClientStore:
         if callback is not None:
             callback(set(self._clients))
 
-    def _load(self) -> None:
+    def _load(self) -> bool:
         sig = self._stat_sig(strict=True)
         if sig is None:
-            self._clients = {}
-            self._disk_sig = None
-            return
+            # Missing is not an authoritative empty registry. Preserve the
+            # in-memory clients and last observed disk signature.
+            return False
         try:
             data = json.loads(self._path.read_text())
         except json.JSONDecodeError as e:
@@ -493,6 +563,7 @@ class ClientStore:
             )
             # Invalid legacy entries are ignored; the next locked mutation
             # persists the sanitized store. Never rewrite during a read.
+        return True
 
     def _save(self) -> None:
         """Write the file atomically, owner-only. Caller holds the lock."""
@@ -1226,10 +1297,6 @@ class TokenStore:
     def revoke_client(self, client_id: str) -> int:
         """Drop all access and refresh tokens held by a deleted client."""
         with self._lock:
-            if self._db is not None:
-                with self._db:
-                    for table in ("named_tokens", "oauth_tokens", "refresh_tokens"):
-                        self._db.execute(f"DELETE FROM {table} WHERE client_id = ?", (client_id,))
             hashes = [h for h, at in self._oauth_tokens.items() if at.client_id == client_id]
             tokens = [h for h, at in self._tokens.items() if at.client_id == client_id]
             for h in hashes:
@@ -1238,6 +1305,17 @@ class TokenStore:
                 del self._tokens[h]
             for h in [h for h, rt in self._refresh_tokens.items() if rt.client_id == client_id]:
                 del self._refresh_tokens[h]
+            # The client is already removed from the authoritative registry.
+            # A locked/failed SQLite store must not undo in-memory revocation
+            # or abort a client-store reload/dashboard audit. Delete all three
+            # tables atomically when possible and log persistence failures.
+            if self._db is not None:
+                try:
+                    with self._db:
+                        for table in ("named_tokens", "oauth_tokens", "refresh_tokens"):
+                            self._db.execute(f"DELETE FROM {table} WHERE client_id = ?", (client_id,))
+                except sqlite3.Error:
+                    _logger.exception("failed to delete persisted credentials for revoked client")
             return len(hashes) + len(tokens)
 
     def prune_unknown_clients(self, known_client_ids: set[str]) -> int:

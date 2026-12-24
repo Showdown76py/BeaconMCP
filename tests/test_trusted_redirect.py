@@ -14,7 +14,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from beaconmcp.auth import is_trusted_redirect_uri
+from beaconmcp.auth import CodeStore, is_trusted_redirect_uri, redirect_uri_registered
 
 
 # --- Accepted redirects ------------------------------------------------------
@@ -130,3 +130,42 @@ def test_none_and_non_string_rejected() -> None:
     assert is_trusted_redirect_uri(None) is False  # type: ignore[arg-type]
     assert is_trusted_redirect_uri(123) is False  # type: ignore[arg-type]
     assert is_trusted_redirect_uri([]) is False  # type: ignore[arg-type]
+
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "[::1]"])
+def test_registered_loopback_changes_only_port(host: str) -> None:
+    registered = (f"http://{host}:12701/oauth/cb;v=1?key=a%20b",)
+    assert redirect_uri_registered(f"http://{host}:41112/oauth/cb;v=1?key=a%20b", registered)
+    assert redirect_uri_registered(f"http://{host}/oauth/cb;v=1?key=a%20b", registered)
+    assert not redirect_uri_registered(f"http://{host}:41112/oauth/other;v=1?key=a%20b", registered)
+    assert not redirect_uri_registered(f"http://{host}:41112/oauth/cb;v=2?key=a%20b", registered)
+    assert not redirect_uri_registered(f"http://{host}:41112/oauth/cb;v=1?key=a+b", registered)
+    assert not redirect_uri_registered(f"http://{host}:41112/oauth/cb;v=1?key=a%20b#section", registered)
+    assert not redirect_uri_registered(f"http://{host}:99999/oauth/cb;v=1?key=a%20b", registered)
+    assert not redirect_uri_registered(f"http://{host}:/oauth/cb;v=1?key=a%20b", registered)
+
+
+def test_registered_redirect_non_loopback_still_exact() -> None:
+    urls = ("https://client.example:1234/cb", "http://127.0.0.1:1234/cb", "vscode://client/cb")
+    assert all(redirect_uri_registered(url, urls) for url in urls)
+    assert not redirect_uri_registered("https://client.example:4321/cb", urls)
+    assert not redirect_uri_registered("http://localhost:1234/cb", urls)
+    assert not redirect_uri_registered("http://[::1]:4321/cb", urls)
+    assert not redirect_uri_registered("vscode://client/other", urls)
+
+
+
+def test_loopback_code_exchange_requires_same_exact_redirect() -> None:
+    # The registration exception must not be used by the token endpoint.
+    import base64
+    import hashlib
+
+    verifier = "fixture-verifier" * 5
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    codes = CodeStore()
+    redirect = "http://127.0.0.1:1234/cb"
+    code = codes.issue("fixture-client", redirect, challenge, "S256")
+    assert not codes.consume(code, "fixture-client", "http://127.0.0.1:4321/cb", verifier)
+    code = codes.issue("fixture-client", redirect, challenge, "S256")
+    assert codes.consume(code, "fixture-client", redirect, verifier)

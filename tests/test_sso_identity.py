@@ -611,3 +611,79 @@ async def test_registered_redirect_uri_required_at_authorization(
         })
         assert other.status_code == 400
         assert other.json()["error"] == "invalid_request"
+
+
+
+async def test_open_dcr_keeps_registry_when_storage_disappears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, owner_id = _build(tmp_path, monkeypatch)
+    path = tmp_path / "clients.json"
+    snapshot = path.read_bytes()
+    path.unlink()
+    async with _browser(app) as browser:
+        refused = await _register(browser)
+        assert refused.status_code == 503
+        assert not path.exists()
+        path.write_bytes(snapshot)
+        accepted = await _register(browser)
+        assert accepted.status_code == 201
+        assert ClientStore(path).exists(owner_id)
+
+
+async def test_registered_loopback_redirect_with_new_port(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, _ = _build(tmp_path, monkeypatch)
+    async with _browser(app) as browser:
+        registration = await browser.post("/oauth/register", json={
+            "client_name": "Native fixture",
+            "redirect_uris": ["http://127.0.0.1:33418/callback?test=1"],
+        })
+        assert registration.status_code == 201
+        params = _authorize_params(registration.json()["client_id"])
+        callback = "http://127.0.0.1:51763/callback?test=1"
+        page = await browser.get("/oauth/authorize", params={**params, "redirect_uri": callback})
+        assert page.status_code == 200
+        other = await browser.get("/oauth/authorize", params={**params, "redirect_uri": callback.replace("test=1", "test=2")})
+        assert other.status_code == 400
+
+
+
+async def test_dashboard_connector_revocation_audited_when_tokens_db_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, idp: FakeIdP,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import sqlite3
+
+    app, _ = _build(tmp_path, monkeypatch, mode="sso")
+    idp.claims["groups"] = ["tsa-beaconmcp"]
+    async with _browser(app) as browser:
+        cb = await _idp_round_trip(browser, idp, "/app/sso", {"next": "/app/connectors"})
+        assert cb.status_code == 303
+        registry = ClientStore(tmp_path / "clients.json")
+        owner_id = next(c["client_id"] for c in registry.list_clients() if c["sso_subject"])
+        derived, _ = registry.create_dynamic(
+            owner_client_id=owner_id, name="fixture connector", registration_source="chatgpt:fixture",
+        )
+        tokens = auth._active_token_store
+        assert tokens is not None and tokens._db is not None
+        bearer, _ = tokens.issue(derived, name="fixture token")
+        page = await browser.get("/app/connectors")
+        assert page.status_code == 200
+        csrf_token = browser.cookies["beaconmcp_csrf_token"]
+        tokens._db.execute("PRAGMA busy_timeout=0")
+        blocker = sqlite3.connect(str(tmp_path / "tokens.db"))
+        try:
+            blocker.execute("BEGIN IMMEDIATE")
+            with caplog.at_level("INFO", logger="beaconmcp.audit"):
+                resp = await browser.post("/app/connectors/revoke", data={
+                    "client_id": derived, "csrf_token": csrf_token,
+                })
+            assert resp.status_code == 303
+            assert not registry.exists(derived)
+            assert tokens.validate(bearer) is None
+            assert [e["client_id"] for e in _audit(caplog, "auth.client.revoke")] == [derived]
+        finally:
+            blocker.rollback()
+            blocker.close()

@@ -200,7 +200,7 @@ async def test_safe_fetch_connects_to_the_checked_ip(monkeypatch) -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        return httpx.Response(200, content=PNG)
+        return httpx.Response(200, stream=httpx.ByteStream(PNG))
 
     data, ext = await safe_fetch(
         "https://logo.example/icon.png", transport=httpx.MockTransport(handler),
@@ -233,7 +233,7 @@ async def test_safe_fetch_ipv6_and_explicit_port(monkeypatch) -> None:
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(request)
-        return httpx.Response(200, content=PNG)
+        return httpx.Response(200, stream=httpx.ByteStream(PNG))
 
     await safe_fetch("https://logo.example:8443/i.png", transport=httpx.MockTransport(handler))
     assert seen[0].url.host == "2606:4700::6810:84e5" and seen[0].url.port == 8443
