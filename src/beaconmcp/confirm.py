@@ -32,10 +32,10 @@ DEFAULT_CONFIRM_TOOLS: tuple[str, ...] = (
 )
 
 
-# Opting into strict mode without a custom list also covers commands,
-# file operations and other disruptive lifecycle changes. Explicit lists
-# remain authoritative for operators with a deliberately narrower policy.
-STRICT_CONFIRM_TOOLS = DEFAULT_CONFIRM_TOOLS + (
+# The opt-in extended profile covers commands, file operations and other
+# disruptive lifecycle changes. It selects which tools ask, independently of
+# the strict policy for clients that cannot display the question.
+EXTENDED_CONFIRM_TOOLS = DEFAULT_CONFIRM_TOOLS + (
     "ssh_run", "proxmox_run", "proxmox_vm_stop", "proxmox_vm_restart",
     "vm_bulk_action", "proxmox_vm_migrate", "proxmox_vm_clone",
     "proxmox_read_file", "proxmox_write_file", "proxmox_upload_file",
@@ -275,10 +275,15 @@ def _needs_confirmation(tool: str, kw: dict, tools: Collection[str]) -> bool:
 _active_tools: frozenset[str] = frozenset(DEFAULT_CONFIRM_TOOLS)
 
 
-def set_active_tools(configured: Collection[str] | None, *, strict: bool = False) -> frozenset[str]:
-    """Set the tool list from ``server.confirm_tools`` (None = defaults)."""
+def set_active_tools(configured: Collection[str] | None, *, profile: str = "default") -> frozenset[str]:
+    """Select the profile's list unless ``server.confirm_tools`` is set."""
     global _active_tools
-    defaults = STRICT_CONFIRM_TOOLS if strict else DEFAULT_CONFIRM_TOOLS
+    if profile == "extended":
+        defaults = EXTENDED_CONFIRM_TOOLS
+    elif profile == "default":
+        defaults = DEFAULT_CONFIRM_TOOLS
+    else:
+        raise ValueError(f"Unknown confirmation profile: {profile!r}")
     _active_tools = frozenset(defaults if configured is None else configured)
     return _active_tools
 

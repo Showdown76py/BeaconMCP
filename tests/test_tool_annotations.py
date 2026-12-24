@@ -89,6 +89,19 @@ def test_server_confirm_tools_are_destructive() -> None:
         assert ann.read_only_hint is False and ann.destructive_hint is True, name
 
 
+def test_extended_confirmation_covers_every_non_read_only_tool_except_explicit_exemptions() -> None:
+    from beaconmcp.confirm import EXTENDED_CONFIRM_TOOLS
+    from beaconmcp.tool_annotations import TOOL_ANNOTATIONS
+
+    # Starting a guest, creating a snapshot and ending one's own session
+    # deliberately do not require approval in the extended profile.
+    exempt = {"proxmox_vm_start", "proxmox_snapshot_create", "security_end_session"}
+    expected = {name for name, hint in TOOL_ANNOTATIONS.items() if hint.read_only_hint is not True}
+    assert set(EXTENDED_CONFIRM_TOOLS) == expected - exempt
+    assert len(EXTENDED_CONFIRM_TOOLS) == len(set(EXTENDED_CONFIRM_TOOLS))
+    assert exempt <= expected
+
+
 def test_known_classifications() -> None:
     from beaconmcp.tool_annotations import TOOL_ANNOTATIONS as T
 

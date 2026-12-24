@@ -219,7 +219,7 @@ class ServerConfig:
     # BEACONMCP_REFRESH_TOKEN_TTL env var overrides this.
     refresh_token_ttl: int | None = None
     # Tools that ask for a yes/no confirmation through form elicitation when
-    # the client supports it. ``None`` means confirm.DEFAULT_CONFIRM_TOOLS.
+    # the client supports it. ``None`` uses the selected confirm_profile.
     confirm_tools: list[str] | None = None
     # When true, a tool that needs confirmation is refused (not run) if the
     # client cannot show the dialog (no form elicitation, claude.ai today).
@@ -227,6 +227,8 @@ class ServerConfig:
     oidc: OidcConfig = field(default_factory=OidcConfig)
     # how humans sign in: builtin (client secret + 2FA), both, or sso only
     auth_mode: str = "builtin"
+    # Choose the default tool list independently from confirm_strict.
+    confirm_profile: str = "default"
 
     @property
     def sso_identity(self) -> bool:
@@ -659,6 +661,7 @@ class Config:
                 if srv_raw.get("refresh_token_ttl") is not None
                 else None
             ),
+            confirm_profile=_parse_confirm_profile(srv_raw.get("confirm_profile")),
             confirm_tools=(
                 [str(t) for t in srv_raw["confirm_tools"]]
                 if isinstance(srv_raw.get("confirm_tools"), list)
@@ -849,8 +852,9 @@ class Config:
                     if self.server.refresh_token_ttl is None
                     else self.server.refresh_token_ttl
                 ),
+                "confirm_profile": self.server.confirm_profile,
                 "confirm_tools": (
-                    "(default list)" if self.server.confirm_tools is None
+                    f"({self.server.confirm_profile} list)" if self.server.confirm_tools is None
                     else self.server.confirm_tools
                 ),
                 "confirm_strict": self.server.confirm_strict,
@@ -1039,6 +1043,14 @@ def _str_list(value: Any, ctx: str) -> list[str]:
     if not isinstance(value, list):
         raise ConfigError(f"{ctx}: expected a list of strings.")
     return [str(v).strip() for v in value if str(v).strip()]
+
+
+def _parse_confirm_profile(value: Any) -> str:
+    if value is None:
+        return "default"
+    if not isinstance(value, str) or value not in ("default", "extended"):
+        raise ConfigError("server.confirm_profile: expected 'default' or 'extended'.")
+    return value
 
 
 def _parse_auth_mode(raw: Any, oidc: OidcConfig) -> str:

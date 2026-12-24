@@ -169,7 +169,9 @@ _orig_tool = mcp.tool
 _CTX_KW = "_beacon_ctx"
 
 _confirm_strict = bool(config.server.confirm_strict)
-_confirm_tools = confirm.set_active_tools(config.server.confirm_tools, strict=_confirm_strict)
+_confirm_tools = confirm.set_active_tools(
+    config.server.confirm_tools, profile=config.server.confirm_profile,
+)
 
 def _metric_tool(*args, **kwargs):
     def decorator(func):
