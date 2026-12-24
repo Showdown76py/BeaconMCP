@@ -200,7 +200,7 @@
         "Content-Type": "application/json",
         "X-CSRF-Token": csrfToken(),
       },
-      body: JSON.stringify({ totp: code }),
+      body: JSON.stringify({ totp: code, expected_sha: state && state.latest_sha }),
     }).then(function(res) {
       return res.json().catch(function() { return {}; });
     }).then(function(data) {

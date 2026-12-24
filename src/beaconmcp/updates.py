@@ -256,7 +256,7 @@ def _default_branch(root: Path) -> str:
 def working_tree_dirty(root: Path) -> bool:
     """True when tracked files have uncommitted modifications."""
     code, out, _ = _git(root, "status", "--porcelain", "--untracked-files=no")
-    return code == 0 and bool(out)
+    return code != 0 or bool(out)
 
 
 # ---------------------------------------------------------------------------
@@ -395,6 +395,7 @@ class UpdateInfo:
     branch: str | None = None
     current_ref: str | None = None
     latest_ref: str | None = None
+    latest_sha: str | None = None
     behind: int = 0
     commits: list[dict[str, str]] = field(default_factory=list)
     drift: ConfigDrift = field(default_factory=ConfigDrift)
@@ -426,6 +427,7 @@ class UpdateInfo:
             "branch": self.branch,
             "current_ref": self.current_ref,
             "latest_ref": self.latest_ref,
+            "latest_sha": self.latest_sha,
             "behind": self.behind,
             "commits": self.commits,
             "config": self.drift.to_json(),
@@ -745,6 +747,7 @@ def _check_uncached(
         info.blockers = _self_update_blockers(install, root)
         return info
     info.latest_ref = target.sha[:7]
+    info.latest_sha = target.sha
     if target.kind == "release":
         info.release_tag = target.name
         info.instructions = manual_instructions(install, release_tag=target.name)
@@ -921,23 +924,59 @@ shift 9
 settle=$1
 shift
 log() { echo "beaconmcp-update: $*"; }
+initial_restart_succeeded=null
+rollback_dependencies_restored=null
+service_healthy=null
 write_status() {
-  printf '{"at": %s, "from": "%s", "to": "%s", "outcome": "%s"}\n' \
-    "$(date +%s)" "$from" "$to" "$1" > "$status.tmp" && mv "$status.tmp" "$status"
+  printf '{"at": %s, "from": "%s", "to": "%s", "outcome": "%s", "revision_verified": false, "initial_restart_succeeded": %s, "rollback_dependencies_restored": %s, "service_healthy": %s}\n' \
+    "$(date +%s)" "$from" "$to" "$1" "$initial_restart_succeeded" \
+    "$rollback_dependencies_restored" "$service_healthy" > "$status.tmp" && mv "$status.tmp" "$status"
+}
+expect_head() {
+  if ! head=$(git -C "$root" rev-parse HEAD); then
+    write_status rollback_failed
+    log "could not verify the checkout; inspect it manually"
+    exit 1
+  fi
+  if [ "$head" != "$1" ]; then
+    write_status superseded
+    log "the checkout is no longer at $1 (another update ran); leaving it alone"
+    exit 1
+  fi
 }
 healthy() {
   "$py" -c 'import sys, urllib.request as u; u.build_opener(u.ProxyHandler({})).open(sys.argv[1], timeout=3).read()' \
     "$url" >/dev/null 2>&1
 }
 ident() {
-  systemctl show -p MainPID -p NRestarts --value "$service" 2>/dev/null | tr '\n' ' '
+  values=$(systemctl show -p MainPID -p NRestarts "$service" 2>/dev/null) || return 1
+  pid= restarts=
+  while IFS= read -r line; do
+    case "$line" in
+      MainPID=*)
+        [ -z "$pid" ] || return 1
+        pid=$(printf '%s' "$line" | cut -d= -f2-)
+        case "$pid" in ''|*[!0-9]*) return 1;; esac
+        ;;
+      NRestarts=*)
+        [ -z "$restarts" ] || return 1
+        restarts=$(printf '%s' "$line" | cut -d= -f2-)
+        case "$restarts" in ''|*[!0-9]*) return 1;; esac
+        ;;
+      *) return 1;;
+    esac
+  done <<EOF
+$values
+EOF
+  [ -n "$pid" ] && [ -n "$restarts" ] && [ "$pid" -gt 0 ] || return 1
+  printf '%s %s' "$pid" "$restarts"
 }
-stable() { healthy && [ "$(ident)" = "$first" ]; }
+stable() { healthy && current=$(ident) && [ "$current" = "$first" ]; }
 wait_healthy() {
   end=$(( $(date +%s) + wait ))
   while [ "$(date +%s)" -lt "$end" ]; do
     if healthy; then
-      first=$(ident)
+      if ! first=$(ident); then sleep 2; continue; fi
       waited=0
       while [ "$waited" -lt "$settle" ] && stable; do
         sleep 2
@@ -953,20 +992,42 @@ pip_install() {
   if command -v timeout >/dev/null 2>&1; then timeout 900 "$@"; else "$@"; fi
 }
 sleep "$delay"
-systemctl restart "$service"
-if wait_healthy; then
-  write_status healthy
-  log "$to is up and healthy"
-  exit 0
+expect_head "$to"
+if systemctl restart "$service"; then
+  initial_restart_succeeded=true
+  if wait_healthy; then
+    expect_head "$to"
+    service_healthy=true
+    write_status healthy
+    log "service is answering with a stable PID; serving revision $to is not independently verified"
+    exit 0
+  fi
+  service_healthy=false
+  log "no steady healthy answer from $url within $wait seconds; rolling back to $from"
+else
+  initial_restart_succeeded=false
+  log "service restart failed; rolling back to $from"
 fi
-log "no steady healthy answer from $url within $wait seconds; rolling back to $from"
-if [ "$(git -C "$root" rev-parse HEAD)" != "$to" ]; then
-  write_status superseded
-  log "the checkout is no longer at $to (another update ran); not rolling back"
+expect_head "$to"
+# --keep preserves unrelated working-tree edits, but resets the index. Do not
+# discard staged changes, including ones whose working-tree contents differ.
+if git -C "$root" diff --cached --quiet --; then
+  :
+else
+  code=$?
+  if [ "$code" -eq 1 ]; then
+    write_status rollback_dirty
+    log "checkout has staged changes; not rolling back"
+  else
+    write_status rollback_failed
+    log "could not inspect staged changes; not rolling back"
+  fi
   exit 1
 fi
-if git -C "$root" reset --hard "$from"; then
-  cd "$root" || exit 1
+expect_head "$to"
+if git -C "$root" reset --keep "$from"; then
+  expect_head "$from"
+  cd "$root" || { write_status rollback_failed; exit 1; }
   # -c does not reach pip's isolated build env (hatchling pin): pip >= 25.3
   # reads PIP_BUILD_CONSTRAINT, older pips PIP_CONSTRAINT.
   if [ -f constraints.txt ]; then
@@ -974,19 +1035,44 @@ if git -C "$root" reset --hard "$from"; then
       pip_install "$@" install -e . -c constraints.txt
   else
     pip_install "$@" install -e .
-  fi \
-    || log "reinstalling the dependencies of $from FAILED; run pip install by hand"
-  systemctl restart "$service"
-  if wait_healthy; then
-    write_status rolled_back
-    log "rolled back to $from, which is healthy"
+  fi
+  if [ "$?" -eq 0 ]; then
+    rollback_dependencies_restored=true
   else
+    rollback_dependencies_restored=false
+    log "reinstalling the dependencies of $from FAILED; run pip install by hand; attempting to restart anyway"
+  fi
+  expect_head "$from"
+  service_healthy=null
+  if ! systemctl restart "$service"; then
+    write_status rollback_restart_failed
+    exit 1
+  fi
+  if wait_healthy; then
+    expect_head "$from"
+    service_healthy=true
+    if [ "$rollback_dependencies_restored" = true ]; then
+      write_status rolled_back
+    else
+      write_status rollback_dependencies_failed
+    fi
+    log "checkout rolled back to $from; service answers but serving revision is not independently verified"
+  else
+    expect_head "$from"
+    service_healthy=false
     write_status rollback_unhealthy
     log "rolled back to $from, but it does not answer either"
   fi
 else
-  write_status rollback_failed
-  log "git reset to $from failed; fix the checkout by hand"
+  # A conflicting edit (or untracked file in the way) can make --keep refuse.
+  # Distinguish that from a Git error; never retry with a destructive reset.
+  if changes=$(git -C "$root" status --porcelain) && [ -n "$changes" ]; then
+    write_status rollback_dirty
+    log "git reset --keep refused with local changes; inspect the checkout manually"
+  else
+    write_status rollback_failed
+    log "git reset to $from failed; fix the checkout by hand"
+  fi
 fi
 exit 1
 """
@@ -1071,6 +1157,7 @@ def apply_update(
     config_path: Path | None = None,
     install: Installation | None = None,
     settings: UpdatesConfig | None = None,
+    expected_sha: str | None = None,
 ) -> UpdateResult:
     """Verify, fast-forward, reinstall pinned dependencies, check startup, restart.
 
@@ -1097,6 +1184,7 @@ def apply_update(
             config_path=config_path,
             install=install,
             settings=settings or _runtime.settings,
+            expected_sha=expected_sha,
         )
     finally:
         _apply_lock.release()
@@ -1109,6 +1197,7 @@ def _apply_update_locked(
     config_path: Path | None,
     install: Installation | None,
     settings: UpdatesConfig,
+    expected_sha: str | None = None,
 ) -> UpdateResult:
     install = install or detect_installation()
     result = UpdateResult(ok=False)
@@ -1139,6 +1228,11 @@ def _apply_update_locked(
         result.steps.append(UpdateStep("fetch", False, error or ""))
         return result
     result.steps.append(UpdateStep("fetch", True, f"{target.name} is {target.sha[:12]}"))
+    if expected_sha is not None and expected_sha != target.sha:
+        result.message = "Update target changed. Recheck and approve the new revision. Nothing was changed."
+        result.steps.append(UpdateStep("compare-preview", False, result.message))
+        return result
+
 
     counts = _ahead_behind(root, target.sha)
     if counts is None:
@@ -1181,7 +1275,11 @@ def _apply_update_locked(
     )
 
     def _rollback(reason: str) -> UpdateResult:
-        code, out, err = _git(root, "reset", "--hard", from_ref)
+        head_code, head, _ = _git(root, "rev-parse", "HEAD")
+        if head_code != 0 or head != to_sha or working_tree_dirty(root):
+            code, out, err = 1, "", "Checkout changed or cannot be verified; rollback skipped."
+        else:
+            code, out, err = _git(root, "reset", "--keep", from_ref)
         rolled = code == 0
         result.rolled_back = rolled
         result.steps.append(

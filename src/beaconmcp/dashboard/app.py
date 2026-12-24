@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -1409,9 +1410,13 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
 
         from .. import updates as updates_mod
 
+        expected_sha = body.get("expected_sha")
+        if not isinstance(expected_sha, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", expected_sha):
+            return _json({"ok": False, "error": "Recheck the update before approving it."}, status=400)
+
         audit.emit("dashboard.update.start", client_id=session.client_id)
         result = await asyncio.to_thread(
-            updates_mod.apply_update, config_path=deps.config_path,
+            updates_mod.apply_update, config_path=deps.config_path, expected_sha=expected_sha,
         )
         audit.emit(
             "dashboard.update.finish", client_id=session.client_id,
