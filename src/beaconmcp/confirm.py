@@ -362,11 +362,19 @@ def _legacy_update_arguments_without_backchannel(ctx: Any) -> Mapping[str, Any] 
         request = ctx.request_context
         version = ctx.protocol_version
         params = request.params
+        # In MCP 2.3 ServerSession.can_send_request can also be false after
+        # an otherwise capable request channel has closed. The transport's
+        # own flag is structural. Until the SDK exposes it on ServerSession,
+        # consult the pinned SDK's request-scoped outbound; if missing, do
+        # not fall back. A disconnected/cancelled dialog is never consent.
+        outbound = getattr(request.session, "_request_outbound", None)
+        transport = getattr(outbound, "transport", None)
         if (
             not isinstance(version, str)
             or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", version)
             or _uses_input_required(ctx)
             or request.session.can_send_request is not False
+            or getattr(transport, "can_send_request", None) is not False
             or request.method != "tools/call"
             or request.request_id is None
             or not isinstance(params, Mapping)

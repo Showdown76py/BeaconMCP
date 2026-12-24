@@ -18,6 +18,8 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.session import ServerSession
 from mcp.shared.exceptions import NoBackChannelError
+from mcp.shared.jsonrpc_dispatcher import _JSONRPCDispatchContext
+from mcp.shared.transport_context import TransportContext
 
 from beaconmcp import audit, confirm, updates
 from beaconmcp.config import UpdatesConfig
@@ -32,8 +34,12 @@ MODERN = "2026-07-28"
 class Outbound:
     """In-process request channel with the same contract as the SDK transport."""
 
-    def __init__(self, *, available=False, error=None, action="accept", yes=True):
+    def __init__(self, *, available=False, structural_available=None, error=None, action="accept", yes=True):
         self.can_send_request = available
+        self.transport = TransportContext(
+            kind="streamable-http",
+            can_send_request=available if structural_available is None else structural_available,
+        )
         self.error = error
         self.action = action
         self.yes = yes
@@ -196,6 +202,58 @@ async def test_received_decline_cannot_be_ignored_when_capability_changes(fixtur
             ctx, UPDATE, {"confirm": True}, answer=SimpleNamespace(action="decline", data=None),
         )
     assert fixtures["applied"] == [] and fixtures["audit"] == ["tool.confirm.declined"]
+
+
+async def test_closed_capable_channel_is_not_structural_fallback(fixtures):
+    channel = Outbound(available=False, structural_available=True)
+    with pytest.raises(ToolError, match="could not show it"):
+        await _call(_server(), channel, {"confirm": True})
+    assert channel.requests == ["elicitation/create"] and fixtures["applied"] == []
+    assert fixtures["audit"] == ["tool.confirm.unavailable"]
+
+
+async def test_unknown_transport_is_not_structural_fallback(fixtures):
+    channel = Outbound()
+    del channel.transport
+    with pytest.raises(ToolError, match="could not show it"):
+        await _call(_server(), channel, {"confirm": True})
+    assert channel.requests == ["elicitation/create"] and fixtures["applied"] == []
+    assert fixtures["audit"] == ["tool.confirm.unavailable"]
+
+
+@pytest.mark.parametrize("structural_available,closed,applies", [
+    (False, False, True), (True, True, False),
+])
+async def test_actual_sdk_dispatch_context_distinguishes_closed_transport(
+    fixtures, structural_available, closed, applies,
+):
+    # The pinned SDK's real dispatch context exposes both flags. The only
+    # possible send would raise before touching its dispatcher, so no peer
+    # or transport I/O is needed in this regression.
+    channel = _JSONRPCDispatchContext(
+        transport=TransportContext(kind="streamable-http", can_send_request=structural_available),
+        _dispatcher=None, _request_id=1, _closed=closed,
+    )
+    assert channel.can_send_request is False
+    mcp = _server()
+    if applies:
+        result = await _call(mcp, channel, {"confirm": True})
+        assert result["applied"] and len(fixtures["applied"]) == 1
+    else:
+        with pytest.raises(ToolError, match="could not show it"):
+            await _call(mcp, channel, {"confirm": True})
+        assert fixtures["applied"] == []
+
+
+async def test_decline_remains_authoritative_after_channel_closes(fixtures):
+    channel = Outbound(available=False, structural_available=True)
+    ctx = _context(_server(), channel, {"confirm": True})
+    with pytest.raises(confirm.ConfirmationDeclined):
+        await confirm.confirm_destructive(
+            ctx, UPDATE, {"confirm": True}, answer=SimpleNamespace(action="decline", data=None),
+        )
+    assert channel.requests == [] and fixtures["applied"] == []
+    assert fixtures["audit"] == ["tool.confirm.declined"]
 
 
 async def test_context_for_other_tool_is_not_fallback(fixtures):
