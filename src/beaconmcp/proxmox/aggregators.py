@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
@@ -31,6 +32,8 @@ from ..utils import filter_fields
 from .client import MAX_PARALLEL, ProxmoxClient, parallel_map
 from .monitoring import guest_id, guest_inventory, node_status, node_summaries, storage_inventory
 from .tasks import submission, task_entries
+
+_BMC_READ_TIMEOUT = 8.0
 
 
 def _collect_node_summaries(client: ProxmoxClient) -> list[dict[str, Any]]:
@@ -102,6 +105,19 @@ def _guest_locations(client: ProxmoxClient) -> dict[int, list[tuple[str, str]]]:
     return locations
 
 
+async def _bmc_read(read: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+    try:
+        async with asyncio.timeout(_BMC_READ_TIMEOUT):
+            data = await read()
+    except TimeoutError:
+        return {"error": "BMC read timed out."}
+    except Exception:
+        return {"error": "BMC read failed."}
+    if not isinstance(data, dict) or not data:
+        return {"error": "Invalid BMC response."}
+    return data
+
+
 async def _bmc_summary(bmc_registry: dict, config: Config, node: str) -> dict[str, Any] | None:
     if not bmc_registry:
         return None
@@ -114,25 +130,28 @@ async def _bmc_summary(bmc_registry: dict, config: Config, node: str) -> dict[st
     client = bmc_registry.get(device.id)
     if not client:
         return {"device_id": device.id, "error": "BMC device in config but not in registry"}
-    summary = {"device_id": device.id, "type": device.type, "jump_host": node}
-    try:
-        power = await client.power_status()
-        if isinstance(power, dict):
-            summary["power"] = power.get("power_status")
-        health = await client.health()
-    except Exception as exc:
-        return {**summary, "error": f"BMC query failed ({type(exc).__name__})."}
-    if isinstance(health, dict):
-        summary["health_summary"] = {
-            k: v for k, v in health.items()
-            if k in ("overall", "overall_health", "fans", "temperatures", "power_supplies")
-        }
-    failures = [
-        data.get("error") if isinstance(data, dict) else "Invalid BMC response."
-        for data in (power, health)
-    ]
-    if any(failures):
-        summary["error"] = " ".join(str(error) for error in failures if error)
+    summary: dict[str, Any] = {"device_id": device.id, "type": device.type, "jump_host": node}
+    power = await _bmc_read(client.power_status)
+    health = await _bmc_read(client.health)
+    if "error" not in power and not power.get("power_status"):
+        power = {"error": "No BMC power state was reported."}
+    summary["power"] = power.get("power_status")
+    summary["health_summary"] = {
+        k: v for k, v in health.items()
+        if k in ("overall", "overall_health", "health_at_a_glance", "fans",
+                 "temperatures", "power_supplies", "partial", "errors")
+    }
+    failures = []
+    for source, data in (("power", power), ("health", health)):
+        if data.get("error"):
+            failures.append({"source": source, "error": data["error"]})
+        elif data.get("partial") or data.get("errors"):
+            errors = data.get("errors")
+            message = errors[0] if isinstance(errors, list) and errors else "Incomplete BMC response."
+            failures.append({"source": source, "error": message})
+    if failures:
+        summary.update(partial=True, errors=failures)
+        summary["error"] = " ".join(str(item["error"]) for item in failures)
     return summary
 
 
@@ -174,6 +193,8 @@ def register_aggregator_tools(
         ``proxmox_get_tasks`` into one call. When ``node`` is empty every
         configured node is checked. A single BMC using this node as its
         jump host is reported separately. It may manage different hardware.
+        Partial results include errors by node and source. An unavailable
+        history has recent_errors=null, distinct from an empty history.
         """
         target_nodes = [node] if node else proxmox_client.configured_nodes
         if node and node not in proxmox_client.configured_nodes:
@@ -186,23 +207,51 @@ def register_aggregator_tools(
                     asyncio.to_thread(node_status, proxmox_client, n),
                     asyncio.to_thread(task_entries, proxmox_client, n, 20),
                     _bmc_summary(bmc_registry, config, n),
+                    return_exceptions=True,
                 )
+            for result in (status, tasks, bmc):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+            if isinstance(status, Exception):
+                status = {"error": "Unable to read node metrics."}
+            if isinstance(tasks, Exception):
+                tasks = [{"error": "Unable to read task history."}]
+            if isinstance(bmc, Exception):
+                bmc = {"error": "Unable to read BMC data."}
             entry = {"node": n, **status}
             if "kernel_version" in entry:
                 entry["kernel"] = entry.pop("kernel_version")
-            if bmc is not None:
-                entry["bmc"] = bmc
+            failures = []
+            if status.get("error"):
+                failures.append({"node": n, "source": "status", "error": status["error"]})
+            elif any(status.get(k) is None for k in ("cpu_pct", "mem_used_gb", "mem_total_gb", "uptime_h")):
+                failures.append({"node": n, "source": "status", "error": "Incomplete node metrics."})
             errors = [task["error"] for task in tasks if "error" in task]
             entry["recent_errors"] = [task for task in tasks if task.get("state") == "failed"]
             if errors:
                 entry["tasks_error"] = errors[0]
+                failures.append({"node": n, "source": "tasks", "error": errors[0]})
                 if len(errors) == len(tasks):
                     entry["recent_errors"] = None
+            if bmc is not None:
+                entry["bmc"] = bmc
+                if bmc.get("errors"):
+                    failures.extend(
+                        {"node": n, "source": f"bmc.{item['source']}", "error": item["error"]}
+                        for item in bmc["errors"]
+                    )
+                elif bmc.get("error"):
+                    failures.append({"node": n, "source": "bmc", "error": bmc["error"]})
+            if failures:
+                entry.update(partial=True, errors=failures)
             return entry
 
         results = list(await asyncio.gather(*[_one(n) for n in target_nodes]))
         if node:
             return results[0] if results else {"error": f"Node {node!r} not configured."}
+        failures = [item for entry in results for item in entry.get("errors", [])]
+        if failures:
+            return {"nodes": results, "partial": True, "errors": failures}
         return {"nodes": results}
 
     @mcp.tool()
