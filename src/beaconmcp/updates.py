@@ -272,6 +272,11 @@ def working_tree_dirty(root: Path) -> bool:
     return code != 0 or bool(out)
 
 
+def _checkout_matches(root: Path, expected: str) -> bool:
+    code, head, _ = _git(root, "rev-parse", "HEAD")
+    return code == 0 and head == expected and not working_tree_dirty(root)
+
+
 # ---------------------------------------------------------------------------
 # Config drift: what the new revision wants that the operator hasn't set
 # ---------------------------------------------------------------------------
@@ -471,12 +476,12 @@ def manual_instructions(
     if install.kind == "git" and install.root:
         pip = shlex.join(_pip_command(install))
         if target:
-            git_steps = [f"git merge --ff-only {target.sha}"]
+            git_steps = [f"git merge --ff-only --no-overwrite-ignore {target.sha}"]
             if require_signed:
                 verification = _verification_command(target)
                 git_steps[0] = shlex.join(["git", *verification]) + " && " + git_steps[0]
         elif release_tag:
-            git_steps = ["git fetch --tags origin", f"git merge --ff-only {shlex.quote(release_tag)}"]
+            git_steps = ["git fetch --tags origin", f"git merge --ff-only --no-overwrite-ignore {shlex.quote(release_tag)}"]
         else:
             git_steps = ["git pull --ff-only"]
         steps = [
@@ -562,17 +567,17 @@ def check_for_update(
     """
     global _cached, _cache_key
     settings = policy_snapshot(settings)
-    reason = _policy_error(settings)
-    if not reason and _apply_lock.locked():
-        reason = "an update is already running on this server"
-    if reason:
+
+    def blocked(reason: str = "an update is already running on this server") -> UpdateInfo:
         return UpdateInfo(
             checked_at=time.time(), error=reason, blockers=[reason],
             channel=settings.channel, require_signed=settings.require_signed,
         )
 
-    if install is not None:
-        return _check_uncached(config_path=config_path, install=install, settings=settings)
+    if reason := _policy_error(settings):
+        return blocked(reason)
+    if _apply_lock.locked():
+        return blocked()
 
     key = (
         config_path, settings.enabled, settings.allow_self_update,
@@ -587,12 +592,16 @@ def check_for_update(
         ttl = FAILED_CHECK_TTL_SECONDS if cached.error else CHECK_TTL_SECONDS
         return cached if 0 <= time.time() - cached.checked_at < ttl else None
 
-    if not force:
+    if not force and install is None:
         hit = _fresh()
         if hit is not None:
             return hit
 
     with _check_lock:
+        if _apply_lock.locked():
+            return blocked()
+        if install is not None:
+            return _check_uncached(config_path=config_path, install=install, settings=settings)
         # Someone may have refreshed it while we waited for the lock; a
         # forced check still runs, since that is the point of forcing.
         if not force:
@@ -1235,7 +1244,8 @@ def apply_update(
     ``/health``. An unattended update that bricks the server is worse than
     no update.
     """
-    settings = policy_snapshot(settings)
+    runtime = _runtime
+    settings = replace(settings or runtime.settings)
     if reason := _policy_error(settings, applying=True):
         return UpdateResult(
             ok=False, message=reason, code="policy_blocked",
@@ -1247,24 +1257,48 @@ def apply_update(
             ok=False, message=reason, code="expected_sha_required",
             steps=[UpdateStep("compare-preview", False, reason)],
         )
-    if not _apply_lock.acquire(blocking=False):
-        busy = UpdateResult(ok=False, code="busy")
-        busy.message = (
-            "An update is already running on this server. Wait for it to "
-            "finish before starting another one."
+
+    def busy() -> UpdateResult:
+        message = "An update or check is already running. Wait for it to finish."
+        return UpdateResult(
+            ok=False, code="busy", message=message, steps=[UpdateStep("preflight", False, message)],
         )
-        busy.steps.append(UpdateStep("preflight", False, busy.message))
-        return busy
+
+    if not _apply_lock.acquire(blocking=False):
+        return busy()
+    fd = None
     try:
+        # new checks see the apply lock before fetching
+        if not _check_lock.acquire(blocking=False):
+            return busy()
+        _check_lock.release()
+        install = install or detect_installation()
+        if os.name == "posix" and install.kind == "git" and install.root:
+            import fcntl
+
+            try:
+                fd = os.open(install.root, os.O_RDONLY | os.O_DIRECTORY)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return busy()
+            except OSError:
+                message = "Could not lock this checkout safely. Inspect its permissions and filesystem."
+                return UpdateResult(
+                    ok=False, code="lock_unavailable", message=message,
+                    steps=[UpdateStep("preflight", False, message)],
+                )
         return _apply_update_locked(
             restart=restart,
             restart_delay=restart_delay,
             config_path=config_path,
             install=install,
             settings=settings,
+            health_url=runtime.health_url,
             expected_sha=expected_sha,
         )
     finally:
+        if fd is not None:
+            os.close(fd)
         invalidate_cache()
         _apply_lock.release()
 
@@ -1274,11 +1308,11 @@ def _apply_update_locked(
     restart: bool,
     restart_delay: int,
     config_path: Path | None,
-    install: Installation | None,
+    install: Installation,
     settings: UpdatesConfig,
+    health_url: str | None,
     expected_sha: str | None = None,
 ) -> UpdateResult:
-    install = install or detect_installation()
     result = UpdateResult(ok=False)
 
     root = install.root
@@ -1295,11 +1329,21 @@ def _apply_update_locked(
     result.steps.append(UpdateStep("preflight", True, "git checkout is clean"))
 
     code, from_ref, _ = _git(root, "rev-parse", "HEAD")
-    if code != 0:
+    if code != 0 or not valid_revision(from_ref):
         result.message = "Could not read the current revision."
         result.steps.append(UpdateStep("read-head", False, result.message))
         return result
     result.from_ref = from_ref[:12]
+
+    def checkout_changed(stage: str) -> UpdateResult:
+        result.code = "checkout_changed"
+        result.ok = result.rolled_back = False
+        result.message = (
+            f"The checkout changed or could not be verified {stage}. "
+            "Inspect Git and dependencies manually before restarting."
+        )
+        result.steps.append(UpdateStep("verify-checkout", False, result.message))
+        return result
 
     target, error = _resolve_target(root, settings.channel)
     if target is None:
@@ -1330,35 +1374,43 @@ def _apply_update_locked(
                 "host trusts (features.updates.require_signed). Nothing was changed."
             )
             return result
-    _, behind = counts
+    if not _checkout_matches(root, from_ref):
+        return checkout_changed("before the update")
+    ahead, behind = counts
     if behind == 0:
         result.ok = True
         result.to_ref = result.from_ref
         result.message = "Already up to date; nothing to do."
         return result
+    if ahead:
+        result.message = "The checkout has local commits and cannot be fast-forwarded."
+        result.steps.append(UpdateStep("compare", False, result.message))
+        return result
 
-    # Fast-forward to the exact commit that was resolved (and verified),
-    # not whatever the remote points at by now.
-    code, out, err = _git(root, "merge", "--ff-only", target.sha)
+    # git would otherwise overwrite ignored runtime files on a name collision
+    to_sha = target.sha
+    code, out, err = _git(root, "merge", "--ff-only", "--no-overwrite-ignore", to_sha)
     if code != 0:
+        if not _checkout_matches(root, from_ref):
+            return checkout_changed("during the fast-forward")
         detail = _tail(err or out)
         result.message = f"Could not fast-forward to {target.name}: {detail}. Nothing was changed."
         result.steps.append(UpdateStep("git-update", False, detail))
         return result
-    code, to_ref, _ = _git(root, "rev-parse", "HEAD")
-    to_sha = to_ref if code == 0 else target.sha
+    if not _checkout_matches(root, to_sha):
+        return checkout_changed("after the fast-forward")
     result.to_ref = to_sha[:12]
     result.steps.append(
         UpdateStep("git-update", True, f"{result.from_ref} -> {result.to_ref} ({target.name})")
     )
 
     def _rollback(reason: str) -> UpdateResult:
-        head_code, head, _ = _git(root, "rev-parse", "HEAD")
-        if head_code != 0 or head != to_sha or working_tree_dirty(root):
-            code, out, err = 1, "", "Checkout changed or cannot be verified; rollback skipped."
-        else:
-            code, out, err = _git(root, "reset", "--keep", from_ref)
+        if not _checkout_matches(root, to_sha):
+            return checkout_changed("before rollback")
+        code, out, err = _git(root, "reset", "--keep", from_ref)
         rolled = code == 0
+        if rolled and not _checkout_matches(root, from_ref):
+            return checkout_changed("during rollback")
         result.rolled_back = rolled
         result.steps.append(
             UpdateStep(
@@ -1374,6 +1426,8 @@ def _apply_update_locked(
                 _pip_install_command(install, root), root, _PIP_TIMEOUT,
                 env=_pip_install_env(root),
             )
+            if not _checkout_matches(root, from_ref):
+                return checkout_changed("during dependency restoration")
             deps_ok = pip_code == 0
             result.steps.append(UpdateStep(
                 "rollback-pip-install", deps_ok,
@@ -1400,6 +1454,8 @@ def _apply_update_locked(
     if code != 0:
         result.steps.append(UpdateStep("pip-install", False, _tail(out)))
         return _rollback(f"Dependency install failed: {_tail(out, 400)}.")
+    if not _checkout_matches(root, to_sha):
+        return checkout_changed("during dependency installation")
     pinned = (root / CONSTRAINTS_FILE).is_file()
     result.steps.append(UpdateStep(
         "pip-install", True,
@@ -1420,7 +1476,9 @@ def _apply_update_locked(
         )
     result.steps.append(UpdateStep("check-startup", True, "config loads and the server builds"))
 
-    result.drift = config_drift(root, "HEAD", config_path)
+    result.drift = config_drift(root, to_sha, config_path)
+    if not _checkout_matches(root, to_sha):
+        return checkout_changed("during startup validation")
     result.ok = True
 
     watched = False
@@ -1429,9 +1487,9 @@ def _apply_update_locked(
     # answering /health and the watchdog calling the update healthy.
     if restart and install.service and install.under_systemd:
         watchdog = None
-        if _runtime.health_url:
+        if health_url:
             watchdog = _Watchdog(
-                health_url=_runtime.health_url, root=root,
+                health_url=health_url, root=root,
                 from_sha=from_ref, to_sha=to_sha, python=install.python,
                 pip=_pip_command(install),
             )

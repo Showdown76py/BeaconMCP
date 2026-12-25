@@ -842,8 +842,8 @@ def test_release_channel_follows_the_newest_version_tag(checkout, upstream, stub
     assert info.release_tag == "v1.10.0"
     assert info.behind == 2
     assert info.can_self_update is True
-    assert f"git merge --ff-only {tagged}" in info.instructions
-    assert all("git merge --ff-only v1.10.0" not in line for line in info.instructions)
+    assert f"git merge --ff-only --no-overwrite-ignore {tagged}" in info.instructions
+    assert all("v1.10.0" not in line for line in info.instructions)
 
     result = updates.apply_update(install=_install(checkout), settings=RELEASE)
     assert result.ok is True
@@ -972,7 +972,7 @@ def test_require_signed_accepts_a_trusted_signed_release(
     _tag(upstream, "v1.0.0", signed=True)
     info = updates.check_for_update(install=_install(checkout), settings=SIGNED_RELEASE)
     assert info.signature_ok is True and info.can_self_update is True
-    assert any("verify-tag" in step and f"&& git merge --ff-only {_head(upstream)}" in step
+    assert any("verify-tag" in step and f"&& git merge --ff-only --no-overwrite-ignore {_head(upstream)}" in step
                for step in info.instructions)
     result = updates.apply_update(install=_install(checkout), settings=SIGNED_RELEASE)
     assert result.ok is True
@@ -1876,7 +1876,7 @@ def test_branch_tracks_the_current_remote_default(checkout, upstream, stub_side_
     info = updates.check_for_update(install=_install(checkout))
     assert info.branch == "stable"
     assert info.latest_sha == _head(upstream) and info.available
-    assert f"git merge --ff-only {info.latest_sha}" in info.instructions
+    assert f"git merge --ff-only --no-overwrite-ignore {info.latest_sha}" in info.instructions
     result = updates.apply_update(install=_install(checkout), expected_sha=info.latest_sha)
     assert result.ok and _head(checkout) == info.latest_sha
 
@@ -1962,3 +1962,130 @@ def test_branch_move_between_advertisement_and_fetch_requires_a_fresh_check(chec
     assert moved and info.error and not info.latest_sha and not info.can_self_update
     again = updates.check_for_update(install=_install(checkout))
     assert again.latest_sha == _head(upstream) and again.can_self_update
+
+
+def _under_systemd(checkout):
+    install = _install(checkout)
+    install.service = "beaconmcp"
+    install.under_systemd = True
+    return install
+
+
+@pytest.mark.parametrize("stage", ["fetch", "merge", "read-head", "install", "startup", "drift"])
+def test_apply_stops_if_the_approved_checkout_changes(checkout, upstream, monkeypatch, stub_side_effects, stage):
+    _advance(upstream, "target")
+    observed = []
+    git = updates._git
+    merged = False
+    marker = checkout / "pyproject.toml"
+
+    def git_step(root, *args, **kwargs):
+        nonlocal merged
+        if stage == "read-head" and merged and args == ("rev-parse", "HEAD"):
+            return 1, "", "unavailable"
+        response = git(root, *args, **kwargs)
+        if args[0] == "merge":
+            merged = True
+            if stage == "merge":
+                _commit(checkout, "manual revision")
+        elif stage == "fetch" and args[0] == "fetch":
+            marker.write_text("manual edit")
+        return response
+
+    def run(cmd, *args, **kwargs):
+        name = "startup" if "check-startup" in cmd else "install"
+        observed.append(name)
+        if name == stage:
+            marker.write_text("manual edit")
+        return 0, "ok"
+
+    def drift(*args):
+        if stage == "drift":
+            marker.write_text("manual edit")
+        return updates.ConfigDrift()
+
+    monkeypatch.setattr(updates, "_git", git_step)
+    monkeypatch.setattr(updates, "_run", run)
+    monkeypatch.setattr(updates, "config_drift", drift)
+    result = updates.apply_update(install=_under_systemd(checkout), expected_sha=_head(upstream))
+    assert not result.ok and result.code == "checkout_changed"
+    assert not result.restart_scheduled and not result.rolled_back
+    if stage in ("fetch", "merge", "read-head"):
+        assert not observed
+    if stage == "install":
+        assert observed == ["install"]
+    if stage == "merge":
+        assert _head(checkout) != _head(upstream)
+    elif stage != "read-head":
+        assert marker.read_text() == "manual edit"
+
+
+def test_update_preserves_ignored_local_state_on_a_name_collision(checkout, upstream, stub_side_effects):
+    (checkout / ".git/info/exclude").write_text("runtime.db\n")
+    state = checkout / "runtime.db"
+    state.write_bytes(b"fixture local state")
+    _advance(upstream, "different file with same name", {"runtime.db": "new tracked file"})
+    before = _head(checkout)
+    result = updates.apply_update(install=_install(checkout), expected_sha=_head(upstream))
+    assert not result.ok and not stub_side_effects[0]
+    assert state.read_bytes() == b"fixture local state" and _head(checkout) == before
+
+
+def test_update_verifies_head_after_rollback_reinstall(checkout, upstream, monkeypatch, stub_side_effects):
+    _advance(upstream, "target")
+    installs = 0
+
+    def run(cmd, *args, **kwargs):
+        nonlocal installs
+        if "check-startup" in cmd:
+            return 1, "invalid config"
+        installs += 1
+        if installs == 2:
+            _commit(checkout, "manual revision during rollback")
+        return 0, "ok"
+
+    monkeypatch.setattr(updates, "_run", run)
+    result = updates.apply_update(install=_under_systemd(checkout), expected_sha=_head(upstream))
+    assert not result.ok and result.code == "checkout_changed"
+    assert not result.rolled_back and not result.restart_scheduled
+    assert "rolled back" not in result.message
+
+
+def test_apply_refuses_to_race_an_active_check(checkout, upstream, stub_side_effects):
+    import threading
+
+    _advance(upstream, "target")
+    ready = threading.Event()
+    release = threading.Event()
+
+    def hold():
+        with updates._check_lock:
+            ready.set()
+            release.wait(10)
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    try:
+        assert ready.wait(5)
+        result = updates.apply_update(install=_install(checkout))
+        assert not result.ok and result.code == "busy"
+        assert not stub_side_effects[0]
+    finally:
+        release.set()
+        thread.join(10)
+    assert updates.apply_update(install=_install(checkout)).ok
+
+
+def test_a_separate_updater_cannot_race_the_same_checkout(checkout, upstream, stub_side_effects):
+    import fcntl
+
+    _advance(upstream, "target")
+    fd = os.open(checkout, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = updates.apply_update(install=_install(checkout))
+        assert not result.ok and result.code == "busy"
+        assert not stub_side_effects[0]
+    finally:
+        os.close(fd)
+    assert updates.apply_update(install=_install(checkout)).ok
