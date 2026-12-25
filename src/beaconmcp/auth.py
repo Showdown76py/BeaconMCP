@@ -301,6 +301,7 @@ class AccessToken:
     # ``authorization_code`` grant only). Lets reuse detection and
     # end-of-session revoke every bearer of the family at once.
     family_id: str | None = None
+    revoked: bool = False
 
 
 @dataclass
@@ -1258,7 +1259,7 @@ class TokenStore:
                     return rt.replay
                 self.revoke_family(rt.family_id)
                 raise RefreshTokenError("reused", family_id=rt.family_id)
-            if now > rt.expires_at or now >= rt.family_expires_at:
+            if now >= rt.expires_at or now >= rt.family_expires_at:
                 # The whole sign-in is over with the family end; a token
                 # that idled past its own TTL only takes itself out.
                 if now >= rt.family_expires_at:
@@ -1345,7 +1346,7 @@ class TokenStore:
             self._cleanup()
             out = [
                 t for t in self._tokens.values()
-                if t.client_id == client_id and t.name is not None
+                if t.client_id == client_id and t.name is not None and not t.revoked
             ]
         out.sort(key=lambda t: t.created_at, reverse=True)
         return out
@@ -1355,7 +1356,7 @@ class TokenStore:
             self._cleanup()
             return sum(
                 1 for t in self._tokens.values()
-                if t.client_id == client_id and t.name is not None
+                if t.client_id == client_id and t.name is not None and not t.revoked
             )
 
     def revoke_named(self, token_prefix: str, client_id: str) -> bool:
@@ -1372,100 +1373,72 @@ class TokenStore:
                 if t.token.startswith(token_prefix)
                 and t.client_id == client_id
                 and t.name is not None
+                and not t.revoked
+                and t.expires_at > time.time()
             ]
             if len(matches) != 1:
                 return False
             return self.revoke(matches[0].token)
 
-    def validate(self, token: str) -> str | None:
-        """Validate a token. Returns client_id if valid, None otherwise."""
+    def validate_for_request(self, token: str) -> str | None:
+        return self.validate(token, allow_grace=False)
+
+    def validate(self, token: str, *, allow_grace: bool = True) -> str | None:
+        """In-flight calls retain their identity briefly for audit attribution."""
         with self._lock:
             access_token = self._tokens.get(token)
             if not access_token:
-                return self._validate_oauth(token)
-            if time.time() > access_token.expires_at:
+                token_hash = _hash_secret(token)
+                access_token = self._oauth_tokens.get(token_hash)
+                if access_token is None:
+                    return None
+                if time.time() >= access_token.expires_at:
+                    self._drop_oauth(token_hash)
+                    return None
+            elif time.time() >= access_token.expires_at:
                 if access_token.name is not None:
                     self._unpersist(token)
                 del self._tokens[token]
                 return None
+            if access_token.revoked and not allow_grace:
+                return None
             return access_token.client_id
 
-    def _validate_oauth(self, token: str) -> str | None:
-        with self._lock:
-            token_hash = _hash_secret(token)
-            at = self._oauth_tokens.get(token_hash)
-            if at is None:
-                return None
-            if time.time() > at.expires_at:
-                self._drop_oauth(token_hash)
-                return None
-            return at.client_id
-
-    # Seconds to keep a revoked token alive so the current MCP response /
-    # SSE stream has time to reach the client before the middleware starts
-    # rejecting follow-up requests.
     REVOKE_GRACE_SECONDS = 8.0
 
     def revoke(self, token: str) -> bool:
-        """Schedule a token for revocation after a short grace period.
-
-        Returns True if the token existed. The token stays technically valid
-        for :attr:`REVOKE_GRACE_SECONDS` seconds so the in-flight HTTP
-        response (and any immediate SSE follow-up that MCP streamable-HTTP
-        needs) can finish; after that the standard expiration check in
-        :meth:`validate` rejects it.
-        """
+        """Reject new requests immediately and let the current response finish."""
         with self._lock:
             access_token = self._tokens.get(token)
             if access_token is None:
-                return self._revoke_oauth(token)
-            deadline = time.time() + self.REVOKE_GRACE_SECONDS
-            if access_token.expires_at > deadline:
-                access_token.expires_at = deadline
-            # Drop from durable storage immediately so a restart inside the grace
-            # window doesn't resurrect a token the user just revoked.
-            if access_token.name is not None:
+                token_hash = _hash_secret(token)
+                access_token = self._oauth_tokens.get(token_hash)
+                if access_token is None:
+                    return False
+                if access_token.family_id is not None:
+                    self.revoke_family(access_token.family_id)
+                    self._oauth_tokens[token_hash] = access_token
+                else:
+                    self._db_write("DELETE FROM oauth_tokens WHERE token_hash = ?", (token_hash,))
+            elif access_token.name is not None:
                 self._unpersist(token)
-            return True
-
-    def _revoke_oauth(self, token: str) -> bool:
-        """OAuth flavour of :meth:`revoke`: same grace window for the bearer,
-        and its refresh family dies right away so the client can't quietly
-        mint a replacement (this is what ``security_end_session`` hits)."""
-        with self._lock:
-            token_hash = _hash_secret(token)
-            at = self._oauth_tokens.get(token_hash)
-            if at is None:
-                return False
-            deadline = time.time() + self.REVOKE_GRACE_SECONDS
-            if at.expires_at > deadline:
-                at.expires_at = deadline
-            # Unpersisted now, like named tokens: a restart inside the grace
-            # window must not resurrect it.
-            self._db_write("DELETE FROM oauth_tokens WHERE token_hash = ?", (token_hash,))
-            if at.family_id is not None:
-                family_id = at.family_id
-                for h in [h for h, rt in self._refresh_tokens.items()
-                          if rt.family_id == family_id]:
-                    del self._refresh_tokens[h]
-                self._db_write(
-                    "DELETE FROM refresh_tokens WHERE family_id = ?", (family_id,),
-                )
+            access_token.revoked = True
+            access_token.expires_at = min(access_token.expires_at, time.time() + self.REVOKE_GRACE_SECONDS)
             return True
 
     def _cleanup(self) -> None:
         with self._lock:
             now = time.time()
-            expired = [t for t, at in self._tokens.items() if now > at.expires_at]
+            expired = [t for t, at in self._tokens.items() if now >= at.expires_at]
             for t in expired:
                 if self._tokens[t].name is not None:
                     self._unpersist(t)
                 del self._tokens[t]
             for h in [h for h, at in self._oauth_tokens.items()
-                      if now > at.expires_at]:
+                      if now >= at.expires_at]:
                 self._drop_oauth(h)
             for h in [h for h, rt in self._refresh_tokens.items()
-                      if now > rt.expires_at]:
+                      if now >= rt.expires_at]:
                 self._drop_refresh(h)
             # Raw pairs held for the retry grace are dropped once it's over.
             for rt in self._refresh_tokens.values():

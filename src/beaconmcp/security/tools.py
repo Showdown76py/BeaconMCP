@@ -4,19 +4,18 @@ from __future__ import annotations
 
 from mcp.server.mcpserver import MCPServer
 
-from ..auth import revoke_current_token
+from ..auth import TokenStore, revoke_current_token
 
 
 def register_security_tools(mcp: MCPServer) -> None:
     @mcp.tool()
     def security_end_session() -> dict:
-        """Invalidate the current bearer token.
+        """Revoke this bearer and any other tokens from the same OAuth sign-in.
 
         Call this as the very last step of a task when the caller has
         finished using the server. After this returns, every subsequent
-        request made with the same bearer token will fail with 401, forcing
-        a fresh OAuth + 2FA round-trip. Use this to shrink the window during
-        which a stolen token could be replayed.
+        request made with the same bearer token will fail with 401.
+        Separate sign-ins and unrelated API tokens are unaffected.
 
         Do not call this in the middle of a multi-step task; the next tool
         call would be rejected.
@@ -28,11 +27,10 @@ def register_security_tools(mcp: MCPServer) -> None:
         if revoke_current_token():
             return {
                 "revoked": True,
-                "grace_s": 8,
+                "grace_s": TokenStore.REVOKE_GRACE_SECONDS,
                 "message": (
-                    "Bearer token scheduled for revocation. It remains valid "
-                    "for ~8s so this response can reach the client; after "
-                    "that the next request will need a fresh OAuth + 2FA."
+                    "Bearer revoked. The current response can finish. "
+                    "Sign in again before sending another request."
                 ),
             }
         return {

@@ -730,3 +730,46 @@ def test_client_revocation_evicts_memory_if_database_locked(tmp_path: Path, capl
     assert reborn.validate(named) is None
     assert reborn.validate(oauth.access_token) is None
     assert reborn.validate(retained) == "retained"
+
+
+def test_end_session_also_ends_other_access_tokens_in_the_family(tmp_path):
+    db = tmp_path / "tokens.db"
+    store = TokenStore(db)
+    original = store.issue_oauth("owner", refresh=True)
+    latest = store.refresh(original.refresh_token, "owner")
+    separate = store.issue_oauth("owner", refresh=True)
+    assert store.revoke(latest.access_token)
+    assert store.validate(original.access_token) is None
+    assert store.validate(latest.access_token) == "owner"
+    assert store.validate(separate.access_token) == "owner"
+    for token in (original.refresh_token, latest.refresh_token):
+        with pytest.raises(RefreshTokenError):
+            store.refresh(token, "owner")
+    restored = TokenStore(db)
+    assert restored.validate(original.access_token) is None
+    assert restored.validate(latest.access_token) is None
+    assert restored.validate(separate.access_token) == "owner"
+
+
+def test_revoke_named_removes_from_list_and_frees_cap():
+    store = TokenStore()
+    named = [store.issue("owner", name=str(index))[0] for index in range(store.NAMED_TOKEN_CAP)]
+    assert store.revoke_named(named[0][:12], "owner")
+    assert store.count_named("owner") == len(named) - 1
+    assert named[0] not in {record.token for record in store.list_named("owner")}
+    assert not store.revoke_named(named[0][:12], "owner")
+    store.issue("owner", name="replacement")
+
+
+def test_exact_expiration_is_not_an_extra_valid_instant(monkeypatch):
+    t0 = 1_800_000_000.0
+    _clock(monkeypatch, t0)
+    store = TokenStore(named_token_ttl=30, refresh_token_ttl=30)
+    named, _ = store.issue("owner", name="named")
+    oauth = store.issue_oauth("owner", refresh=True)
+    _clock(monkeypatch, t0 + 30)
+    assert store.validate(named) is None
+    with pytest.raises(RefreshTokenError):
+        store.refresh(oauth.refresh_token, "owner")
+    _clock(monkeypatch, t0 + store.SESSION_LIFETIME)
+    assert store.validate(oauth.access_token) is None

@@ -1991,7 +1991,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             )
 
         bearer = authorization[7:]
-        client_id = token_store.validate(bearer)
+        client_id = token_store.validate_for_request(bearer)
         # A bearer of a client revoked from the CLI dies with the client:
         # ``exists`` re-reads clients.json when it changed on disk, which
         # also prunes the client's tokens via ``on_clients_removed``.

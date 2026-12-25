@@ -310,11 +310,8 @@ def _bearer_live(deps: DashboardDeps, session: Session) -> bool:
     """
     if not session.bearer_valid():
         return False
-    validator = getattr(deps.token_store, "validate", None)
-    if callable(validator) and session.mcp_bearer:
-        if validator(session.mcp_bearer) is None:
-            return False
-    return True
+    validator = getattr(deps.token_store, "validate_for_request", None) or deps.token_store.validate
+    return validator(session.mcp_bearer) == session.client_id
 
 
 def _source_ip(request: Request, deps: DashboardDeps) -> str:

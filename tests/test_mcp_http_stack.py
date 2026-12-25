@@ -503,3 +503,27 @@ def test_dashboard_disabled_with_dynamic_registration_names_yaml_key(tmp_path, m
     message = capsys.readouterr().err
     assert "features.dashboard.enabled" in message
     assert "BEACONMCP_DASHBOARD_ENABLED" in message
+
+
+async def test_end_session_revokes_the_request_bearer_after_rotation(stack) -> None:
+    from beaconmcp import auth
+
+    app = stack["app"]
+    store = auth._active_token_store
+    original = store.issue_oauth(stack["client_id"], refresh=True)
+    async with app.router.lifespan_context(app), _client(app) as client:
+        headers = await _handshake(client, stack["token"])
+        headers["Authorization"] = f"Bearer {original.access_token}"
+        response = await client.post(
+            "/mcp", headers=headers,
+            json=_rpc("tools/call", 2, {"name": "security_end_session", "arguments": {}}),
+        )
+        result = _body(response)["result"]
+        assert not result["isError"]
+        assert json.loads(result["content"][0]["text"])["revoked"] is True
+        assert store.family_of(original.refresh_token) is None
+        rejected = await client.post("/mcp", headers=headers, json=_rpc("tools/list", 3))
+        assert rejected.status_code == 401
+        headers["Authorization"] = f"Bearer {stack['token']}"
+        retained = await client.post("/mcp", headers=headers, json=_rpc("tools/list", 4))
+        assert retained.status_code == 200

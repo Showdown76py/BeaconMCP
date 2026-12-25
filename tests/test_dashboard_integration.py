@@ -576,3 +576,16 @@ def test_deleted_client_session_is_removed(client, deps):
     assert response.headers["location"] == "/app/login"
     assert deps.session_store.list_for_client("beaconmcp_test") == []
     assert bearer in deps.token_store.revoked
+
+
+def test_dashboard_rejects_another_clients_valid_bearer(client, deps):
+    client.post("/app/login", data=_login_form(_csrf(client)))
+    session = deps.session_store.list_for_client("beaconmcp_test")[0]
+    other_token, ttl = deps.token_store.issue("another-owner")
+    deps.session_store.update_bearer(
+        session.session_id, mcp_bearer=other_token, bearer_ttl_seconds=ttl,
+    )
+    response = client.get("/app/overview")
+    assert response.status_code == 302
+    assert response.headers["location"].startswith("/app/refresh")
+    assert deps.token_store.validate(other_token) == "another-owner"
