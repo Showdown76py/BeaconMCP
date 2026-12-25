@@ -211,3 +211,27 @@ def test_upid_exception_is_limited_to_reading_one_status(method, node, path):
     client._get_connection = MagicMock()
     assert "error" in client.api_call(node, method, path)
     client._get_connection.assert_not_called()
+
+
+def test_task_history_rejects_contradictory_outcomes(tools, client):
+    client.get.return_value = [
+        {"upid": UPID, "status": "OK", "exitstatus": "failed"},
+        {"upid": UPID.replace("100", "101"), "status": "OK", "error": "cannot verify"},
+        {"upid": UPID.replace("100", "102"), "status": "RUNNING", "endtime": 123},
+    ]
+    result = tools["proxmox_get_tasks"]()
+    assert result["total"] == 2
+    contradictory, invalid, stale = result["tasks"]["node-a"]
+    assert contradictory["state"] == stale["state"] == "unknown"
+    assert invalid["error"] and "state" not in invalid
+
+
+def test_task_history_rejects_unknown_nodes_without_requesting_them(tools, client):
+    result = tools["proxmox_get_tasks"]("node-b")
+    assert result["total"] == 0 and result["tasks"]["node-b"][0]["error"]
+    client.get.assert_not_called()
+
+
+def test_stopped_status_with_missing_exit_message_remains_unknown(tools, client):
+    client.get.return_value = {"node": "node-a", "upid": UPID, "status": "stopped"}
+    assert tools["proxmox_task_status"]("node-a", UPID)["state"] == "unknown"

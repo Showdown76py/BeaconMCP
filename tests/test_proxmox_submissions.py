@@ -225,3 +225,44 @@ def test_restore_needs_unambiguous_metadata_for_renamed_archives(client, tools):
     ]
     assert tools["proxmox_backup_restore"]("node-a", 100, archive, force=True)["error"]
     client.post.assert_not_called()
+
+
+@pytest.mark.parametrize(("name", "extra"), ACTIONS)
+def test_authoritative_api_error_is_preserved_and_never_accepted(
+    name, extra, client, tools
+):
+    client.post.return_value = client.delete.return_value = {
+        "error": "permission denied"
+    }
+    result = tools[f"proxmox_{name}"]("node-a", 100, **extra)
+    assert result["error"] == "permission denied" and result["status"] == "error"
+    assert "upid" not in result and result["state"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [{"upid": UPID, "errors": {"node": "invalid"}}, {"upid": UPID, "status": "failed"}],
+)
+def test_upid_never_overrides_failure_markers(reply, client, tools):
+    client.post.return_value = reply
+    result = tools["proxmox_vm_stop"]("node-a", 100)
+    assert result["error"] and result["state"] == "unknown"
+    assert "upid" not in result
+
+
+@pytest.mark.parametrize("vmids", [[], [100, 1], [101, 1000000000]])
+def test_bulk_invalid_request_has_no_side_effects(vmids, client, tools):
+    result = tools["vm_bulk_action"](vmids, "stop")
+    assert result["error"]
+    client.get.assert_not_called()
+    client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("action", ["create", "delete", "rollback"])
+def test_snapshot_preview_is_read_free(action, client, tools):
+    preview = tools[f"proxmox_snapshot_{action}"]("node-a", 100, "snap", dry_run=True)
+    assert preview["status"] == "dry_run"
+    assert "snap" in preview["message"] and "node-a" in preview["message"]
+    client.get.assert_not_called()
+    client.post.assert_not_called()
+    client.delete.assert_not_called()

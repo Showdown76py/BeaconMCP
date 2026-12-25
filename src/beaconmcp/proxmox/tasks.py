@@ -15,6 +15,8 @@ def task_state(status: Any, exitstatus: Any = None) -> str:
         return "running" if exitstatus is None else "unknown"
     if status == "stopped":
         status = exitstatus
+    elif exitstatus is not None and exitstatus != status:
+        return "unknown"
     if not isinstance(status, str) or not status.strip():
         return "unknown"
     if status == "OK":
@@ -44,6 +46,8 @@ def _entry(node: str, data: dict[str, Any]) -> dict[str, Any]:
     }
     row["node"] = node
     row["state"] = task_state(row["status"], row["exitstatus"])
+    if row["state"] == "running" and row["endtime"] is not None:
+        row["state"] = "unknown"
     return row
 
 
@@ -59,6 +63,7 @@ def task_status(client: ProxmoxClient, node: str, upid: str) -> dict[str, Any]:
         return {**unknown, "error": data["error"]}
     if (
         not isinstance(data, dict)
+        or data.get("errors")
         or data.get("upid") != upid
         or data.get("node") != node
     ):
@@ -81,6 +86,8 @@ def task_entries(client: ProxmoxClient, node: str, limit: int) -> list[dict[str,
     for item in data[:limit]:
         if (
             not isinstance(item, dict)
+            or "error" in item
+            or item.get("errors")
             or item.get("node", node) != node
             or not valid_upid(node, item.get("upid"))
         ):
@@ -117,7 +124,16 @@ def submission(node: str, response: Any, **details: Any) -> dict[str, Any]:
             "state": "unknown",
             "error": response["error"],
         }
-    upid = response.get("upid") if isinstance(response, dict) else response
+    if isinstance(response, dict):
+        upid = response.get("upid")
+        if response.get("errors") or response.get("status") not in (
+            None,
+            "pending",
+            "success",
+        ):
+            upid = None
+    else:
+        upid = response
     if not valid_upid(node, upid):
         return {
             **result,

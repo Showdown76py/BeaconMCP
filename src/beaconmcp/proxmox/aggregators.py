@@ -29,7 +29,7 @@ from mcp.server.mcpserver import MCPServer
 from ..config import Config
 from ..utils import filter_fields
 from .client import MAX_PARALLEL, ProxmoxClient, parallel_map
-from .monitoring import guest_inventory, node_status, node_summaries, storage_inventory
+from .monitoring import guest_id, guest_inventory, node_status, node_summaries, storage_inventory
 from .tasks import submission, task_entries
 
 
@@ -257,19 +257,11 @@ def register_aggregator_tools(
         if force and action != "stop":
             return {"error": "force is supported only with stop; restart is graceful."}
 
-        # Hard cap. A typo like `vm_bulk_action(range(1, 10000), "stop")` should
-        # fail loud, not take down a cluster. 50 covers legit bulk ops on any
-        # homelab-scale setup.
-        _MAX_BULK = 50
-        if len(vmids) > _MAX_BULK:
-            return {
-                "error": f"Too many VMIDs ({len(vmids)}); cap is {_MAX_BULK} per call. "
-                "Split into multiple calls.",
-            }
-        # Dedupe while preserving order -- repeated VMIDs are almost always a
-        # caller bug and doing the same stop/start twice is never what they want.
-        seen: set[int] = set()
-        unique_vmids = [v for v in vmids if not (v in seen or seen.add(v))]
+        if len(vmids) > 50:
+            return {"error": f"Too many VMIDs ({len(vmids)}). Submit at most 50 per call."}
+        if not vmids or any(guest_id(value) is None for value in vmids):
+            return {"error": "Provide one or more VMIDs between 100 and 999999999."}
+        unique_vmids = list(dict.fromkeys(vmids))
 
         try:
             locations = _guest_locations(proxmox_client)
