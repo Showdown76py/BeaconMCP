@@ -364,6 +364,8 @@ def panel_call_allowed(name: str, args: Any) -> bool:
     """
     if not isinstance(args, dict) or _server_rule_requires_confirmation(name, args):
         return False
+    if name == "cluster_overview":
+        return set(args) == {"include_storage"} and args["include_storage"] is True
     if name in _PANEL_READ_TOOLS:
         return True
     if name in _PANEL_CALL_EXEMPT:

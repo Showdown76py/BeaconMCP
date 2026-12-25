@@ -651,3 +651,25 @@ def test_panel_policy_is_explicit_and_respects_server_guard():
         assert panel_call_allowed("proxmox_vm_panel", {"node": "lab", "vmid": 1})
     finally:
         confirm.set_active_tools(None)
+
+
+def test_console_snapshot_uses_the_authenticated_relay(client, stub_mcp):
+    csrf = _login(client)
+    args = {"include_storage": True}
+    response = client.post(
+        "/app/api/mcp/call",
+        headers={"X-CSRF-Token": csrf},
+        json={"name": "cluster_overview", "arguments": args},
+    )
+    assert response.status_code == 200
+    assert stub_mcp.calls == [("cluster_overview", args)]
+    assert response.json()["result"]["structuredContent"] == {"ok": True}
+
+
+def test_console_read_does_not_override_operator_policy(monkeypatch):
+    from beaconmcp import confirm
+
+    assert not panel_call_allowed("cluster_overview", {"unknown": True})
+    assert not panel_call_allowed("cluster_overview", {"include_storage": "true"})
+    monkeypatch.setattr(confirm, "_active_tools", frozenset({"cluster_overview"}))
+    assert not panel_call_allowed("cluster_overview", {"include_storage": True})
