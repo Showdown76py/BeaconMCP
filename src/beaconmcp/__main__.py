@@ -746,6 +746,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         sys.exit(1)
     token_store = TokenStore(
         db_path=tokens_db,
+        require_persistence=True,
         named_token_ttl=named_token_ttl,
         refresh_token_ttl=refresh_token_ttl,
     )
@@ -1991,7 +1992,10 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             )
 
         bearer = authorization[7:]
-        client_id = token_store.validate_for_request(bearer)
+        try:
+            client_id = token_store.validate_for_request(bearer)
+        except auth.TokenStoreUnavailable as exc:
+            return await _auth_unavailable(request, exc)
         # A bearer of a client revoked from the CLI dies with the client:
         # ``exists`` re-reads clients.json when it changed on disk, which
         # also prunes the client's tokens via ``on_clients_removed``.
@@ -2264,7 +2268,10 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     )
 
     app = Starlette(
-        exception_handlers={auth.ClientRegistryUnavailable: _auth_unavailable},
+        exception_handlers={
+            auth.ClientRegistryUnavailable: _auth_unavailable,
+            auth.TokenStoreUnavailable: _auth_unavailable,
+        },
         routes=[
             Route("/health", health),
             Route("/metrics", metrics),

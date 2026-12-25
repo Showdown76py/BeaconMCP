@@ -901,6 +901,10 @@ class TokenCapExceeded(Exception):
     """Raised when a client already has the maximum number of named tokens."""
 
 
+class TokenStoreUnavailable(OSError):
+    """The token database could not confirm the requested operation."""
+
+
 class TokenStore:
     """Access token store with expiration and optional persistence.
 
@@ -950,17 +954,16 @@ class TokenStore:
         *,
         named_token_ttl: int | None = None,
         refresh_token_ttl: int | None = None,
+        require_persistence: bool = False,
     ) -> None:
         self._tokens: dict[str, AccessToken] = {}
         # OAuth bearers and refresh tokens, keyed by SHA-256 of the raw token.
         self._oauth_tokens: dict[str, AccessToken] = {}
         self._refresh_tokens: dict[str, RefreshToken] = {}
         self._db: sqlite3.Connection | None = None
-        # Re-entrant: tools now run on worker threads (see server._metric_tool),
-        # so the in-memory dict is touched concurrently. Several methods hold
-        # the lock and then call a helper that re-acquires it (issue ->
-        # _cleanup, revoke_named -> revoke), so a plain Lock would deadlock.
-        # Never held across a blocking call -- all work here is in-memory.
+        self._data_version: int | None = None
+        self._unpruned_clients: set[str] = set()
+        # revoke_named -> revoke and refresh -> revoke_family share a transaction
         self._lock = threading.RLock()
         # Effective named-token lifetime: explicit value wins, else default.
         # ``0`` is a deliberate setting (tokens never expire, revoke-only),
@@ -978,17 +981,21 @@ class TokenStore:
         self.refresh_token_ttl = refresh_token_ttl
         if db_path is not None:
             self._init_db(Path(db_path))
+        if require_persistence and self._db is None:
+            raise TokenStoreUnavailable("token storage unavailable at startup")
 
     # --- persistence -----------------------------------------------------
 
     def _init_db(self, path: Path) -> None:
-        """Open the SQLite store and load any still-valid named tokens."""
+        conn = None
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(path), check_same_thread=False)
-            # Raw bearer tokens live in this file -- owner-only, like
-            # clients.json (sqlite3 creates it with the default umask).
-            os.chmod(path, 0o600)
+            fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            try:
+                os.fchmod(fd, 0o600)
+            finally:
+                os.close(fd)
+            conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS named_tokens ("
                 " token TEXT PRIMARY KEY,"
@@ -1017,46 +1024,87 @@ class TokenStore:
                 " used INTEGER NOT NULL DEFAULT 0,"
                 " family_expires_at REAL)"
             )
-            conn.commit()
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                self._bound_legacy_sessions(conn)
+                now = time.time()
+                for table in ("named_tokens", "oauth_tokens", "refresh_tokens"):
+                    conn.execute(f"DELETE FROM {table} WHERE expires_at <= ?", (now,))
+            self._reload_tokens(conn)
+            conn.execute("PRAGMA busy_timeout = 250")
             self._db = conn
-            now = time.time()
-            self._bound_legacy_sessions(conn)
-            for row in conn.execute(
-                "SELECT token, client_id, name, expires_at, created_at "
-                "FROM named_tokens WHERE expires_at > ?",
-                (now,),
-            ).fetchall():
-                self._tokens[row[0]] = AccessToken(
-                    token=row[0], client_id=row[1], expires_at=row[3],
-                    name=row[2], created_at=row[4],
-                )
-            for row in conn.execute(
-                "SELECT token_hash, client_id, family_id, expires_at, created_at "
-                "FROM oauth_tokens WHERE expires_at > ?",
-                (now,),
-            ).fetchall():
-                self._oauth_tokens[row[0]] = AccessToken(
-                    token=row[0], client_id=row[1], expires_at=row[3],
-                    created_at=row[4], family_id=row[2],
-                )
-            for row in conn.execute(
-                "SELECT token_hash, client_id, family_id, expires_at, created_at, used, "
-                "family_expires_at FROM refresh_tokens WHERE expires_at > ?",
-                (now,),
-            ).fetchall():
-                self._refresh_tokens[row[0]] = RefreshToken(
-                    token_hash=row[0], client_id=row[1], family_id=row[2],
-                    expires_at=row[3], created_at=row[4], family_expires_at=row[6],
-                    used=bool(row[5]),
-                )
-            # Drop rows that expired while the process was down.
-            conn.execute("DELETE FROM named_tokens WHERE expires_at <= ?", (now,))
-            conn.execute("DELETE FROM oauth_tokens WHERE expires_at <= ?", (now,))
-            conn.execute("DELETE FROM refresh_tokens WHERE expires_at <= ?", (now,))
-            conn.commit()
-        except Exception:  # noqa: BLE001 -- persistence must never block startup
+        except (OSError, sqlite3.Error):
+            if conn is not None:
+                conn.close()
             _logger.exception("token persistence disabled (db init failed)")
-            self._db = None
+
+    def _reload_tokens(self, db: sqlite3.Connection) -> None:
+        # data_version changes only on commits from another connection
+        version = db.execute("PRAGMA data_version").fetchone()[0]
+        if version == self._data_version:
+            return
+
+        now = time.time()
+        tokens = {
+            key: token for key, token in self._tokens.items()
+            if token.name is None or token.revoked
+        }
+        oauth = {key: token for key, token in self._oauth_tokens.items() if token.revoked}
+        refresh = {}
+        for key, client, name, expires, created in db.execute(
+            "SELECT token, client_id, name, expires_at, created_at "
+            "FROM named_tokens WHERE expires_at > ?", (now,),
+        ):
+            if client in self._unpruned_clients:
+                continue
+            tokens[key] = AccessToken(key, client, expires, name=name, created_at=created)
+        for key, client, family, expires, created in db.execute(
+            "SELECT token_hash, client_id, family_id, expires_at, created_at "
+            "FROM oauth_tokens WHERE expires_at > ?", (now,),
+        ):
+            if client in self._unpruned_clients:
+                continue
+            oauth[key] = AccessToken(key, client, expires, created_at=created, family_id=family)
+        for key, client, family, expires, created, used, end in db.execute(
+            "SELECT token_hash, client_id, family_id, expires_at, created_at, used, "
+            "family_expires_at FROM refresh_tokens WHERE expires_at > ?", (now,),
+        ):
+            if client in self._unpruned_clients:
+                continue
+            item = RefreshToken(key, client, family, expires, created, end, used=bool(used))
+            old = self._refresh_tokens.get(key)
+            if used and old and old.used and old.family_id == family and old.client_id == client:
+                item.used_at, item.replay = old.used_at, old.replay
+            refresh[key] = item
+
+        self._tokens = tokens
+        self._oauth_tokens = oauth
+        self._refresh_tokens = refresh
+        self._data_version = version
+
+    @contextmanager
+    def _guard(self, *, write: bool = False):
+        with self._lock:
+            db = self._db
+            try:
+                if db is None or db.in_transaction:
+                    yield
+                elif write:
+                    try:
+                        with db:
+                            db.execute("BEGIN IMMEDIATE")
+                            self._reload_tokens(db)
+                            yield
+                    except BaseException:
+                        self._data_version = None
+                        raise
+                else:
+                    self._reload_tokens(db)
+                    yield
+            except sqlite3.Error as exc:
+                # discard any uncommitted changes before the next lookup
+                self._data_version = None
+                raise TokenStoreUnavailable("token storage unavailable") from exc
 
     def _bound_legacy_sessions(self, conn: sqlite3.Connection) -> None:
         """Give rows written before ``family_expires_at`` existed a session end.
@@ -1066,10 +1114,12 @@ class TokenStore:
         kept, so that row is still there), and every access or refresh
         token of the family is capped at that end.
         """
-        try:
+        if "family_expires_at" not in {row[1] for row in conn.execute("PRAGMA table_info(refresh_tokens)")}:
             conn.execute("ALTER TABLE refresh_tokens ADD COLUMN family_expires_at REAL")
-        except sqlite3.OperationalError:
-            pass  # column already there
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_refresh_family_expiry "
+            "ON refresh_tokens(family_id, family_expires_at)"
+        )
         conn.execute(
             "UPDATE refresh_tokens SET family_expires_at = ? + ("
             " SELECT MIN(created_at) FROM refresh_tokens AS first"
@@ -1078,7 +1128,7 @@ class TokenStore:
             (self.SESSION_LIFETIME,),
         )
         conn.execute(
-            "UPDATE refresh_tokens SET expires_at = MIN(expires_at, family_expires_at)"
+            "UPDATE refresh_tokens SET expires_at = family_expires_at WHERE expires_at > family_expires_at"
         )
         conn.execute(
             "UPDATE oauth_tokens SET expires_at = MIN(expires_at, COALESCE("
@@ -1086,43 +1136,21 @@ class TokenStore:
             "  WHERE refresh_tokens.family_id = oauth_tokens.family_id), expires_at))"
             " WHERE family_id IS NOT NULL"
         )
-        conn.commit()
 
     def _persist(self, at: AccessToken) -> None:
-        if self._db is None or at.name is None:
-            return
-        try:
-            with self._lock:
-                self._db.execute(
-                    "INSERT OR REPLACE INTO named_tokens "
-                    "(token, client_id, name, expires_at, created_at) "
-                    "VALUES (?, ?, ?, ?, ?)",
-                    (at.token, at.client_id, at.name, at.expires_at, at.created_at),
-                )
-                self._db.commit()
-        except Exception:  # noqa: BLE001
-            _logger.exception("failed to persist named token")
+        if at.name is not None:
+            self._db_write(
+                "INSERT OR REPLACE INTO named_tokens "
+                "(token, client_id, name, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
+                (at.token, at.client_id, at.name, at.expires_at, at.created_at),
+            )
 
     def _unpersist(self, token: str) -> None:
-        if self._db is None:
-            return
-        try:
-            with self._lock:
-                self._db.execute("DELETE FROM named_tokens WHERE token = ?", (token,))
-                self._db.commit()
-        except Exception:  # noqa: BLE001
-            _logger.exception("failed to delete persisted named token")
+        self._db_write("DELETE FROM named_tokens WHERE token = ?", (token,))
 
     def _db_write(self, sql: str, params: tuple[Any, ...] = ()) -> None:
-        """Run one write statement against the store; never raises."""
-        if self._db is None:
-            return
-        try:
-            with self._lock:
-                self._db.execute(sql, params)
-                self._db.commit()
-        except Exception:  # noqa: BLE001
-            _logger.exception("token store write failed")
+        if self._db is not None:
+            self._db.execute(sql, params)
 
     def _persist_oauth(self, at: AccessToken) -> None:
         self._db_write(
@@ -1150,7 +1178,7 @@ class TokenStore:
         named-token cap. Raises :class:`TokenCapExceeded` if the cap is
         already met.
         """
-        with self._lock:
+        with self._guard(write=name is not None):
             if name is not None:
                 if self.count_named(client_id) >= self.NAMED_TOKEN_CAP:
                     raise TokenCapExceeded(
@@ -1224,7 +1252,7 @@ class TokenStore:
         opening a new rotation family is issued alongside it. The family,
         and every token it will ever mint, ends ``SESSION_LIFETIME`` from now.
         """
-        with self._lock:
+        with self._guard(write=True):
             family_id = secrets.token_hex(16) if refresh else None
             grant = self._mint_oauth(
                 client_id, family_id, time.time() + self.SESSION_LIFETIME,
@@ -1244,6 +1272,9 @@ class TokenStore:
         Raises :class:`RefreshTokenError`.
         """
         with self._lock:
+            if client_id in self._unpruned_clients:
+                raise RefreshTokenError("invalid")
+        with self._guard(write=True):
             now = time.time()
             rt = self._refresh_tokens.get(_hash_secret(refresh_token))
             if rt is None or rt.client_id != client_id:
@@ -1258,30 +1289,29 @@ class TokenStore:
                 ):
                     return rt.replay
                 self.revoke_family(rt.family_id)
-                raise RefreshTokenError("reused", family_id=rt.family_id)
-            if now >= rt.expires_at or now >= rt.family_expires_at:
-                # The whole sign-in is over with the family end; a token
-                # that idled past its own TTL only takes itself out.
+                failure = RefreshTokenError("reused", family_id=rt.family_id)
+            elif now >= rt.expires_at or now >= rt.family_expires_at:
                 if now >= rt.family_expires_at:
                     self.revoke_family(rt.family_id)
                 else:
                     self._drop_refresh(rt.token_hash)
-                raise RefreshTokenError("expired", family_id=rt.family_id)
-            rt.used = True
-            rt.used_at = now
-            # Keep the rotated-out token until the family ends (not its own
-            # idle expiry, shorter with a custom refresh_token_ttl) so a
-            # replay is still recognised as reuse.
-            rt.expires_at = rt.family_expires_at
-            self._persist_refresh(rt)
-            grant = self._mint_oauth(client_id, rt.family_id, rt.family_expires_at)
-            rt.replay = grant
-            self._cleanup()
-            return grant
+                failure = RefreshTokenError("expired", family_id=rt.family_id)
+            else:
+                rt.used = True
+                rt.used_at = now
+                # detect reuse past the idle timeout until the family ends
+                rt.expires_at = rt.family_expires_at
+                self._persist_refresh(rt)
+                grant = self._mint_oauth(client_id, rt.family_id, rt.family_expires_at)
+                rt.replay = grant
+                self._cleanup()
+                return grant
+        # commit the revocation before reporting the rejected refresh
+        raise failure
 
     def family_of(self, refresh_token: str) -> str | None:
         """Family id of a refresh token, for audit attribution."""
-        with self._lock:
+        with self._guard():
             rt = self._refresh_tokens.get(_hash_secret(refresh_token))
             return rt.family_id if rt is not None else None
 
@@ -1295,7 +1325,7 @@ class TokenStore:
 
     def revoke_family(self, family_id: str) -> None:
         """Immediately drop every access and refresh token of a family."""
-        with self._lock:
+        with self._guard(write=True):
             for h in [h for h, rt in self._refresh_tokens.items()
                       if rt.family_id == family_id]:
                 del self._refresh_tokens[h]
@@ -1323,9 +1353,12 @@ class TokenStore:
             if self._db is not None:
                 try:
                     with self._db:
+                        self._db.execute("BEGIN IMMEDIATE")
                         for table in ("named_tokens", "oauth_tokens", "refresh_tokens"):
                             self._db.execute(f"DELETE FROM {table} WHERE client_id = ?", (client_id,))
+                    self._unpruned_clients.discard(client_id)
                 except sqlite3.Error:
+                    self._unpruned_clients.add(client_id)
                     _logger.exception("failed to delete persisted credentials for revoked client")
             return len(hashes) + len(tokens)
 
@@ -1342,7 +1375,7 @@ class TokenStore:
 
     def list_named(self, client_id: str) -> list[AccessToken]:
         """Return named tokens for ``client_id`` (newest first)."""
-        with self._lock:
+        with self._guard():
             self._cleanup()
             out = [
                 t for t in self._tokens.values()
@@ -1352,7 +1385,7 @@ class TokenStore:
         return out
 
     def count_named(self, client_id: str) -> int:
-        with self._lock:
+        with self._guard():
             self._cleanup()
             return sum(
                 1 for t in self._tokens.values()
@@ -1367,7 +1400,7 @@ class TokenStore:
         """
         if len(token_prefix) < 6:
             return False
-        with self._lock:
+        with self._guard(write=True):
             matches = [
                 t for t in self._tokens.values()
                 if t.token.startswith(token_prefix)
@@ -1385,7 +1418,7 @@ class TokenStore:
 
     def validate(self, token: str, *, allow_grace: bool = True) -> str | None:
         """In-flight calls retain their identity briefly for audit attribution."""
-        with self._lock:
+        with self._guard():
             access_token = self._tokens.get(token)
             if not access_token:
                 token_hash = _hash_secret(token)
@@ -1408,7 +1441,7 @@ class TokenStore:
 
     def revoke(self, token: str) -> bool:
         """Reject new requests immediately and let the current response finish."""
-        with self._lock:
+        with self._guard():
             access_token = self._tokens.get(token)
             if access_token is None:
                 token_hash = _hash_secret(token)
