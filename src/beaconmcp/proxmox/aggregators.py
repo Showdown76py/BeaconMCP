@@ -30,7 +30,7 @@ from ..config import Config
 from ..utils import filter_fields
 from .client import MAX_PARALLEL, ProxmoxClient, parallel_map
 from .monitoring import guest_inventory, node_status, node_summaries, storage_inventory
-from .tasks import task_entries
+from .tasks import submission, task_entries
 
 
 def _collect_node_summaries(client: ProxmoxClient) -> list[dict[str, Any]]:
@@ -240,7 +240,9 @@ def register_aggregator_tools(
         """Run ``start``/``stop``/``restart`` on many VMs/CTs in parallel.
 
         Locates each VMID across all configured nodes, fires the action, and
-        collects per-VM UPIDs (or errors). Without a complete inventory it cannot
+        collects per-VM UPIDs (or errors). The ok count measures submissions.
+        Check each UPID with proxmox_task_status for the final outcome.
+        Without a complete inventory it cannot
         distinguish a unique guest from another guest with the same ID on an
         independent Proxmox installation. If a node is unreachable, verify the
         intended target and use an explicit node with a single-guest tool.
@@ -285,14 +287,7 @@ def register_aggregator_tools(
             verb = {"start": "start", "stop": "stop" if force else "shutdown", "restart": "reboot"}[action]
             endpoint = f"nodes/{n}/{vm_type}/{vmid}/status/{verb}"
             resp = proxmox_client.post(n, endpoint)
-            if isinstance(resp, dict) and "error" in resp:
-                return {"vmid": vmid, "node": n, "error": resp["error"]}
-            upid = resp if isinstance(resp, str) else (
-                resp.get("upid") if isinstance(resp, dict) else None
-            )
-            if not upid:
-                return {"vmid": vmid, "node": n, "error": "Operation submission not confirmed."}
-            return {"vmid": vmid, "node": n, "type": vm_type, "upid": upid}
+            return submission(n, resp, vmid=vmid, type=vm_type)
 
         results = parallel_map(_one, unique_vmids)
         ok = sum(1 for r in results if "upid" in r)

@@ -21,10 +21,10 @@ def _clone_tool(vm_type="qemu"):
     def get(node, path, **kw):
         if f"/{vm_type}/" in path and path.endswith("status/current"):
             return {"status": "stopped"}
-        return {"error": "nope"}
+        return {"error": "Configuration file does not exist"}
 
     client.get.side_effect = get
-    client.post.return_value = "UPID:pve1:1:clone"
+    client.post.return_value = "UPID:pve1:00001234:00000001:640B77FA:qmclone:100:ops@pve:"
     register_vm_tools(mcp, client)
     return tools["proxmox_vm_clone"], client
 
@@ -33,7 +33,8 @@ def test_clone_defaults_send_only_newid_and_name():
     tool, client = _clone_tool("qemu")
     res = tool("pve1", 100, 200, "copy")
     client.post.assert_called_once_with("pve1", "nodes/pve1/qemu/100/clone", newid=200, name="copy")
-    assert res["upid"] == "UPID:pve1:1:clone"
+    assert res["state"] == "pending"
+    assert res["upid"] == "UPID:pve1:00001234:00000001:640B77FA:qmclone:100:ops@pve:"
 
 
 def test_clone_defaults_lxc_unchanged():

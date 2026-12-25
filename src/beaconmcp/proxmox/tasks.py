@@ -106,3 +106,26 @@ def list_tasks(
     by_node = dict(parallel_map(collect, nodes))
     total = sum("error" not in row for rows in by_node.values() for row in rows)
     return {"tasks": by_node, "total": total}
+
+
+def submission(node: str, response: Any, **details: Any) -> dict[str, Any]:
+    result = {"node": node, **details}
+    if isinstance(response, dict) and "error" in response:
+        return {
+            **result,
+            "status": "error",
+            "state": "unknown",
+            "error": response["error"],
+        }
+    upid = response.get("upid") if isinstance(response, dict) else response
+    if not valid_upid(node, upid):
+        return {
+            **result,
+            "status": "error",
+            "state": "unknown",
+            "error": "No matching task UPID. Check proxmox_get_tasks before repeating this operation.",
+        }
+    if result.get("status") == "success":
+        # backup tools historically report submission success in status
+        result["message"] = "Task submitted. Check proxmox_task_status for the outcome."
+    return {**result, "state": "pending", "upid": upid}

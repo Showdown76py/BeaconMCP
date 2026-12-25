@@ -5,64 +5,46 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
+from ..audit import _redact
 from ..confirm import _falsy
 from ..utils import filter_fields
-from .client import ProxmoxClient
+from .client import ProxmoxClient, valid_segment
+from .monitoring import guest_id, guest_status, metric
+from .tasks import submission
 
 
-def _detect_vm_type(client: ProxmoxClient, node: str, vmid: int) -> str | None:
-    """Detect whether a VMID is a QEMU VM or LXC container."""
-    for vm_type in ("qemu", "lxc"):
-        data = client.get(node, f"nodes/{node}/{vm_type}/{vmid}/status/current")
-        if isinstance(data, dict) and "error" in data:
-            continue
-        if isinstance(data, dict) and data.get("status"):
-            return vm_type
-    return None
+_RESERVED_OPTIONS = {"node", "vmid", "node_name", "path", "method", "self"}
 
 
 def _detect_backup_type(client: ProxmoxClient, node: str, archive: str) -> str | None:
-    """Return 'qemu' or 'lxc' for a backup volid, or None if undeterminable.
-
-    Tries cheap string heuristics first (vzdump filenames + Proxmox Backup
-    Server's ``vm/<id>`` / ``ct/<id>`` namespaces), then falls back to a
-    storage-content lookup that reads the archive's ``subtype`` -- robust
-    against renamed or non-standard archive names.
-    """
-    a = archive.lower()
-    if "vzdump-qemu-" in a or "backup/vm-" in a:
-        return "qemu"
-    if "vzdump-lxc-" in a or "backup/ct-" in a:
-        return "lxc"
-    # PBS namespaces: the guest-type segment is always followed by the
-    # numeric VMID (``backup/vm/100/...``, ``backup/ns/<ns>/ct/200/...``).
-    # Anchoring on the id avoids misreading a *namespace* named "vm"/"ct".
-    m = re.search(r"(?:^|/)(vm|ct)/\d+(?:/|$)", a)
-    if m:
-        return "qemu" if m.group(1) == "vm" else "lxc"
-
-    # Fallback: look the volid up in its source storage's content listing and
-    # read the type Proxmox itself reports.
-    src_storage = archive.split(":", 1)[0] if ":" in archive else ""
-    if not src_storage:
+    storage, sep, path = archive.partition(":")
+    if not sep or not valid_segment(storage) or any(
+        part in ("", ".", "..") for part in path.split("/")
+    ):
         return None
-    content = client.get(
-        node, f"nodes/{node}/storage/{src_storage}/content", content="backup",
-    )
+
+    # storage and namespace names may themselves contain vm or ct
+    name = path.rsplit("/", 1)[-1].lower()
+    if name.startswith("vzdump-qemu-") or path.startswith("backup/vm-"):
+        return "qemu"
+    if name.startswith("vzdump-lxc-") or path.startswith("backup/ct-"):
+        return "lxc"
+    match = re.search(r"(?:^|/)(vm|ct)/[0-9]+(?:/[^/]+)?$", path)
+    if match:
+        return "qemu" if match[1] == "vm" else "lxc"
+
+    content = client.get(node, f"nodes/{node}/storage/{storage}/content", content="backup")
     if not isinstance(content, list):
         return None
-    for item in content:
-        if not isinstance(item, dict) or item.get("volid") != archive:
-            continue
-        subtype = (item.get("subtype") or item.get("vmtype") or "").lower()
-        if subtype in ("qemu", "lxc"):
-            return subtype
-        fmt = (item.get("format") or "").lower()
-        if "vma" in fmt or "qemu" in fmt:
-            return "qemu"
-        if "tar" in fmt or "lxc" in fmt:
-            return "lxc"
-    return None
+    matches = [item for item in content if isinstance(item, dict) and item.get("volid") == archive]
+    if len(matches) != 1:
+        return None
+    item = matches[0]
+    subtype = str(item.get("subtype") or item.get("vmtype") or "").lower()
+    if subtype in ("qemu", "lxc"):
+        return subtype
+    fmt = str(item.get("format") or "").lower().split(".", 1)[0]
+    return {"vma": "qemu", "qemu": "qemu", "tar": "lxc", "lxc": "lxc"}.get(fmt)
 
 
 def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
@@ -74,16 +56,15 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
 
         Use when a VM/CT needs to be powered on.
         Provide the node name and VMID. Auto-detects VM vs container.
-        Returns the task UPID on success for tracking the operation.
+        The returned UPID means the task was submitted. Check proxmox_task_status for completion.
         """
-        vm_type = _detect_vm_type(client, node, vmid)
-        if not vm_type:
-            return {"error": f"VM/CT {vmid} not found on node '{node}'. Check VMID and node name."}
+        guest = guest_status(client, node, vmid)
+        if "error" in guest:
+            return guest
+        vm_type = guest["type"]
 
         result = client.post(node, f"nodes/{node}/{vm_type}/{vmid}/status/start")
-        if isinstance(result, dict) and "error" in result:
-            return result
-        return {"vmid": vmid, "node": node, "action": "start", "upid": result}
+        return submission(node, result, vmid=vmid, action="start")
 
     @mcp.tool()
     def proxmox_vm_stop(node: str, vmid: int, force: bool = False) -> dict[str, Any]:
@@ -93,33 +74,30 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         (equivalent to pulling the power cord -- use only when a clean shutdown fails).
         Default is a clean ACPI shutdown for VMs or clean stop for containers.
         """
-        vm_type = _detect_vm_type(client, node, vmid)
-        if not vm_type:
-            return {"error": f"VM/CT {vmid} not found on node '{node}'. Check VMID and node name."}
+        guest = guest_status(client, node, vmid)
+        if "error" in guest:
+            return guest
+        vm_type = guest["type"]
 
         endpoint = "stop" if force else "shutdown"
         result = client.post(node, f"nodes/{node}/{vm_type}/{vmid}/status/{endpoint}")
-        if isinstance(result, dict) and "error" in result:
-            return result
-        return {"vmid": vmid, "node": node, "action": endpoint, "force": force, "upid": result}
+        return submission(node, result, vmid=vmid, action=endpoint, force=force)
 
     @mcp.tool()
     def proxmox_vm_restart(node: str, vmid: int) -> dict[str, Any]:
         """Restart a running VM or container (clean reboot).
 
-        Use when a VM/CT needs to be rebooted. Sends an ACPI reboot signal for VMs
-        or a clean restart for containers. If the VM is unresponsive, stop it with force=true first,
-        then start it again.
+        Sends an ACPI reboot signal for VMs or a clean restart for containers.
+        Check proxmox_task_status before considering a separate recovery action.
         """
-        vm_type = _detect_vm_type(client, node, vmid)
-        if not vm_type:
-            return {"error": f"VM/CT {vmid} not found on node '{node}'. Check VMID and node name."}
+        guest = guest_status(client, node, vmid)
+        if "error" in guest:
+            return guest
+        vm_type = guest["type"]
 
-        # Both QEMU and LXC use /status/reboot (PVE 7+). LXC does not expose /status/restart.
+        # lxc also uses reboot on pve 7+
         result = client.post(node, f"nodes/{node}/{vm_type}/{vmid}/status/reboot")
-        if isinstance(result, dict) and "error" in result:
-            return result
-        return {"vmid": vmid, "node": node, "action": "restart", "upid": result}
+        return submission(node, result, vmid=vmid, action="restart")
 
     @mcp.tool()
     def proxmox_vm_create(node: str, vmid: int, vm_type: str = "qemu", config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -133,17 +111,16 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         if vm_type not in ("qemu", "lxc"):
             return {"error": f"Invalid vm_type '{vm_type}'. Use 'qemu' for VMs or 'lxc' for containers."}
 
+        if guest_id(vmid) is None:
+            return {"error": "Use a Proxmox VMID between 100 and 999999999."}
         create_params = dict(config or {})
-        # Without the key, PVE 9 creates the container unprivileged but PVE 8
-        # creates it privileged. Ask for unprivileged on both; an explicit
-        # ``unprivileged: 0`` goes through the confirmation gate instead. A
-        # restore keeps the backup's own value, as PVE does.
-        if vm_type == "lxc" and "unprivileged" not in create_params and _falsy(create_params.get("restore")):
+        if _RESERVED_OPTIONS.intersection(create_params):
+            return {"error": "Set node and VMID outside the guest configuration."}
+        # pve 8 defaults to privileged and proxmoxer omits nulls
+        if vm_type == "lxc" and create_params.get("unprivileged") is None and _falsy(create_params.get("restore")):
             create_params["unprivileged"] = 1
         result = client.post(node, f"nodes/{node}/{vm_type}", vmid=vmid, **create_params)
-        if isinstance(result, dict) and "error" in result:
-            return result
-        return {"vmid": vmid, "node": node, "type": vm_type, "action": "create", "upid": result}
+        return submission(node, result, vmid=vmid, type=vm_type, action="create")
 
     @mcp.tool()
     def proxmox_vm_clone(
@@ -163,14 +140,19 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         - full: True for a full (independent) copy, False for a linked clone. Left
           unset, Proxmox decides (linked for a template, full otherwise).
         - storage: target storage for the cloned disks. Only meaningful for a full
-          clone; combined with a linked clone Proxmox rejects or ignores it.
+          clone. Do not combine with full=false.
         - target: node that will hold the clone (defaults to the source node).
           A cross-node clone needs the source disks on shared storage, or a full clone.
         """
-        vm_type = _detect_vm_type(client, node, vmid)
-        if not vm_type:
-            return {"error": f"VM/CT {vmid} not found on node '{node}'. Check VMID and node name."}
+        guest = guest_status(client, node, vmid)
+        if "error" in guest:
+            return guest
+        vm_type = guest["type"]
 
+        if guest_id(newid) is None or newid == vmid:
+            return {"error": "Choose a new VMID between 100 and 999999999."}
+        if full is False and storage:
+            return {"error": "Storage cannot be selected for a linked clone."}
         kwargs: dict[str, Any] = {"newid": newid}
         if name:
             # PVE uses `name` for QEMU VMs and `hostname` for LXC containers.
@@ -183,39 +165,30 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
             kwargs["target"] = target
 
         result = client.post(node, f"nodes/{node}/{vm_type}/{vmid}/clone", **kwargs)
-        if isinstance(result, dict) and "error" in result:
-            return result
-        return {
-            "src_vmid": vmid,
-            "new_vmid": newid,
-            "name": name,
-            "node": node,
-            "action": "clone",
-            "upid": result,
-        }
+        return submission(node, result, src_vmid=vmid, new_vmid=newid, name=name, action="clone")
 
     @mcp.tool()
     def proxmox_vm_migrate(node: str, vmid: int, target_node: str) -> dict[str, Any]:
         """Migrate a VM or container to another Proxmox node.
 
         Use to move a VM/CT from one node to another (e.g., for maintenance or load balancing).
-        The VM can be running (live migration) or stopped.
+        Running QEMU guests use live migration. Stop containers first.
         Provide the current node, VMID, and the target node name.
         """
-        vm_type = _detect_vm_type(client, node, vmid)
-        if not vm_type:
-            return {"error": f"VM/CT {vmid} not found on node '{node}'. Check VMID and node name."}
+        guest = guest_status(client, node, vmid)
+        if "error" in guest:
+            return guest
+        vm_type = guest["type"]
 
-        result = client.post(node, f"nodes/{node}/{vm_type}/{vmid}/migrate", target=target_node)
-        if isinstance(result, dict) and "error" in result:
-            return result
-        return {
-            "vmid": vmid,
-            "src_node": node,
-            "dst_node": target_node,
-            "action": "migrate",
-            "upid": result,
-        }
+        if not valid_segment(target_node) or target_node == node:
+            return {"error": "Choose another node in the same cluster."}
+        params: dict[str, Any] = {"target": target_node}
+        if guest["status"] == "running" and vm_type == "qemu":
+            params["online"] = 1
+        elif guest["status"] != "stopped":
+            return {"error": "Stop the guest first. Live migration requires a running QEMU VM."}
+        result = client.post(node, f"nodes/{node}/{vm_type}/{vmid}/migrate", **params)
+        return submission(node, result, vmid=vmid, src_node=node, dst_node=target_node, action="migrate")
 
     @mcp.tool()
     def proxmox_vm_config(
@@ -226,32 +199,41 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
     ) -> dict[str, Any]:
         """Read or modify the configuration of a VM or container.
 
-        Without 'updates': returns the full current configuration.
+        Without 'updates': returns current settings with credential fields masked.
         With 'updates': applies the provided config changes (e.g., {"memory": 4096, "cores": 4}).
         Use to inspect or change VM settings like memory, CPU cores, network, disks, etc.
         Pass ``fields=[...]`` (read-only mode) to trim the returned ``config``
         blob -- helpful because full VM configs can be large (dozens of
         disk/net/hostpci keys). Ignored when ``updates`` is given.
         """
-        vm_type = _detect_vm_type(client, node, vmid)
-        if not vm_type:
-            return {"error": f"VM/CT {vmid} not found on node '{node}'. Check VMID and node name."}
+        guest = guest_status(client, node, vmid)
+        if "error" in guest:
+            return guest
+        vm_type = guest["type"]
 
         if updates is None:
             data = client.get(node, f"nodes/{node}/{vm_type}/{vmid}/config")
             if isinstance(data, dict) and "error" in data:
                 return data
+            if not isinstance(data, dict):
+                return {"error": "Invalid guest configuration."}
             return {
                 "vmid": vmid,
                 "node": node,
                 "type": vm_type,
-                "config": filter_fields(data, fields),
+                "config": _redact(filter_fields(data, fields)),
             }
 
+        if _RESERVED_OPTIONS.intersection(updates):
+            return {"error": "Set node and VMID outside the guest configuration."}
+        if not updates or any(value is None for value in updates.values()):
+            return {"error": "Supply non-null settings. Use delete to remove options."}
         result = client.put(node, f"nodes/{node}/{vm_type}/{vmid}/config", **updates)
         if isinstance(result, dict) and "error" in result:
             return result
-        return {"vmid": vmid, "node": node, "action": "config_update", "applied": updates}
+        if result is not None:
+            return {"error": "Unexpected configuration response. Read back the settings before retrying."}
+        return {"vmid": vmid, "node": node, "action": "config_update", "applied": _redact(updates)}
 
     @mcp.tool()
     def proxmox_snapshot_list(node: str, vmid: int) -> dict[str, Any]:
@@ -259,14 +241,17 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
 
         Returns the snapshot hierarchy including names, descriptions, and creation times.
         """
-        vm_type = _detect_vm_type(client, node, vmid)
-        if not vm_type:
-            return {"error": f"VM/CT {vmid} not found on node '{node}'. Check VMID and node name."}
+        guest = guest_status(client, node, vmid)
+        if "error" in guest:
+            return guest
+        vm_type = guest["type"]
 
         result = client.get(node, f"nodes/{node}/{vm_type}/{vmid}/snapshot")
         if isinstance(result, dict) and "error" in result:
             return result
 
+        if not isinstance(result, list) or not all(isinstance(item, dict) for item in result):
+            return {"error": "Invalid snapshot list."}
         return {"vmid": vmid, "node": node, "snapshots": result}
 
     @mcp.tool()
@@ -283,12 +268,15 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         Use this before risky operations (OS upgrades, risky commands) to establish a safe checkpoint.
         Set vmstate=true to capture RAM (slower, only for running QEMU VMs).
         """
+        if not valid_segment(snapname):
+            return {"error": "Invalid snapshot name."}
         if dry_run:
             return {"status": "dry_run", "message": f"Would create snapshot {snapname!r} for VM/CT {vmid} on {node}."}
 
-        vm_type = _detect_vm_type(client, node, vmid)
-        if not vm_type:
-            return {"error": f"VM/CT {vmid} not found on node '{node}'. Check VMID and node name."}
+        guest = guest_status(client, node, vmid)
+        if "error" in guest:
+            return guest
+        vm_type = guest["type"]
 
         params = {"snapname": snapname}
         if description:
@@ -297,17 +285,13 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
             if vm_type == "lxc":
                 return {"error": "vmstate=True is only supported for QEMU VMs, not LXC containers."}
 
-            status_data = client.get(node, f"nodes/{node}/{vm_type}/{vmid}/status/current")
-            is_running = isinstance(status_data, dict) and status_data.get("status") == "running"
-            if not is_running:
+            if guest["status"] != "running":
                 return {"error": "vmstate=True requires the VM to be running to capture RAM."}
 
             params["vmstate"] = 1
 
         result = client.post(node, f"nodes/{node}/{vm_type}/{vmid}/snapshot", **params)
-        if isinstance(result, dict) and "error" in result:
-            return result
-        return {"vmid": vmid, "node": node, "action": "snapshot_create", "snapname": snapname, "upid": result}
+        return submission(node, result, vmid=vmid, action="snapshot_create", snapname=snapname)
 
     @mcp.tool()
     def proxmox_snapshot_rollback(node: str, vmid: int, snapname: str, dry_run: bool = False) -> dict[str, Any]:
@@ -316,17 +300,18 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         Restores the guest to the exact state of the named snapshot.
         Use proxmox_snapshot_list to find the correct snapname.
         """
+        if not valid_segment(snapname):
+            return {"error": "Invalid snapshot name."}
         if dry_run:
             return {"status": "dry_run", "message": f"Would roll back VM/CT {vmid} on {node} to snapshot {snapname!r}."}
 
-        vm_type = _detect_vm_type(client, node, vmid)
-        if not vm_type:
-            return {"error": f"VM/CT {vmid} not found on node '{node}'. Check VMID and node name."}
+        guest = guest_status(client, node, vmid)
+        if "error" in guest:
+            return guest
+        vm_type = guest["type"]
 
         result = client.post(node, f"nodes/{node}/{vm_type}/{vmid}/snapshot/{snapname}/rollback")
-        if isinstance(result, dict) and "error" in result:
-            return result
-        return {"vmid": vmid, "node": node, "action": "snapshot_rollback", "snapname": snapname, "upid": result}
+        return submission(node, result, vmid=vmid, action="snapshot_rollback", snapname=snapname)
 
     @mcp.tool()
     def proxmox_snapshot_delete(node: str, vmid: int, snapname: str, dry_run: bool = False) -> dict[str, Any]:
@@ -334,17 +319,18 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
 
         Removes the snapshot from the storage backing the VM.
         """
+        if not valid_segment(snapname):
+            return {"error": "Invalid snapshot name."}
         if dry_run:
             return {"status": "dry_run", "message": f"Would delete snapshot {snapname!r} from VM/CT {vmid} on {node}."}
 
-        vm_type = _detect_vm_type(client, node, vmid)
-        if not vm_type:
-            return {"error": f"VM/CT {vmid} not found on node '{node}'. Check VMID and node name."}
+        guest = guest_status(client, node, vmid)
+        if "error" in guest:
+            return guest
+        vm_type = guest["type"]
 
         result = client.delete(node, f"nodes/{node}/{vm_type}/{vmid}/snapshot/{snapname}")
-        if isinstance(result, dict) and "error" in result:
-            return result
-        return {"vmid": vmid, "node": node, "action": "snapshot_delete", "snapname": snapname, "upid": result}
+        return submission(node, result, vmid=vmid, action="snapshot_delete", snapname=snapname)
 
     @mcp.tool()
     def proxmox_backup_create(node: str, vmid: int, storage: str, mode: str = "snapshot", compress: str = "zstd", notes: str = "") -> dict[str, Any]:
@@ -352,7 +338,7 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
 
         Args:
             storage: The storage pool where the backup will be saved (e.g. 'local', 'pbs', 'nfs').
-            mode: 'stop', 'suspend', or 'snapshot' (default is 'snapshot' for zero downtime).
+            mode: 'stop', 'suspend', or 'snapshot' (default). Availability depends on storage.
             compress: Compression algorithm ('zstd', 'lzo', 'gzip', or '0' for none).
             notes: Optional backup notes template (Proxmox variables such as {{guestname}}
                    are expanded). Pass literal newlines and backslashes; BeaconMCP escapes
@@ -365,9 +351,9 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
             if len(notes_template) > 1024:
                 return {"status": "error", "error": "Backup notes template exceeds 1024 characters after escaping."}
 
-        vm_type = _detect_vm_type(client, node, vmid)
-        if not vm_type:
-            return {"error": f"VM/CT {vmid} not found on node '{node}'. Check VMID and node name."}
+        guest = guest_status(client, node, vmid)
+        if "error" in guest:
+            return guest
 
         params = {
             "vmid": vmid,
@@ -379,9 +365,7 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
             params["notes-template"] = notes_template
 
         result = client.post(node, f"nodes/{node}/vzdump", **params)
-        if isinstance(result, dict) and "error" in result:
-            return {"status": "error", "error": result["error"]}
-        return {"status": "success", "vmid": vmid, "node": node, "action": "backup_create", "storage": storage, "upid": result}
+        return submission(node, result, status="success", vmid=vmid, action="backup_create", storage=storage)
 
     @mcp.tool()
     def proxmox_backup_list(node: str, storage: str, vmid: int | None = None) -> dict[str, Any]:
@@ -391,6 +375,8 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
             storage: The storage pool to query (e.g. 'local', 'pbs', 'nfs').
             vmid: Filter backups by a specific VM/CT.
         """
+        if not valid_segment(storage):
+            return {"error": "Invalid storage identifier."}
         params = {"content": "backup"}
         if vmid is not None:
             params["vmid"] = vmid
@@ -399,8 +385,10 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         if isinstance(data, dict) and "error" in data:
             return data
 
-        if not isinstance(data, list):
-            return {"backups": []}
+        if not isinstance(data, list) or any(
+            not isinstance(row, dict) or not row.get("volid") for row in data
+        ):
+            return {"error": "Invalid backup inventory."}
 
         backups = []
         for backup in data:
@@ -408,7 +396,7 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
                 "volid": backup.get("volid"),
                 "vmid": backup.get("vmid"),
                 "format": backup.get("format"),
-                "size_gb": round(backup.get("size", 0) / 1073741824, 2),
+                "size_gb": metric(backup.get("size"), 1024**3, 2),
                 "ctime": backup.get("ctime"),
                 "notes": backup.get("notes", ""),
             })
@@ -425,6 +413,8 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
             force: If True, overwrites an existing VM/CT if it already exists.
             storage: Target storage for the restored disks (default 'local-lvm').
         """
+        if guest_id(vmid) is None:
+            return {"status": "error", "error": "Use a Proxmox VMID between 100 and 999999999."}
         guest_type = _detect_backup_type(client, node, archive)
         if guest_type is None:
             return {
@@ -448,6 +438,4 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
             params["archive"] = archive
 
         result = client.post(node, endpoint, **params)
-        if isinstance(result, dict) and "error" in result:
-            return {"status": "error", "error": result["error"]}
-        return {"status": "success", "vmid": vmid, "node": node, "action": "backup_restore", "archive": archive, "upid": result}
+        return submission(node, result, status="success", vmid=vmid, action="backup_restore", archive=archive)

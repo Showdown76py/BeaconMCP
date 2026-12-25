@@ -1,0 +1,227 @@
+"""Lifecycle tools submit work once and report verifiable task handles."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from beaconmcp.proxmox.aggregators import register_aggregator_tools
+from beaconmcp.proxmox.vms import register_vm_tools
+
+UPID = "UPID:node-a:00001234:00000001:640B77FA:qmstart:100:ops@pve!api:"
+ACTIONS = [
+    ("vm_start", {}),
+    ("vm_stop", {}),
+    ("vm_restart", {}),
+    ("vm_create", {}),
+    ("vm_clone", {"newid": 101}),
+    ("vm_migrate", {"target_node": "node-b"}),
+    ("snapshot_create", {"snapname": "snap"}),
+    ("snapshot_delete", {"snapname": "snap"}),
+    ("snapshot_rollback", {"snapname": "snap"}),
+    ("backup_create", {"storage": "local"}),
+    ("backup_restore", {"archive": "local:backup/vzdump-qemu-100-example.vma.zst"}),
+]
+
+
+@pytest.fixture
+def client():
+    api = MagicMock(configured_nodes=["node-a"])
+    api.get.return_value = {"status": "running", "vmid": 100}
+    api.post.return_value = api.delete.return_value = UPID
+    api.put.return_value = None
+    return api
+
+
+@pytest.fixture
+def tools(client):
+    tools = {}
+    mcp = SimpleNamespace(tool=lambda: lambda fn: tools.setdefault(fn.__name__, fn))
+    register_vm_tools(mcp, client)
+    register_aggregator_tools(mcp, client, None)
+    return tools
+
+
+@pytest.mark.parametrize(("name", "extra"), ACTIONS)
+def test_successful_submission_is_not_completion(name, extra, client, tools):
+    result = tools[f"proxmox_{name}"]("node-a", 100, **extra)
+    assert result["state"] == "pending" and result["upid"] == UPID
+    assert result["node"] == "node-a"
+    assert client.post.call_count + client.delete.call_count == 1
+
+
+@pytest.mark.parametrize(("name", "extra"), ACTIONS)
+def test_missing_upid_in_positive_response_never_confirms_submission(
+    name, extra, client, tools
+):
+    client.post.return_value = client.delete.return_value = None
+    result = tools[f"proxmox_{name}"]("node-a", 100, **extra)
+    assert result["error"] and result["state"] == "unknown"
+    assert result.get("status") != "success" and "upid" not in result
+    assert "proxmox_get_tasks" in result["error"]
+    assert client.post.call_count + client.delete.call_count == 1
+
+
+@pytest.mark.parametrize(
+    "reply", ["OK", "UPID:bad", UPID.replace("node-a", "node-b"), {}, [], {"upid": []}]
+)
+def test_unusable_handles_cannot_count_as_successful_requests(client, tools, reply):
+    client.post.return_value = reply
+    result = tools["proxmox_vm_stop"]("node-a", 100)
+    assert result["state"] == "unknown" and result["error"]
+    client.post.assert_called_once()
+
+
+def test_bulk_results_distinguish_accepted_and_unconfirmed_submissions(client, tools):
+    client.get.side_effect = lambda n, path: (
+        [{"vmid": 100}, {"vmid": 200}] if path.endswith("/qemu") else []
+    )
+    client.post.side_effect = lambda n, path: (
+        {"upid": UPID} if "/100/" in path else "OK"
+    )
+    result = tools["vm_bulk_action"]([100, 200, 200, 300], "stop")
+    assert result["ok"] == 1 and result["total"] == 3
+    assert result["results"][0]["state"] == "pending"
+    assert result["results"][1]["state"] == "unknown"
+    assert result["results"][2]["error"]
+    assert client.post.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "bad_response",
+    [{"error": "connection failed"}, {"error": "access denied"}, None, {}],
+)
+def test_discovery_errors_never_silently_switch_guest_type(client, tools, bad_response):
+    client.get.side_effect = [bad_response, {"status": "running", "vmid": 100}]
+    assert tools["proxmox_vm_stop"]("node-a", 100)["error"]
+    client.get.assert_called_once()
+    client.post.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("kind", "status", "params"),
+    [
+        ("qemu", "running", {"target": "node-b", "online": 1}),
+        ("qemu", "stopped", {"target": "node-b"}),
+        ("lxc", "stopped", {"target": "node-b"}),
+    ],
+)
+def test_migration_uses_live_mode_only_for_running_vms(
+    client, tools, kind, status, params
+):
+    guest = {"status": status, "vmid": 100}
+    client.get.side_effect = (
+        [guest] if kind == "qemu" else [{"error": "does not exist"}, guest]
+    )
+    result = tools["proxmox_vm_migrate"]("node-a", 100, "node-b")
+    assert result["src_node"] == "node-a" and result["dst_node"] == "node-b"
+    client.post.assert_called_once_with(
+        "node-a", f"nodes/node-a/{kind}/100/migrate", **params
+    )
+
+
+def test_running_container_migration_never_implies_restart(client, tools):
+    client.get.side_effect = [
+        {"error": "does not exist"},
+        {"status": "running", "vmid": 100},
+    ]
+    assert tools["proxmox_vm_migrate"]("node-a", 100, "node-b")["error"]
+    client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("key", ["vmid", "node", "node_name", "path", "method", "self"])
+def test_create_and_update_reject_reserved_target_parameters(client, tools, key):
+    assert tools["proxmox_vm_create"]("node-a", 100, config={key: "x"})["error"]
+    assert tools["proxmox_vm_config"]("node-a", 100, updates={key: "x"})["error"]
+    client.post.assert_not_called()
+    client.put.assert_not_called()
+
+
+def test_applied_settings_never_echo_passwords(client, tools):
+    updates = {"cipassword": "synthetic-only", "cores": 2}
+    response = tools["proxmox_vm_config"]("node-a", 100, updates=updates)
+    assert response["applied"]["cores"] == 2
+    assert "synthetic-only" not in str(response)
+    client.put.assert_called_once_with(
+        "node-a", "nodes/node-a/qemu/100/config", **updates
+    )
+
+
+def test_config_does_not_confirm_malformed_response(client, tools):
+    client.put.return_value = {"errors": b"invalid upstream data"}
+    response = tools["proxmox_vm_config"]("node-a", 100, updates={"cores": 2})
+    assert response["error"] and "applied" not in response
+    client.put.assert_called_once()
+
+
+@pytest.mark.parametrize("snapname", ["", "one/two", "snap\n", "_private"])
+def test_snapshot_names_must_fit_one_path_segment(client, tools, snapname):
+    for action in ("create", "delete", "rollback"):
+        result = tools[f"proxmox_snapshot_{action}"]("node-a", 100, snapname)
+        assert result["error"]
+    client.post.assert_not_called()
+    client.delete.assert_not_called()
+
+
+def test_restore_infers_type_from_archive_not_storage_or_namespace(client, tools):
+    restore = tools["proxmox_backup_restore"]
+    archive = "vzdump-qemu-pool:backup/vzdump-lxc-100-example.tar.zst"
+    assert restore("node-a", 100, archive)["state"] == "pending"
+    assert client.post.call_args.args[1] == "nodes/node-a/lxc"
+    assert client.post.call_args.kwargs["ostemplate"] == archive
+    client.get.assert_not_called()
+
+
+def test_backup_listing_distinguishes_invalid_response_from_empty_storage(
+    client, tools
+):
+    client.get.side_effect = [
+        None,
+        [],
+        [{"volid": "local:backup/example", "size": None}],
+    ]
+    backups = tools["proxmox_backup_list"]
+    assert backups("node-a", "local")["error"]
+    assert backups("node-a", "local")["backups"] == []
+    assert backups("node-a", "local")["backups"][0]["size_gb"] is None
+
+
+def test_null_unprivileged_does_not_depend_on_platform_default(client, tools):
+    tools["proxmox_vm_create"](
+        "node-a", 100, vm_type="lxc", config={"unprivileged": None}
+    )
+    assert client.post.call_args.kwargs["unprivileged"] == 1
+
+
+@pytest.mark.parametrize("updates", [{}, {"memory": None}])
+def test_config_refuses_updates_that_proxmoxer_would_discard(client, tools, updates):
+    response = tools["proxmox_vm_config"]("node-a", 100, updates=updates)
+    assert response["error"] and "applied" not in response
+    client.put.assert_not_called()
+
+
+def test_linked_clone_with_explicit_storage_is_not_silently_submitted(client, tools):
+    result = tools["proxmox_vm_clone"]("node-a", 100, 101, full=False, storage="local")
+    assert result["error"]
+    client.post.assert_not_called()
+
+
+def test_config_reads_mask_credentials_after_projection(client, tools):
+    client.get.side_effect = [
+        {"status": "running", "vmid": 100},
+        {"cores": 4, "cipassword": "synthetic-only", "description": "omitted"},
+    ]
+    result = tools["proxmox_vm_config"]("node-a", 100, fields=["cores", "cipassword"])
+    assert result["config"] == {"cores": 4, "cipassword": "***"}
+
+
+def test_restore_needs_unambiguous_metadata_for_renamed_archives(client, tools):
+    archive = "storage:backup/renamed.archive"
+    client.get.return_value = [
+        {"volid": archive, "subtype": "lxc"},
+        {"volid": archive, "subtype": "qemu"},
+    ]
+    assert tools["proxmox_backup_restore"]("node-a", 100, archive, force=True)["error"]
+    client.post.assert_not_called()
