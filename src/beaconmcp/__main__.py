@@ -636,6 +636,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     ``serve=False`` builds and returns the Starlette app without printing
     the banner or binding a port (``beaconmcp check-startup``).
     """
+    import asyncio
     import datetime as _dt
     import html
     import secrets
@@ -1146,6 +1147,10 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             headers=oauth_ui.SENSITIVE_HEADERS,
         )
 
+    async def _auth_unavailable(_request: Request, _exc: Exception) -> Response:
+        logging.getLogger("beaconmcp.auth").error("authentication storage unavailable")
+        return _sensitive_json({"error": "temporarily_unavailable"}, status_code=503)
+
     def _authorize_redirect(normalized: dict[str, str]) -> Response:
         """Mint the authorization code and bounce back to the OAuth client."""
         redirect_uri = normalized["redirect_uri"]
@@ -1259,7 +1264,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             )
 
         code_totp = body.get("totp", "")
-        totp_result = client_store.check_totp(client_id, code_totp)
+        totp_result = await asyncio.to_thread(client_store.check_totp, client_id, code_totp)
         if totp_result is not TotpResult.OK:
             # A replayed code is the operator re-submitting one they already
             # spent, not an attack -- it must not count towards the lockout.
@@ -1768,7 +1773,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                     status_code=400,
                 )
             code_totp = body.get("totp", "")
-            totp_result = client_store.check_totp(client_id, code_totp)
+            totp_result = await asyncio.to_thread(client_store.check_totp, client_id, code_totp)
             if totp_result is not TotpResult.OK:
                 # Replays don't count towards the lockout -- see /authorize.
                 if totp_result is TotpResult.INVALID:
@@ -2259,6 +2264,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     )
 
     app = Starlette(
+        exception_handlers={auth.ClientRegistryUnavailable: _auth_unavailable},
         routes=[
             Route("/health", health),
             Route("/metrics", metrics),

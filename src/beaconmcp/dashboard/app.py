@@ -344,7 +344,7 @@ def _sso_step_up_error(session: Session) -> str | None:
     )
 
 
-def _check_totp(
+async def _check_totp(
     deps: DashboardDeps, client_id: str, code: str, request: Request,
 ) -> TotpResult:
     """Check a 2FA code, recording a lockout strike only for a wrong one.
@@ -355,7 +355,7 @@ def _check_totp(
     an ordinary mistake -- counting it towards the 5-strike lockout would lock
     a legitimate operator out of their own panel.
     """
-    result = deps.client_store.check_totp(client_id, code)  # type: ignore[attr-defined]
+    result = await asyncio.to_thread(deps.client_store.check_totp, client_id, code)  # type: ignore[attr-defined]
     if result is TotpResult.INVALID:
         deps.totp_record_failure(client_id, _source_ip(request, deps))
     return result
@@ -365,7 +365,7 @@ def _totp_error(result: TotpResult, invalid_message: str) -> str:
     return TOTP_REPLAY_MESSAGE if result is TotpResult.REPLAY else invalid_message
 
 
-def _step_up_error(
+async def _step_up_error(
     deps: DashboardDeps, session: Session, totp: str, request: Request,
 ) -> tuple[str | None, int]:
     """second check before a sensitive action (new token, connector url,
@@ -380,9 +380,12 @@ def _step_up_error(
         return "2FA code is required.", 400
     if deps.totp_locked(session.client_id, ip):
         return "Too many 2FA attempts; try again in 5 minutes.", 429
-    result = _check_totp(deps, session.client_id, totp, request)
+    result = await _check_totp(deps, session.client_id, totp, request)
     if result is not TotpResult.OK:
         return _totp_error(result, "Invalid 2FA code."), 401
+    current = _load_session(request, deps)
+    if current is None or current.session_id != session.session_id or not _bearer_live(deps, current):
+        return "Your session expired. Sign in again.", 401
     deps.totp_record_success(session.client_id, ip)
     return None, 200
 
@@ -632,7 +635,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                 locked=True,
             )
 
-        totp_result = _check_totp(deps, client_id, totp, request)
+        totp_result = await _check_totp(deps, client_id, totp, request)
         if totp_result is not TotpResult.OK:
             audit.emit(
                 "dashboard.login.fail", client_id=client_id,
@@ -777,7 +780,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                 status=429, locked=True,
             )
 
-        totp_result = _check_totp(deps, session.client_id, totp, request)
+        totp_result = await _check_totp(deps, session.client_id, totp, request)
         if totp_result is not TotpResult.OK:
             return _fail(
                 _totp_error(totp_result, "Invalid 2FA code."),
@@ -886,7 +889,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                 form_error="Name cannot exceed 60 characters.",
                 form_name=name,
             )
-        step_up, _ = _step_up_error(deps, session, totp, request)
+        step_up, _ = await _step_up_error(deps, session, totp, request)
         if step_up is not None:
             return _render_tokens_page(
                 request, session, deps, form_error=step_up, form_name=name,
@@ -1010,7 +1013,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                 form_error="Label cannot exceed 60 characters.",
                 form_label=label,
             )
-        step_up, _ = _step_up_error(deps, session, totp_code, request)
+        step_up, _ = await _step_up_error(deps, session, totp_code, request)
         if step_up is not None:
             return _render_connectors_page(
                 request, session, form_error=step_up, form_label=label,
@@ -1391,7 +1394,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
 
         body = await _read_json(request)
         totp = str(body.get("totp") or "").strip()
-        step_up, status = _step_up_error(deps, session, totp, request)
+        step_up, status = await _step_up_error(deps, session, totp, request)
         if step_up is not None:
             return _json({"ok": False, "error": step_up}, status=status)
 

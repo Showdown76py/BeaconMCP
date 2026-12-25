@@ -114,3 +114,95 @@ def test_replay_is_reported_distinctly_from_a_wrong_code(
     assert clients.check_totp(client_id, "000000") is TotpResult.INVALID
     assert clients.check_totp(client_id, "abc") is TotpResult.INVALID
     assert clients.check_totp("no-such-client", code) is TotpResult.INVALID
+
+
+def test_replay_survives_restart_and_owner_changes(tmp_path):
+    path = tmp_path / "clients.json"
+    initial = ClientStore(path)
+    owner, _, seed = initial.create("owner")
+    second = ClientStore(path)
+    code = pyotp.TOTP(seed).now()
+    assert initial.check_totp(owner, code) is TotpResult.OK
+    connector, _ = second.create_dynamic(
+        owner_client_id=owner, name="connector", registration_source="chatgpt:fixture",
+    )
+    assert second.check_totp(connector, code) is TotpResult.REPLAY
+    assert ClientStore(path).check_totp(owner, code) is TotpResult.REPLAY
+
+
+def test_separate_stores_share_one_totp_claim(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    path = tmp_path / "clients.json"
+    initial = ClientStore(path)
+    owner, _, seed = initial.create("owner")
+    connector, _ = initial.create_dynamic(
+        owner_client_id=owner, name="connector", registration_source="chatgpt:fixture",
+    )
+    code = pyotp.TOTP(seed).now()
+    ready = Barrier(8)
+
+    def verify(client):
+        store = ClientStore(path)
+        ready.wait(timeout=10)
+        return store.check_totp(client, code)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        outcomes = list(pool.map(verify, [owner, connector] * 4))
+    assert outcomes.count(TotpResult.OK) == 1
+    assert outcomes.count(TotpResult.REPLAY) == 7
+
+
+def test_totp_verification_rechecks_owner_before_spending(tmp_path, monkeypatch):
+    path = tmp_path / "clients.json"
+    store = ClientStore(path)
+    owner, _, seed = store.create("owner")
+    code = pyotp.TOTP(seed).now()
+    verify = pyotp.TOTP.verify
+
+    def revoke_during_verification(*args, **kwargs):
+        valid = verify(*args, **kwargs)
+        if valid:
+            assert ClientStore(path).revoke(owner)
+        return valid
+
+    monkeypatch.setattr(pyotp.TOTP, "verify", revoke_during_verification)
+    assert store.check_totp(owner, code) is TotpResult.INVALID
+    assert not ClientStore(path).exists(owner)
+
+
+async def test_failed_totp_commit_never_confirms_or_charges_lockout(tmp_path, monkeypatch):
+    from test_oidc import _authorize_params, _browser
+    from test_sso_identity import _build
+
+    owner, secret, seed = ClientStore(tmp_path / "clients.json").create("owner")
+    app, _ = _build(tmp_path, monkeypatch)
+    code = pyotp.TOTP(seed).now()
+    credentials = {"client_id": owner, "client_secret": secret, "totp": code}
+
+    def unavailable(self):
+        raise OSError("fixture disk unavailable")
+
+    async with _browser(app) as browser:
+        with monkeypatch.context() as patch:
+            patch.setattr(ClientStore, "_save", unavailable)
+            await browser.get("/app/login")
+            csrf = browser.cookies["beaconmcp_csrf_token"]
+            attempts = (
+                ("/app/login", {**credentials, "csrf_token": csrf}),
+                ("/oauth/authorize", {**_authorize_params(owner), "totp": code}),
+                ("/oauth/token", {**credentials, "grant_type": "client_credentials"}),
+            )
+            for url, data in attempts * 2:
+                failed = await browser.post(url, data=data)
+                assert failed.status_code == 503
+                assert failed.json() == {"error": "temporarily_unavailable"}
+                assert failed.headers["cache-control"] == "no-store"
+                assert not browser.cookies.get("beaconmcp_session")
+
+        successful = await browser.post(
+            "/oauth/token", data={**credentials, "grant_type": "client_credentials"},
+        )
+        assert successful.status_code == 200
+        assert successful.json()["access_token"]

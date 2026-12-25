@@ -259,6 +259,7 @@ class Client:
     # ClientStore.ensure_sso_user). no secret anyone knows, no totp seed
     sso_subject: str | None = None
     redirect_uris: tuple[str, ...] | None = None
+    last_totp_step: int | None = None
 
     @property
     def is_sso_user(self) -> bool:
@@ -403,12 +404,6 @@ class ClientStore:
         # ``TokenStore.prune_unknown_clients`` here so the revoked client's
         # OAuth bearers and refresh tokens die with it.
         self.on_clients_removed: Callable[[set[str]], object] | None = None
-        # Last accepted TOTP timestep (30s counter) per seed owner, used to
-        # reject replays of an already-consumed code. Keyed by the SEED owner
-        # so two clients sharing one owner's seed can't each spend the same
-        # code. Guarded by its own lock -- verify_totp runs on worker threads.
-        self._last_totp_step: dict[str, int] = {}
-        self._totp_lock = threading.Lock()
         self._load()
 
     @contextmanager
@@ -549,6 +544,7 @@ class ClientStore:
                     client_uri=c.get("client_uri"),
                     sso_subject=c.get("sso_subject"),
                     redirect_uris=tuple(c["redirect_uris"]) if c.get("redirect_uris") is not None else None,
+                    last_totp_step=c.get("last_totp_step"),
                 )
             except (KeyError, TypeError):
                 revoked.append(f"{c.get('client_id', '?')} ({c.get('name', '?')})")
@@ -582,6 +578,7 @@ class ClientStore:
                     **({"client_uri": c.client_uri} if c.client_uri else {}),
                     **({"sso_subject": c.sso_subject} if c.sso_subject else {}),
                     **({"redirect_uris": list(c.redirect_uris)} if c.redirect_uris is not None else {}),
+                    **({"last_totp_step": c.last_totp_step} if c.last_totp_step is not None else {}),
                 }
                 for c in self._clients.values()
             ]
@@ -675,7 +672,7 @@ class ClientStore:
         client = self._clients.get(client_id)
         if not client:
             return TotpResult.INVALID
-        if not code or not code.isdigit() or len(code) != 6:
+        if not isinstance(code, str) or len(code) != 6 or not code.isascii() or not code.isdigit():
             return TotpResult.INVALID
 
         if client.owner_client_id is not None:
@@ -703,13 +700,26 @@ class ClientStore:
         if matched_step is None:
             return TotpResult.INVALID
 
-        # Reject replays: the matched step must be strictly newer than the
-        # last one accepted for this owner.
-        with self._totp_lock:
-            last = self._last_totp_step.get(replay_key)
-            if last is not None and matched_step <= last:
-                return TotpResult.REPLAY
-            self._last_totp_step[replay_key] = matched_step
+        # the CLI or another worker can change the owner while we verify
+        try:
+            with self._transaction():
+                current = self._clients.get(client_id)
+                owner = self._clients.get(replay_key)
+                if (
+                    current is None or current.owner_client_id != client.owner_client_id
+                    or owner is None or owner.totp_secret != seed
+                    or abs(int(time.time() // totp.interval) - matched_step) > 1
+                ):
+                    return TotpResult.INVALID
+                if owner.last_totp_step is not None:
+                    if type(owner.last_totp_step) is not int or owner.last_totp_step < 0:
+                        raise ClientRegistryUnavailable("invalid TOTP counter")
+                    if matched_step <= owner.last_totp_step:
+                        return TotpResult.REPLAY
+                owner.last_totp_step = matched_step
+                self._save()
+        except (OSError, ValueError) as exc:
+            raise ClientRegistryUnavailable("could not save TOTP verification") from exc
         return TotpResult.OK
 
     def verify_totp(self, client_id: str, code: str) -> bool:
