@@ -45,6 +45,10 @@ class SSHHostResolutionError(Exception):
     """Raised when a host identifier cannot be resolved to a declared SSH host."""
 
 
+class SSHSessionLimitError(Exception):
+    pass
+
+
 @dataclass
 class SSHExecSession:
     exec_id: str
@@ -56,10 +60,16 @@ class SSHExecSession:
     exit_code: int | None = None
     started_at: float = field(default_factory=time.time)
     owner: str | None = None
+    finished_at: float | None = None
+    error: str | None = None
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    done: asyncio.Event | None = None
 
 
 _ssh_sessions: dict[str, SSHExecSession] = {}
 _ssh_tasks: set[asyncio.Task[None]] = set()
+_ssh_lock = threading.Lock()
 _ConnectionKey = tuple[asyncio.AbstractEventLoop, str]
 
 
@@ -76,17 +86,36 @@ class _CachedConnection:
 _CONNECTION_TTL = 300  # idle seconds before a cached connection is dropped
 _CONNECT_TIMEOUT = 30
 _SSH_SESSION_TTL = 3600  # drop completed sessions older than this
+_SSH_SESSION_LIMIT = 128
+_SSH_STREAM_LIMIT = 256 * 1024
+_SSH_RUN_TIMEOUT = 600
 
 
-def _prune_ssh_sessions() -> None:
+def _prune_ssh_sessions(*, reserve: bool = False) -> None:
     now = time.time()
-    stale = [
-        eid
-        for eid, s in _ssh_sessions.items()
-        if s.status != "running" and now - s.started_at > _SSH_SESSION_TTL
-    ]
-    for eid in stale:
-        _ssh_sessions.pop(eid, None)
+    for key, session in list(_ssh_sessions.items()):
+        if session.status == "running":
+            continue
+        if now - (session.finished_at or session.started_at) > _SSH_SESSION_TTL:
+            del _ssh_sessions[key]
+    if reserve and len(_ssh_sessions) >= _SSH_SESSION_LIMIT:
+        for key, session in _ssh_sessions.items():
+            if session.status != "running":
+                del _ssh_sessions[key]
+                return
+        raise SSHSessionLimitError("SSH session limit reached. Wait for a running command to finish.")
+
+
+async def _read_output(stream: asyncssh.SSHReader[bytes]) -> tuple[str, bool]:
+    # drain past the limit so the other stream and the exit status can still arrive
+    data = bytearray()
+    truncated = False
+    while chunk := await stream.read(64 * 1024):
+        remaining = _SSH_STREAM_LIMIT - len(data)
+        if len(chunk) > remaining:
+            truncated = True
+        data.extend(chunk[:remaining])
+    return data.decode("utf-8", errors="replace"), truncated
 
 
 class HostKeyChangedError(Exception):
@@ -443,57 +472,87 @@ class SSHClient:
     async def exec_command(self, host: str, command: str, timeout: int = 60) -> dict[str, Any]:
         """Execute a command via SSH and wait for the result."""
         try:
-            async with self._use_connection(host) as conn:
-                result = await asyncio.wait_for(
-                    conn.run(command, check=False),
-                    timeout=timeout,
-                )
-            return {
-                "stdout": result.stdout or "",
-                "stderr": result.stderr or "",
-                "exit_code": result.exit_status,
+            owner = session_owner()
+            async with asyncio.timeout(timeout), self._use_connection(host) as conn:
+                if session_owner() != owner:
+                    raise PermissionError
+                proc = await conn.create_process(command, encoding=None, stdin=asyncssh.DEVNULL)
+                try:
+                    async with asyncio.TaskGroup() as group:
+                        out = group.create_task(_read_output(proc.stdout))
+                        err = group.create_task(_read_output(proc.stderr))
+                    await proc.wait_closed()
+                finally:
+                    proc.close()
+
+            stdout, out_clipped = out.result()
+            stderr, err_clipped = err.result()
+            result: dict[str, Any] = {
+                "stdout": stdout, "stderr": stderr, "exit_code": proc.exit_status,
+                "stdout_truncated": out_clipped, "stderr_truncated": err_clipped,
             }
-        except asyncio.TimeoutError:
+            if proc.exit_status is None:
+                result["error"] = "SSH channel closed without an exit status. Remote completion is unconfirmed."
+            elif proc.exit_status != 0:
+                result["error"] = f"SSH command exited with status {proc.exit_status}."
+            return result
+        except TimeoutError:
             return {
                 "stdout": "",
                 "stderr": "",
                 "exit_code": None,
                 "status": "timeout",
-                "error": f"Command timed out after {timeout}s. Use ssh_run(..., wait=False) to start async and poll with ssh_run(exec_id=...).",
+                "error": f"SSH timed out after {timeout:g}s. Remote completion is unconfirmed.",
             }
         except SSHNotConfiguredError:
             raise
-        except Exception as e:
-            return {"error": f"SSH connection to '{host}' failed: {e}. Check SSH credentials and host accessibility."}
+        except (SSHHostResolutionError, HostKeyChangedError) as exc:
+            return {"error": str(exc)}
+        except PermissionError:
+            return {"error": "SSH authorization is no longer valid or access was denied."}
+        except Exception:
+            return {"error": f"SSH to {host!r} failed. Check host access, host key and credentials."}
 
     async def exec_command_async(self, host: str, command: str) -> str:
         """Start a long-running command and return an exec_id."""
         self.resolve(host)
-        _prune_ssh_sessions()
         exec_id = uuid.uuid4().hex
-        session = SSHExecSession(exec_id=exec_id, host=host, command=command, owner=session_owner())
-        _ssh_sessions[exec_id] = session
+        done = asyncio.Event()
+        session = SSHExecSession(
+            exec_id=exec_id, host=host, command=command, owner=session_owner(), done=done,
+        )
+        with _ssh_lock:
+            _prune_ssh_sessions(reserve=True)
+            _ssh_sessions[exec_id] = session
 
         async def _run() -> None:
             try:
-                async with self._use_connection(host) as conn:
-                    result = await asyncio.wait_for(
-                        conn.run(command, check=False), timeout=600,
-                    )
-                session.stdout = result.stdout or ""
-                session.stderr = result.stderr or ""
-                session.exit_code = result.exit_status
-                session.status = "completed"
-            except asyncio.TimeoutError:
-                session.status = "timeout"
-            except Exception as e:
-                session.status = "failed"
-                session.stderr = str(e)
+                if session_owner() != session.owner:
+                    raise PermissionError
+                result = await self.exec_command(host, command, timeout=_SSH_RUN_TIMEOUT)
+            except PermissionError:
+                result = {"error": "Request authorization expired before command dispatch."}
+            session.stdout = result.get("stdout", "")
+            session.stderr = result.get("stderr", "")
+            session.stdout_truncated = result.get("stdout_truncated", False)
+            session.stderr_truncated = result.get("stderr_truncated", False)
+            session.exit_code = result.get("exit_code")
+            session.error = result.get("error")
+            session.finished_at = time.time()
+            session.status = result.get("status", "failed" if session.error else "completed")
 
-        # Keep a reference to the task so it isn't garbage collected mid-run.
+        def _settle(task: asyncio.Task[None]) -> None:
+            # cancellation can happen before the coroutine ever enters its body
+            _ssh_tasks.discard(task)
+            if task.cancelled() or task.exception() is not None:
+                session.error = "SSH command interrupted. Remote completion is unconfirmed."
+                session.finished_at = time.time()
+                session.status = "failed"
+            done.set()
+
         task = asyncio.create_task(_run())
         _ssh_tasks.add(task)
-        task.add_done_callback(_ssh_tasks.discard)
+        task.add_done_callback(_settle)
         return exec_id
 
     async def sftp_put(self, host: str, local_path: str, remote_path: str) -> None:
@@ -540,21 +599,24 @@ class SSHClient:
 
     @staticmethod
     def get_session(exec_id: str) -> SSHExecSession | None:
-        _prune_ssh_sessions()
-        session = _ssh_sessions.get(exec_id)
+        with _ssh_lock:
+            _prune_ssh_sessions()
+            session = _ssh_sessions.get(exec_id)
         return session if session is not None and session.owner == session_owner() else None
 
     @staticmethod
     def list_sessions() -> list[dict[str, Any]]:
-        _prune_ssh_sessions()
         owner = session_owner()
+        with _ssh_lock:
+            _prune_ssh_sessions()
+            sessions = list(_ssh_sessions.values())
         return [
             {
                 "exec_id": s.exec_id,
                 "host": s.host,
                 "command": s.command,
                 "status": s.status,
-                "elapsed_s": round(time.time() - s.started_at),
+                "elapsed_s": round((s.finished_at or time.time()) - s.started_at),
             }
-            for s in _ssh_sessions.values() if s.owner == owner
+            for s in sessions if s.owner == owner
         ]

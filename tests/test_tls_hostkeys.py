@@ -12,6 +12,7 @@ from beaconmcp.config import Config, ConfigError
 from beaconmcp.ssh.client import (
     HostKeyChangedError,
     HostKeyPolicy,
+    SSHClient,
     _connect_to_host,
     host_key_policy,
     tofu_known_hosts_path,
@@ -132,6 +133,36 @@ async def _serve(host_key, port: int = 0):
         "127.0.0.1", port, server_host_keys=[host_key],
         server_factory=_Server, process_factory=lambda p: p.exit(0),
     )
+
+
+async def test_loopback_command_drains_both_streams_and_reuses_the_connection(tmp_path) -> None:
+    def process(p):
+        if p.command == "large":
+            p.stdout.write("x" * (3 * 1024 * 1024))
+            p.stderr.write("y" * (3 * 1024 * 1024))
+        else:
+            p.stdout.write("done")
+        p.exit(0)
+
+    cfg = _load(tmp_path, _ssh())
+    async with asyncssh.listen(
+        "127.0.0.1", 0, server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
+        server_factory=_Server, process_factory=process,
+    ) as server:
+        spec = cfg.get_ssh_host("h")
+        spec.host, spec.port = "127.0.0.1", server.sockets[0].getsockname()[1]
+        client = SSHClient(cfg)
+        conn = await client._get_connection("h")
+        try:
+            large = await client.exec_command("h", "large", timeout=5)
+            assert large["exit_code"] == 0
+            assert large["stdout_truncated"] and large["stderr_truncated"]
+            assert len(large["stdout"]) == len(large["stderr"]) == 256 * 1024
+            assert (await client.exec_command("h", "small", timeout=5))["stdout"] == "done"
+            assert await client._get_connection("h") is conn
+        finally:
+            conn.close()
+            await conn.wait_closed()
 
 
 async def test_tofu_records_then_pins_then_refuses_a_changed_key(tmp_path) -> None:

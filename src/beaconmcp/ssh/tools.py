@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Callable
+from time import monotonic
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from .client import SSHClient, SSHHostResolutionError, SSHNotConfiguredError
+from .client import SSHClient, SSHExecSession, SSHHostResolutionError, SSHNotConfiguredError, SSHSessionLimitError
 
 
-def _session_to_result(exec_id: str, session) -> dict[str, Any]:
+def session_to_result(exec_id: str, session: SSHExecSession) -> dict[str, Any]:
     """Turn an SSH session row into a ``proxmox_run``-shaped response."""
-    elapsed = round(time.time() - session.started_at, 1)
+    elapsed = round((session.finished_at or time.time()) - session.started_at, 1)
     if session.status == "running":
         return {
             "status": "running",
@@ -29,7 +31,32 @@ def _session_to_result(exec_id: str, session) -> dict[str, Any]:
         "stderr": session.stderr,
         "exit_code": session.exit_code,
         "duration_s": elapsed,
+        "stdout_truncated": session.stdout_truncated,
+        "stderr_truncated": session.stderr_truncated,
+        **({"error": session.error} if session.error else {}),
     }
+
+
+async def wait_for_session(
+    get_session: Callable[[str], SSHExecSession | None], exec_id: str, timeout: int,
+) -> SSHExecSession:
+    deadline = monotonic() + timeout
+    while True:
+        session = get_session(exec_id)
+        if not session:
+            raise PermissionError
+        remaining = deadline - monotonic()
+        if session.status != "running" or remaining <= 0:
+            return session
+        # wake on completion and recheck ownership even during long waits
+        pause = min(0.5, remaining)
+        if session.done is None:
+            await asyncio.sleep(pause)
+        else:
+            try:
+                await asyncio.wait_for(session.done.wait(), pause)
+            except TimeoutError:
+                pass
 
 
 def register_ssh_tools(mcp: MCPServer, ssh_client: SSHClient) -> None:
@@ -54,7 +81,9 @@ def register_ssh_tools(mcp: MCPServer, ssh_client: SSHClient) -> None:
         - **Async start**: ``host`` + ``command`` + ``wait=False``.
           Returns ``{status: "running", exec_id}`` immediately.
         - **Poll existing**: pass ``exec_id`` only. Returns the current
-          status/output for that session.
+          status/output for that session. Each output stream retains up to
+          256 KiB. Check ``stdout_truncated`` and ``stderr_truncated``.
+          Commands time out after 600 seconds including connection setup.
 
         ``host`` must resolve to a declared ``ssh.hosts[]`` entry. Accepts:
         an entry ``name``; a numeric VMID when ``ssh.vmid_to_ip`` is set
@@ -71,7 +100,7 @@ def register_ssh_tools(mcp: MCPServer, ssh_client: SSHClient) -> None:
             session = SSHClient.get_session(exec_id)
             if not session:
                 return {"status": "error", "error": f"No SSH command with exec_id {exec_id!r}."}
-            return _session_to_result(exec_id, session)
+            return session_to_result(exec_id, session)
 
         if not host or not command:
             return {"status": "error", "error": "`host` and `command` are required when `exec_id` is not provided."}
@@ -80,21 +109,14 @@ def register_ssh_tools(mcp: MCPServer, ssh_client: SSHClient) -> None:
 
         try:
             new_id = await ssh_client.exec_command_async(host, command)
-        except (SSHNotConfiguredError, SSHHostResolutionError) as e:
+        except (SSHNotConfiguredError, SSHHostResolutionError, SSHSessionLimitError) as e:
             return {"status": "error", "error": str(e)}
 
         if not wait:
             return {"status": "running", "exec_id": new_id, "host": host, "elapsed_s": 0}
 
-        deadline = time.time() + max_timeout
         try:
-            while time.time() < deadline:
-                session = SSHClient.get_session(new_id)
-                if session and session.status != "running":
-                    return _session_to_result(new_id, session)
-                await asyncio.sleep(0.5)
-
-            session = SSHClient.get_session(new_id)
+            session = await wait_for_session(SSHClient.get_session, new_id, max_timeout)
         except PermissionError:
             return {
                 "status": "error", "exec_id": new_id,
@@ -103,13 +125,13 @@ def register_ssh_tools(mcp: MCPServer, ssh_client: SSHClient) -> None:
                     "The command may still be running; poll with a valid token for the same client."
                 ),
             }
-        if session and session.status != "running":
-            return _session_to_result(new_id, session)
+        if session.status != "running":
+            return session_to_result(new_id, session)
         return {
             "status": "running",
             "exec_id": new_id,
             "host": host,
-            "elapsed_s": int(time.time() - (session.started_at if session else time.time())),
+            "elapsed_s": int(time.time() - session.started_at),
             "hint": "Command still running. Call ssh_run(exec_id=...) to poll.",
         }
 

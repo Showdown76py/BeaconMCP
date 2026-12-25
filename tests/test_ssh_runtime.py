@@ -7,6 +7,7 @@ import pytest
 
 from beaconmcp.config import Config, FeaturesConfig, ServerConfig, SSHConfig, SSHHost
 from beaconmcp.ssh import client as ssh
+from beaconmcp.ssh import tools as ssh_tools
 
 
 def _client(*hosts: SSHHost, template: str | None = None) -> ssh.SSHClient:
@@ -102,3 +103,158 @@ async def test_rejected_async_target_never_mints_an_exec_id(monkeypatch):
     with pytest.raises(ssh.SSHHostResolutionError):
         await client.exec_command_async("unconfigured", "diagnostic")
     assert client.list_sessions() == []
+
+
+class FixtureConnection:
+    def __init__(self):
+        self.started = asyncio.Event()
+        self.closed = asyncio.Event()
+        self.release = asyncio.Event()
+        self.exit_status = 0
+        self.stdout = asyncio.StreamReader()
+        self.stderr = asyncio.StreamReader()
+        self.stdout.feed_data(b"synthetic-output")
+        self.stderr.feed_data(b"note")
+        self.stdout.feed_eof()
+        self.stderr.feed_eof()
+
+    def is_closed(self):
+        return False
+
+    async def create_process(self, command, **options):
+        self.started.set()
+        return self
+
+    async def wait_closed(self):
+        await self.release.wait()
+
+    def close(self):
+        self.closed.set()
+
+    async def run(self, *args, **kwargs):
+        self.started.set()
+        await self.release.wait()
+        return SimpleNamespace(
+            exit_status=self.exit_status,
+            stdout="synthetic-output",
+            stderr="note",
+        )
+
+
+@pytest.fixture
+async def runtime(monkeypatch):
+    conn = FixtureConnection()
+
+    async def connect(*args):
+        return conn
+
+    monkeypatch.setattr(ssh, "_connect_to_host", connect)
+    monkeypatch.setattr(ssh, "_ssh_sessions", {})
+    monkeypatch.setattr(ssh, "_ssh_tasks", set())
+    tools = {}
+    client = _client(_host("runtime"))
+    ssh_tools.register_ssh_tools(
+        SimpleNamespace(tool=lambda: lambda fn: tools.setdefault(fn.__name__, fn)),
+        client,
+    )
+    return client, conn, tools["ssh_run"]
+
+
+async def test_command_timeout_includes_the_connection(runtime, monkeypatch):
+    client, conn, _ = runtime
+    conn.release.set()
+
+    async def slow_connect(*args):
+        await asyncio.sleep(0.06)
+        return conn
+
+    monkeypatch.setattr(ssh, "_connect_to_host", slow_connect)
+    reply = await client.exec_command("runtime", "diagnostic", timeout=0.01)
+    assert reply["status"] == "timeout"
+    assert not conn.started.is_set()
+
+
+async def test_timeout_closes_the_channel_and_reports_an_unknown_remote_outcome(
+    runtime,
+):
+    client, conn, _ = runtime
+    reply = await client.exec_command("runtime", "diagnostic", timeout=0.01)
+    assert reply["status"] == "timeout" and conn.closed.is_set()
+    assert "unconfirmed" in reply["error"]
+
+
+@pytest.mark.parametrize("before_start", [True, False])
+async def test_cancelled_async_task_is_never_left_running(runtime, before_start):
+    client, conn, run = runtime
+    key = await client.exec_command_async("runtime", "diagnostic")
+    (task,) = ssh._ssh_tasks
+    if not before_start:
+        await conn.started.wait()
+    task.cancel()
+    await asyncio.gather(task, return_exceptions=True)
+    result = await run(exec_id=key)
+    assert result["status"] == "failed"
+    assert "unconfirmed" in result["error"]
+    assert not ssh._ssh_tasks
+    if not before_start:
+        assert conn.closed.is_set()
+
+
+@pytest.mark.parametrize("code", [None, 42])
+async def test_missing_status_and_nonzero_exit_are_reported_as_failures(runtime, code):
+    client, conn, run = runtime
+    conn.exit_status = code
+    conn.release.set()
+    result = await run("runtime", "diagnostic")
+    assert result["status"] == "failed" and result["exit_code"] == code
+    assert result["error"] and result["stderr"] == "note"
+    assert (await run(exec_id=result["exec_id"])) == result
+    assert client.list_sessions()[0]["status"] == "failed"
+
+
+async def test_clipped_output_is_explicit_and_an_immediate_result_wakes_the_waiter(
+    runtime, monkeypatch
+):
+    _, conn, run = runtime
+    monkeypatch.setattr(ssh, "_SSH_STREAM_LIMIT", 4, raising=False)
+    conn.release.set()
+    result = await asyncio.wait_for(run("runtime", "diagnostic"), 0.25)
+    assert result["status"] == "ok" and result["stdout"] == "synt"
+    assert result["stderr"] == "note"
+    assert result["stdout_truncated"] and not result["stderr_truncated"]
+    assert (await run(exec_id=result["exec_id"])) == result
+
+
+async def test_session_limit_never_removes_active_work(runtime, monkeypatch):
+    client, conn, run = runtime
+    monkeypatch.setattr(ssh, "_SSH_SESSION_LIMIT", 1, raising=False)
+    first = await run("runtime", "diagnostic", wait=False)
+    await conn.started.wait()
+    try:
+        second = await run("runtime", "second", wait=False)
+        assert second["status"] == "error" and "limit" in second["error"]
+        assert client.get_session(first["exec_id"]).status == "running"
+    finally:
+        conn.release.set()
+        await asyncio.gather(*ssh._ssh_tasks)
+    assert (await run("runtime", "third"))["status"] == "ok"
+    assert client.get_session(first["exec_id"]) is None
+
+
+async def test_session_lost_before_dispatch_does_not_run(runtime, monkeypatch):
+    from beaconmcp import auth
+
+    client, conn, run = runtime
+    owner = ["operator"]
+    monkeypatch.setattr(auth, "current_client_id", lambda: owner[0])
+    token = auth.current_bearer_token.set("fixture")
+    try:
+        conn.release.set()
+        key = await client.exec_command_async("runtime", "diagnostic")
+        owner[0] = None
+        await asyncio.gather(*ssh._ssh_tasks)
+        assert not conn.started.is_set()
+        owner[0] = "operator"
+        assert (await run(exec_id=key))["status"] == "failed"
+    finally:
+        auth.current_bearer_token.reset(token)
