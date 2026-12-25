@@ -22,6 +22,7 @@ import json
 import logging
 import math
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -148,6 +149,8 @@ TRUSTED_NON_ORIGIN_REDIRECT_PREFIXES: tuple[str, ...] = (
 def is_trusted_redirect_uri(
     redirect_uri: str,
     allowed_origins: Iterable[str] | None = None,
+    *,
+    allow_custom_scheme: bool = True,
 ) -> bool:
     """Return True iff ``redirect_uri`` is trusted for OAuth redirects.
 
@@ -155,29 +158,28 @@ def is_trusted_redirect_uri(
     ``config.server.allowed_origins``), so redirect trust follows the same
     operator-controlled allowlist as CORS. Non-origin redirect forms are
     covered by :data:`TRUSTED_CUSTOM_SCHEME_PREFIXES` (desktop schemes) and
-    :data:`TRUSTED_LOOPBACK_HOSTS` (RFC 8252 loopback callbacks).
+    :data:`TRUSTED_LOOPBACK_HOSTS` (RFC 8252 loopback callbacks). The HTTP
+    authorization server disables desktop schemes at registration and consent.
     """
-    if not isinstance(redirect_uri, str):
+    if (
+        not isinstance(redirect_uri, str) or not redirect_uri.isascii()
+        or "#" in redirect_uri or "\\" in redirect_uri
+        or any(ord(char) <= 32 or ord(char) == 127 for char in redirect_uri)
+    ):
         return False
-    redirect_uri = redirect_uri.strip()
-    if not redirect_uri:
-        return False
-    if any(redirect_uri.startswith(p) for p in TRUSTED_CUSTOM_SCHEME_PREFIXES):
-        return True
-    # Loopback: resolve the real host instead of trusting the string shape,
-    # so userinfo tricks (``http://localhost:1@evil.example/cb``) don't slip
-    # through as "starts with http://localhost:".
     try:
         parsed = urlparse(redirect_uri)
+        if (
+            not parsed.hostname or parsed.username is not None
+            or parsed.port == 0 or parsed.netloc.endswith(":")
+        ):
+            return False
     except ValueError:
         return False
     if parsed.scheme == "http":
-        hostname = (parsed.hostname or "").strip().lower()
-        if hostname in TRUSTED_LOOPBACK_HOSTS:
-            return True
-        # Any other plaintext-HTTP callback is untrusted, full stop --
-        # never fall through to the origin allowlist for it.
-        return False
+        return _loopback_redirect_key(redirect_uri) is not None
+    if parsed.scheme != "https":
+        return allow_custom_scheme and redirect_uri.startswith(TRUSTED_CUSTOM_SCHEME_PREFIXES)
     if allowed_origins:
         for origin in allowed_origins:
             if not isinstance(origin, str) or not origin:
@@ -371,14 +373,18 @@ def _hash_secret(secret: str) -> str:
     return hashlib.sha256(secret.encode()).hexdigest()
 
 
+def valid_pkce_challenge(challenge: str) -> bool:
+    return isinstance(challenge, str) and re.fullmatch(r"[a-zA-Z0-9_-]{43}", challenge) is not None
+
+
 def verify_pkce(code_verifier: str, code_challenge: str, method: str) -> bool:
     """Verify a PKCE code_verifier against the stored code_challenge.
 
     OAuth 2.1 forbids the ``plain`` method; only S256 is accepted.
     """
-    if method != "S256":
+    if method != "S256" or not valid_pkce_challenge(code_challenge):
         return False
-    if not code_verifier or not code_challenge:
+    if not isinstance(code_verifier, str) or not re.fullmatch(r"[a-zA-Z0-9._~-]{43,128}", code_verifier):
         return False
     digest = hashlib.sha256(code_verifier.encode("ascii")).digest()
     computed = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
@@ -1578,7 +1584,7 @@ class CodeStore:
         auth_code = self._codes.pop(code, None)
         if not auth_code:
             return False
-        if time.time() > auth_code.expires_at:
+        if time.time() >= auth_code.expires_at:
             return False
         if auth_code.client_id != client_id:
             return False
@@ -1588,6 +1594,6 @@ class CodeStore:
 
     def _cleanup(self) -> None:
         now = time.time()
-        expired = [c for c, ac in self._codes.items() if now > ac.expires_at]
+        expired = [c for c, ac in self._codes.items() if now >= ac.expires_at]
         for c in expired:
             del self._codes[c]

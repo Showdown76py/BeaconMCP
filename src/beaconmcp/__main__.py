@@ -859,7 +859,29 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             "bearer_methods_supported": ["header"],
         })
 
+    def _oauth_fields(raw: Any) -> dict[str, str]:
+        from collections.abc import Mapping
+
+        if not isinstance(raw, Mapping):
+            return {}
+        if hasattr(raw, "multi_items") and len(raw.multi_items()) != len(raw):
+            return {}
+        if "resource" in raw and not isinstance(raw["resource"], str):
+            return {}
+        return {key: value for key, value in raw.items() if isinstance(value, str)}
+
+    def _valid_target(request: Request, client: auth.Client, params: dict[str, str]) -> bool:
+        # older clients omit resource and both advertised paths serve the same MCP server
+        if "resource" not in params:
+            return True
+        canonical = f"{_issuer(request)}/mcp"
+        if params["resource"] == canonical:
+            return True
+        source, _, slug = (client.registration_source or "").partition(":")
+        return source == "chatgpt" and bool(slug) and params["resource"] == f"{canonical}/c/{slug}"
+
     def _validate_authorize_params(
+        request: Request,
         params: dict[str, str],
     ) -> tuple[dict[str, str], Response | None]:
         """Validate the standard OAuth2 authorize parameters.
@@ -876,41 +898,30 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         code_challenge = params.get("code_challenge", "")
         code_challenge_method = params.get("code_challenge_method", "")
 
+        if not params:
+            return {}, JSONResponse({"error": "invalid_request"}, status_code=400)
         if response_type != "code":
             return {}, JSONResponse({"error": "unsupported_response_type"}, status_code=400)
-        if not client_id or not client_store.exists(client_id):
-            return {}, JSONResponse({"error": "unauthorized_client"}, status_code=400)
         registered = client_store.get(client_id)
-        if registered is None or (
+        if registered is None:
+            return {}, JSONResponse({"error": "unauthorized_client"}, status_code=400)
+        if not _valid_target(request, registered, params):
+            return {}, JSONResponse({"error": "invalid_target"}, status_code=400)
+        if (
             registered.redirect_uris is not None
             and not auth.redirect_uri_registered(redirect_uri, registered.redirect_uris)
         ):
             return {}, JSONResponse({"error": "invalid_request", "error_description": "redirect_uri not registered for client"}, status_code=400)
-        parsed = urlparse(redirect_uri)
-        if parsed.scheme not in ("https", "http") or not parsed.netloc:
-            return {}, JSONResponse(
-                {"error": "invalid_request", "error_description": "redirect_uri must be an absolute URL"},
-                status_code=400,
-            )
-        if parsed.scheme == "http" and parsed.hostname not in ("localhost", "127.0.0.1", "::1"):
-            return {}, JSONResponse(
-                {"error": "invalid_request", "error_description": "redirect_uri must use https"},
-                status_code=400,
-            )
-        # Reject any redirect_uri whose origin isn't on the trusted
-        # allowlist. Prevents authorization-code exfiltration via a
-        # typo-squat or attacker-controlled client that somehow got a
-        # valid client_id.
-        if not auth.is_trusted_redirect_uri(redirect_uri, redirect_origins):
+        if not auth.is_trusted_redirect_uri(redirect_uri, redirect_origins, allow_custom_scheme=False):
             return {}, JSONResponse(
                 {"error": "invalid_request",
                  "error_description": (
-                     "redirect_uri origin not on the trusted-origin allowlist; "
-                     "add it to server.allowed_origins in beaconmcp.yaml"
+                     "Use a registered HTTPS callback on a trusted origin "
+                     "or a local loopback HTTP callback."
                  )},
                 status_code=400,
             )
-        if not code_challenge or code_challenge_method != "S256":
+        if not auth.valid_pkce_challenge(code_challenge) or code_challenge_method != "S256":
             return {}, JSONResponse(
                 {"error": "invalid_request", "error_description": "PKCE with S256 is required"},
                 status_code=400,
@@ -924,6 +935,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 "state": state,
                 "code_challenge": code_challenge,
                 "code_challenge_method": code_challenge_method,
+                **({"resource": params["resource"]} if "resource" in params else {}),
             },
             None,
         )
@@ -1220,7 +1232,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         )
 
     async def oauth_authorize_get(request: Request) -> Response:
-        normalized, err = _validate_authorize_params(dict(request.query_params))
+        normalized, err = _validate_authorize_params(request, _oauth_fields(request.query_params))
         if err is not None:
             return err
         return _authorize_page(
@@ -1231,8 +1243,8 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
 
     async def oauth_authorize_post(request: Request) -> Response:
         form = await request.form()
-        body = {k: v for k, v in form.items() if isinstance(v, str)}
-        normalized, err = _validate_authorize_params(body)
+        body = _oauth_fields(form)
+        normalized, err = _validate_authorize_params(request, body)
         if err is not None:
             return err
 
@@ -1360,8 +1372,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         if oidc_provider is None:
             return JSONResponse({"error": "not_found"}, status_code=404)
         form = await request.form()
-        body = {k: v for k, v in form.items() if isinstance(v, str)}
-        normalized, err = _validate_authorize_params(body)
+        normalized, err = _validate_authorize_params(request, _oauth_fields(form))
         if err is not None:
             return err
         retry = _oidc_rate_limited(request)
@@ -1627,8 +1638,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             return JSONResponse(
                 {"ok": False, "error": "invalid_request"}, status_code=400,
             )
-        params = {k: v for k, v in raw_params.items() if isinstance(v, str)}
-        normalized, err = _validate_authorize_params(params)
+        normalized, err = _validate_authorize_params(request, _oauth_fields(raw_params))
         if err is not None:
             return JSONResponse(
                 {"ok": False, "error": "Invalid authorization request."},
@@ -1742,27 +1752,32 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             )
         try:
             if request.headers.get("content-type", "").startswith("application/json"):
-                raw = await request.json()
-                body: dict[str, str] = {k: v for k, v in raw.items() if isinstance(v, str)}
+                body = _oauth_fields(await request.json())
             else:
-                form = await request.form()
-                body = {k: v for k, v in form.items() if isinstance(v, str)}
+                body = _oauth_fields(await request.form())
         except Exception:
             return JSONResponse({"error": "invalid_request"}, status_code=400)
 
+        if not body:
+            return JSONResponse({"error": "invalid_request"}, status_code=400)
         grant_type = body.get("grant_type", "")
         client_id = body.get("client_id", "")
         client_secret = body.get("client_secret", "")
 
         await asyncio.to_thread(client_store.read_current)
-        if not client_store.verify(client_id, client_secret) or client_store.identity_for(client_id) is None:
+        client = client_store.get(client_id)
+        if (
+            client is None or not client_store.verify(client_id, client_secret)
+            or client_store.identity_for(client_id) is None
+        ):
             auth_events.inc(kind="token", outcome="invalid_client")
             audit.emit("auth.token.fail", client_id=client_id, reason="invalid_client")
             return JSONResponse({"error": "invalid_client"}, status_code=401)
+        if not _valid_target(request, client, body):
+            return JSONResponse({"error": "invalid_target"}, status_code=400)
 
         if grant_type == "client_credentials":
-            client = client_store.get(client_id)
-            if client is None or client.is_connector or client.is_sso_user:
+            if client.is_connector or client.is_sso_user:
                 return JSONResponse({"error": "unauthorized_client"}, status_code=400)
             # 2FA mandatory on every client_credentials exchange (design choice:
             # no non-interactive escape hatch, the operator must re-type a TOTP
@@ -2108,13 +2123,12 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 status_code=400,
             )
         bad = [u for u in redirect_uris
-               if not auth.is_trusted_redirect_uri(u, redirect_origins)]
+               if not auth.is_trusted_redirect_uri(u, redirect_origins, allow_custom_scheme=False)]
         if bad:
             return JSONResponse(
                 {"error": "invalid_redirect_uri",
                  "error_description": (
-                     "one or more redirect_uris are not on the trusted-origin "
-                     "allowlist; add them to server.allowed_origins in beaconmcp.yaml"
+                     "Use HTTPS callbacks on trusted origins or local loopback HTTP callbacks."
                  ),
                  "rejected_redirect_uris": bad},
                 status_code=400,
