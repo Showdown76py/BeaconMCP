@@ -1465,21 +1465,30 @@ def test_asset_urls_carry_a_fingerprint(tmp_path, monkeypatch):
 def test_fingerprint_changes_when_an_asset_changes(tmp_path, monkeypatch):
     from beaconmcp.dashboard import app as dashboard_app
 
-    before = dashboard_app._compute_asset_version()
-    static_dir = dashboard_app._DASHBOARD_DIR / "static"
+    # concurrent interpreters may be serving or testing the source directory
+    monkeypatch.setattr(dashboard_app, "_DASHBOARD_DIR", tmp_path)
+    static_dir = tmp_path / "static"
+    shutil.copytree(Path(dashboard_app.__file__).parent / "static", static_dir)
     target = static_dir / "app.css"
     original = target.stat()
-    # Push past the newest file in the directory, not just past this one:
-    # the fingerprint is the directory maximum, so bumping a file that is
-    # not currently the newest changes nothing and the assertion below
-    # would fail for a reason that has nothing to do with fingerprinting.
+    before = dashboard_app._compute_asset_version()
     newest = max(p.stat().st_mtime for p in static_dir.iterdir() if p.is_file())
-    try:
-        os.utime(target, (original.st_atime, newest + 120))
-        assert dashboard_app._compute_asset_version() != before
-    finally:
-        os.utime(target, (original.st_atime, original.st_mtime))
+    os.utime(target, (original.st_atime, newest + 120))
+    assert dashboard_app._compute_asset_version() != before
+    os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
     assert dashboard_app._compute_asset_version() == before
+
+    target.write_bytes(b"X" + target.read_bytes()[1:])
+    os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert dashboard_app._compute_asset_version() != before
+
+
+@pytest.mark.parametrize("query", ["prev=demo", "v=old", "v=", "v=old&v=older"])
+def test_stale_asset_urls_do_not_pin_the_current_content(tmp_path, monkeypatch, query):
+    client, _ = _make_client(tmp_path, monkeypatch)
+    response = client.get(f"/app/static/app.css?{query}")
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-cache"
 
 
 def test_versioned_assets_are_cacheable_forever(tmp_path, monkeypatch):

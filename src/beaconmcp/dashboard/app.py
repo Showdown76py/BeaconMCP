@@ -8,6 +8,7 @@ Builds the route list and dependencies. Mounted under ``/app/*`` from
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import re
@@ -387,31 +388,17 @@ def _step_up_error(
 
 
 def _compute_asset_version() -> str:
-    """Fingerprint the static bundle, for cache-busting query strings.
-
-    Starlette serves static files with ``ETag``/``Last-Modified`` but no
-    ``Cache-Control``, which leaves browsers on *heuristic* freshness: an
-    asset untouched for weeks is reused for a long time without ever
-    revalidating. That was survivable when upgrading meant an operator
-    running commands by hand; now that the server can update itself, the
-    next page load would happily keep executing the previous release's
-    JavaScript against a new backend.
-
-    Stamping the URLs with a fingerprint fixes it deterministically -- new
-    bytes mean a new URL, which no cache can satisfy from an old entry --
-    and lets the files themselves be cached hard (see
-    :class:`_ImmutableStaticFiles`). Newest mtime in the directory is
-    enough: a ``git pull`` rewrites the files it changes.
-    """
+    # packaged files may share a timestamp across builds
+    bundle = hashlib.sha256()
     try:
-        newest = max(
-            p.stat().st_mtime
-            for p in (_DASHBOARD_DIR / "static").iterdir()
-            if p.is_file()
-        )
-    except (OSError, ValueError):
+        for path in sorted((_DASHBOARD_DIR / "static").iterdir()):
+            if path.is_file():
+                bundle.update(path.name.encode())
+                bundle.update(str(path.stat().st_mtime_ns).encode())
+                bundle.update(hashlib.sha256(path.read_bytes()).digest())
+    except OSError:
         return "0"
-    return format(int(newest), "x")
+    return bundle.hexdigest()[:16]
 
 
 #: Computed once per process: a restart is exactly when the bundle can change.
@@ -432,7 +419,7 @@ class _ImmutableStaticFiles(StaticFiles):
             full_path, stat_result, scope, *args, **kwargs
         )
         query = scope.get("query_string") or b""
-        versioned = b"v=" in query
+        versioned = ASSET_VERSION != "0" and query == f"v={ASSET_VERSION}".encode()
         response.headers.setdefault(
             "Cache-Control",
             "public, max-age=31536000, immutable" if versioned else "no-cache",
