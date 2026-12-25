@@ -1,133 +1,153 @@
-"""Generic IPMI 2.0 backend, shelling out to the ``ipmitool`` binary.
-
-Requires ``ipmitool`` on the host running BeaconMCP. The backend is
-direct-only: if the BMC is not reachable from the server, deploy
-BeaconMCP on a host that is. SSH-jump tunneling is not supported here
-(PRs welcome).
-"""
+"""Direct IPMI 2.0 over LAN using the local ipmitool executable."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
+import re
 from typing import Any
 
 from ..config import BMCDevice, Config
 
+_TIMEOUT = 30
+_MAX_OUTPUT = 1024 * 1024
+
 
 class GenericIPMIBackend:
-    """IPMI 2.0 backend via local ``ipmitool``."""
-
-    type: str = "ipmi"
+    type = "ipmi"
+    verify_tls = None
 
     def __init__(self, device: BMCDevice, config: Config) -> None:
         self.id = device.id
         self._device = device
-        self._config = config
+        self._slots = asyncio.Semaphore(2)
+        self._power_lock = asyncio.Lock()
 
     def _argv(self, *extra: str) -> list[str]:
-        """Build the ipmitool argv.
-
-        The BMC password is deliberately NOT passed as ``-P <password>``:
-        argv is world-readable through ``/proc/<pid>/cmdline`` (``ps aux``),
-        so every local user on the host could read the BMC admin password
-        for as long as the call ran. ``-E`` makes ipmitool pick it up from
-        the ``IPMI_PASSWORD`` environment variable instead, which is only
-        readable by the process owner and root. See :meth:`_env`.
-        """
         return [
             "ipmitool",
-            "-H", self._device.host,
-            "-U", self._device.user,
+            "-H",
+            self._device.host,
+            "-U",
+            self._device.user,
             "-E",
-            "-I", "lanplus",
+            "-I",
+            "lanplus",
             *extra,
         ]
 
     def _env(self) -> dict[str, str]:
-        """Child environment carrying the BMC password out of band."""
-        env = dict(os.environ)
-        env["IPMI_PASSWORD"] = self._device.password or ""
-        return env
+        # inherited IPMITOOL_PASSWORD takes precedence over IPMI_PASSWORD
+        return {
+            "PATH": os.environ.get("PATH", os.defpath),
+            "LC_ALL": "C",
+            "IPMI_PASSWORD": self._device.password,
+        }
 
     async def _run(self, *extra: str) -> dict[str, Any]:
-        argv = self._argv(*extra)
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *argv,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=self._env(),
-            )
-            stdout_b, stderr_b = await proc.communicate()
+            async with asyncio.timeout(_TIMEOUT), self._slots:
+                return await self._execute(*extra)
         except FileNotFoundError:
-            return {"error": "ipmitool is not installed on this host."}
-        except Exception as exc:
-            return {"error": f"ipmitool call failed: {exc}"}
-
-        stdout = (stdout_b or b"").decode("utf-8", errors="replace").strip()
-        stderr = (stderr_b or b"").decode("utf-8", errors="replace").strip()
-
-        if proc.returncode != 0:
             return {
-                "error": stderr or f"ipmitool exited {proc.returncode}.",
-                "stdout": stdout,
+                "error": "ipmitool is not installed on this host.",
+                "code": "missing_binary",
             }
-        return {"stdout": stdout, "stderr": stderr}
+        except TimeoutError:
+            return {"error": "ipmitool timed out.", "code": "timeout"}
+        except Exception:
+            return {"error": "Unable to run ipmitool.", "code": "ipmi_failed"}
+
+    async def _execute(self, *extra: str) -> dict[str, Any]:
+        proc = await asyncio.create_subprocess_exec(
+            *self._argv(*extra),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=self._env(),
+        )
+        output = bytearray()
+        try:
+            assert proc.stdout is not None
+            while chunk := await proc.stdout.read(65536):
+                if len(output) + len(chunk) > _MAX_OUTPUT:
+                    return {
+                        "error": "ipmitool output exceeded the limit.",
+                        "code": "too_large",
+                    }
+                output.extend(chunk)
+            rc = await proc.wait()
+        finally:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                # a full pipe can block wait() even after kill()
+                await proc.communicate()
+
+        if rc != 0:
+            return {
+                "error": f"ipmitool exited {rc}. Check the BMC connection and access.",
+                "code": "ipmi_failed",
+            }
+        text = output.decode("utf-8", errors="replace").strip()
+        if not text and extra[0] != "sel":
+            return {"error": "ipmitool returned no data.", "code": "invalid_response"}
+        return {"stdout": text}
 
     async def server_info(self) -> dict[str, Any]:
         result = await self._run("fru", "list")
-        if "error" in result:
-            return result
-        return {"fru": result["stdout"]}
+        return result if "error" in result else {"fru": result["stdout"]}
 
     async def health(self) -> dict[str, Any]:
         result = await self._run("sdr", "elist")
-        if "error" in result:
-            return result
-        return {"sensors": result["stdout"]}
+        return result if "error" in result else {"sensors": result["stdout"]}
 
     async def power_status(self) -> dict[str, Any]:
         result = await self._run("chassis", "power", "status")
         if "error" in result:
-            return result
-        text = result["stdout"].lower()
-        if "is on" in text:
-            state = "on"
-        elif "is off" in text:
-            state = "off"
-        else:
-            state = "unknown"
-        return {"power_status": state, "raw": result["stdout"]}
+            return {**result, "power_status": "unknown"}
+        match = re.fullmatch(
+            r"Chassis Power is (on|off)", result["stdout"], re.IGNORECASE
+        )
+        if not match:
+            return {
+                "power_status": "unknown",
+                "code": "invalid_response",
+                "error": "ipmitool returned an unknown power state.",
+            }
+        return {"power_status": match[1].lower(), "raw": result["stdout"]}
 
-    async def power_on(self) -> dict[str, Any]:
-        result = await self._run("chassis", "power", "on")
+    async def _power(self, operation: str, action: str) -> dict[str, Any]:
+        if self._power_lock.locked():
+            return {"error": "A power action is in progress.", "code": "busy"}
+        async with self._power_lock:
+            result = await self._run("chassis", "power", operation)
         if "error" in result:
-            return result
-        return {"action": "power_on", "result": "success", "raw": result["stdout"]}
-
-    async def power_off(self, force: bool = False) -> dict[str, Any]:
-        op = "off" if force else "soft"
-        result = await self._run("chassis", "power", op)
-        if "error" in result:
-            return result
+            return {**result, "state": "unknown"}
         return {
-            "action": "power_off",
-            "force": force,
+            "action": action,
             "result": "success",
+            "state": "requested",
             "raw": result["stdout"],
         }
 
+    async def power_on(self) -> dict[str, Any]:
+        return await self._power("on", "power_on")
+
+    async def power_off(self, force: bool = False) -> dict[str, Any]:
+        result = await self._power("off" if force else "soft", "power_off")
+        if "error" not in result:
+            result["force"] = force
+        return result
+
     async def power_reset(self) -> dict[str, Any]:
-        result = await self._run("chassis", "power", "reset")
-        if "error" in result:
-            return result
-        return {"action": "power_reset", "result": "success", "raw": result["stdout"]}
+        return await self._power("reset", "power_reset")
 
     async def event_log(self, limit: int = 50) -> dict[str, Any]:
-        result = await self._run("sel", "list")
+        limit = max(1, min(limit, 200))
+        result = await self._run("sel", "list", "last", str(limit))
         if "error" in result:
             return result
-        lines = [ln for ln in result["stdout"].splitlines() if ln.strip()]
-        events = lines[-limit:] if len(lines) > limit else lines
+        events = [ln for ln in result["stdout"].splitlines() if ln.strip()][-limit:]
         return {"events": events, "total": len(events)}
