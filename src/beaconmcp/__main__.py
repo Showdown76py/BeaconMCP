@@ -938,14 +938,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             None,
         )
 
-    # Approvals that cleared 2FA but have not been turned into an
-    # authorization code yet. The operator sits on the confirmation screen
-    # (session lifetime, optional passkey enrolment) for as long as they
-    # like; the *code* is only minted when they press "Finish", so its
-    # 60 s OAuth 2.1 lifetime is never burned by a human reading a page.
-    #
-    # In-memory and single-use on purpose: a ticket that survives a restart
-    # would be a standing authorization nobody asked for.
+    # single-use tickets die on restart and the 60 s code TTL starts only on approval
     pending_authorizations: dict[str, tuple[dict[str, str], float, bool]] = {}
     PENDING_AUTHORIZATION_TTL = 600.0
 
@@ -1169,11 +1162,14 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             normalized["code_challenge"],
             normalized["code_challenge_method"],
         )
-        query = {"code": code}
+        return _authorization_callback(normalized, {"code": code})
+
+    def _authorization_callback(normalized: dict[str, str], query: dict[str, str]) -> Response:
+        redirect_uri = normalized["redirect_uri"]
         if normalized["state"]:
             query["state"] = normalized["state"]
-        parsed = urlparse(redirect_uri)
-        sep = "&" if parsed.query else "?"
+        _, question, existing = redirect_uri.partition("?")
+        sep = "?" if not question else "&" if existing else ""
         location = f"{redirect_uri}{sep}{urlencode(query)}"
         return Response(status_code=302, headers={
             "Location": location, **oauth_ui.SENSITIVE_HEADERS,
@@ -1290,14 +1286,14 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         return _authorize_approved(request, normalized)
 
     async def oauth_authorize_finalize(request: Request) -> Response:
-        """Turn an approved ticket into an authorization code and redirect."""
         form = await request.form()
-        ticket_raw = form.get("ticket", "")
+        tickets = form.getlist("ticket")
+        ticket_raw = tickets[0] if len(tickets) == 1 else ""
         ticket = ticket_raw.strip() if isinstance(ticket_raw, str) else ""
         bind_owner = pending_binds.pop(ticket, None) if ticket else None
         normalized = _consume_pending(ticket) if ticket else None
         if normalized is None:
-            return JSONResponse(
+            return _sensitive_json(
                 {
                     "error": "invalid_request",
                     "error_description": (
@@ -1307,6 +1303,20 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 },
                 status_code=400,
             )
+        # older review pages sent just a ticket
+        decisions = form.getlist("decision")
+        if decisions not in ([], ["allow"], ["deny"]):
+            return _sensitive_json({"error": "invalid_request"}, status_code=400)
+
+        # CLI revocation or a callback change can land during review
+        _, invalid = _validate_authorize_params(normalized)
+        if invalid is not None:
+            invalid.headers.update(oauth_ui.SENSITIVE_HEADERS)
+            return invalid
+        if decisions == ["deny"]:
+            audit.emit("auth.authorize.denied", client_id=normalized["client_id"], ip=_ip(request))
+            return _authorization_callback(normalized, {"error": "access_denied"})
+
         if bind_owner is not None:
             try:
                 bound = client_store.bind_owner(normalized["client_id"], bind_owner)
@@ -1329,7 +1339,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 )
             if not bound:
                 # another sso account finished first
-                return JSONResponse(
+                return _sensitive_json(
                     {
                         "error": "access_denied",
                         "error_description": "This connector belongs to another account.",
