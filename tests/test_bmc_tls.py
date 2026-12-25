@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 from beaconmcp.bmc.hp_ilo import HPILOBackend
+from beaconmcp.bmc.redfish import RedfishBackend
 from beaconmcp.config import BMCDevice
 
 
@@ -245,3 +246,28 @@ async def test_real_ssh_hop_verifies_controller_and_closes_each_session(
             connection.abort()
         listener.close()
         await listener.wait_closed()
+
+
+@pytest.mark.parametrize(
+    ("trusted", "verify"), [(True, True), (False, True), (False, False)]
+)
+async def test_redfish_tls(controller, monkeypatch, trusted, verify):
+    address, requests = controller
+    if not trusted:
+        monkeypatch.delenv("SSL_CERT_FILE")
+    device = BMCDevice(
+        "rack",
+        "redfish",
+        f"{address[0]}:{address[1]}",
+        "reader",
+        "dummy",
+        verify_tls=verify,
+    )
+    result = await RedfishBackend(device, MagicMock()).power_status()
+    if trusted or not verify:
+        assert result["power_status"] == "off"
+        assert requests == ["/redfish/v1/Systems", "/redfish/v1/Systems/A"]
+    else:
+        assert result.get("code") == "tls"
+        assert "127.0.0.1" not in str(result)
+        assert requests == []
