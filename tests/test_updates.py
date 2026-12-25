@@ -1111,6 +1111,7 @@ def test_watchdog_keeps_a_healthy_update(tmp_path, checkout, upstream):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert calls.splitlines() == ["systemctl restart beaconmcp"]
     assert status["outcome"] == "healthy" and status["to"] == to_sha
+    assert (checkout / updates.STATUS_FILE).stat().st_mode & 0o777 == 0o600
     assert status["revision_verified"] is False
     assert status["initial_restart_succeeded"] is True
     assert status["service_healthy"] is True
@@ -2089,3 +2090,73 @@ def test_a_separate_updater_cannot_race_the_same_checkout(checkout, upstream, st
     finally:
         os.close(fd)
     assert updates.apply_update(install=_install(checkout)).ok
+
+
+def test_restart_state_is_committed_before_scheduling_and_not_clobbered(
+    checkout, upstream, monkeypatch, stub_side_effects,
+):
+    _advance(upstream, "target")
+    updates.configure(health_url="http://127.0.0.1:8420/health")
+    observed = []
+
+    def schedule(service, delay, watchdog):
+        observed.append(updates.last_update_status(checkout))
+        updates._write_status(checkout, {
+            "at": int(time.time()), "from": watchdog.from_sha, "to": watchdog.to_sha,
+            "outcome": "healthy", "service_healthy": True, "revision_verified": False,
+        })
+        return "watched"
+
+    monkeypatch.setattr(updates, "_schedule_restart", schedule)
+    result = updates.apply_update(install=_under_systemd(checkout))
+    assert result.ok and result.restart_mode == "watched"
+    assert observed[0] and observed[0]["outcome"] == "pending"
+    assert updates.last_update_status(checkout)["outcome"] == "healthy"
+
+
+def test_restart_state_write_failure_leaves_a_manual_restart(checkout, upstream, monkeypatch, stub_side_effects):
+    _advance(upstream, "target")
+    updates.configure(health_url="http://127.0.0.1:8420/health")
+    monkeypatch.setattr(updates, "_write_status", lambda root, payload: False)
+    monkeypatch.setattr(updates, "_schedule_restart", lambda *args: pytest.fail("untracked restart"))
+    result = updates.apply_update(install=_under_systemd(checkout))
+    assert result.ok and not result.restart_scheduled and result.code == "restart_status_unavailable"
+    assert "systemctl restart" in result.message and _head(checkout) == _head(upstream)
+
+
+def test_update_status_is_owner_only_and_cannot_follow_a_symlink(tmp_path):
+    other = tmp_path / "other.json"
+    other.write_text('{"outcome":"healthy","other":"fixture-secret"}')
+    path = tmp_path / updates.STATUS_FILE
+    path.symlink_to(other)
+    assert "fixture-secret" not in repr(updates.last_update_status(tmp_path))
+    assert updates._write_status(tmp_path, {"outcome": "rolled_back"})
+    assert not path.is_symlink() and (path.stat().st_mode & 0o777) == 0o600
+    assert "fixture-secret" in other.read_text()
+    assert updates.last_update_status(tmp_path)["outcome"] == "rolled_back"
+
+
+def test_future_or_invalid_pending_time_never_permits_a_second_update(tmp_path):
+    for timestamp in (int(time.time()) + 15, "invalid"):
+        updates._write_status(tmp_path, {"outcome": "pending", "at": timestamp})
+        assert updates._watchdog_in_flight(tmp_path)
+
+
+def test_unrecognized_or_oversized_status_requires_manual_review(tmp_path):
+    path = tmp_path / updates.STATUS_FILE
+    for value in ("not json", " " * 4097 + "{}", '{"outcome":"unexpected"}'):
+        path.write_text(value)
+        assert updates._watchdog_in_flight(tmp_path) == {"outcome": "invalid_status"}
+    path.write_text('{"outcome":"healthy","other":"fixture-secret"}')
+    assert updates.last_update_status(tmp_path) == {"outcome": "healthy"}
+    assert updates._watchdog_in_flight(tmp_path) is None
+
+
+def test_a_failed_restart_request_is_not_left_pending(checkout, upstream, monkeypatch, stub_side_effects):
+    _advance(upstream, "target")
+    updates.configure(health_url="http://127.0.0.1:8420/health")
+    monkeypatch.setattr(updates, "_schedule_restart", lambda *args: None)
+    result = updates.apply_update(install=_under_systemd(checkout))
+    assert result.ok and not result.restart_scheduled
+    assert updates.last_update_status(checkout)["outcome"] == "restart_not_scheduled"
+    assert updates._watchdog_in_flight(checkout) is None

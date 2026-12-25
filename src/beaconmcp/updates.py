@@ -30,12 +30,15 @@ broken dashboard or a failed tool call.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -590,6 +593,8 @@ def check_for_update(
         if cached is None:
             return None
         ttl = FAILED_CHECK_TTL_SECONDS if cached.error else CHECK_TTL_SECONDS
+        if cached.last_update and cached.last_update.get("outcome") in {"pending", "invalid_status"}:
+            ttl = min(ttl, 15)
         return cached if 0 <= time.time() - cached.checked_at < ttl else None
 
     if not force and install is None:
@@ -738,16 +743,17 @@ def _ahead_behind(root: Path, sha: str) -> tuple[int, int] | None:
 def _watchdog_in_flight(root: Path) -> dict[str, Any] | None:
     """The last update's status while its post-restart watchdog may still act."""
     status = last_update_status(root)
-    if not status or status.get("outcome") != "pending":
+    if not status or status["outcome"] == "invalid_status":
+        return status
+    if status["outcome"] != "pending":
         return None
-    try:
-        age = time.time() - float(status.get("at", 0))
-    except (TypeError, ValueError):
-        return None
-    return status if 0 <= age < _WATCHDOG_WINDOW_SECONDS else None
+    # a backward clock adjustment must not unlock an active watchdog
+    return status if time.time() - status["at"] < _WATCHDOG_WINDOW_SECONDS else None
 
 
 def _in_flight_message(status: dict[str, Any]) -> str:
+    if status["outcome"] == "invalid_status":
+        return f"cannot verify the previous update. Inspect {STATUS_FILE} and the restart unit manually"
     return (
         f"the previous update ({str(status.get('to', ''))[:12]}) is still being "
         "checked after its restart; wait for it to finish (the outcome lands in "
@@ -755,18 +761,54 @@ def _in_flight_message(status: dict[str, Any]) -> str:
     )
 
 
+_STATUS_OUTCOMES = {
+    "pending", "healthy", "unwatched", "restart_not_scheduled", "superseded",
+    "rolled_back", "rollback_failed", "rollback_dirty", "rollback_dependencies_failed",
+    "rollback_restart_failed", "rollback_unhealthy",
+}
+
+
 def last_update_status(root: Path | None) -> dict[str, Any] | None:
     """How the last self-update ended, as written by the restart watchdog."""
     if root is None:
         return None
     path = root / STATUS_FILE
+    invalid = {"outcome": "invalid_status"}
     try:
-        import json
-
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return invalid
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            return invalid
+        data = json.loads(raw)
+    except FileNotFoundError:
         return None
-    return data if isinstance(data, dict) else None
+    except (OSError, ValueError, RecursionError):
+        return invalid
+    if not isinstance(data, dict):
+        return invalid
+    outcome = data.get("outcome")
+    if not isinstance(outcome, str) or outcome not in _STATUS_OUTCOMES:
+        return invalid
+    result: dict[str, Any] = {"outcome": outcome}
+    if "at" in data or outcome == "pending":
+        at = data.get("at")
+        if type(at) is not int or not 0 < at < 2**53:
+            return invalid
+        result["at"] = at
+    for key in ("from", "to"):
+        if key in data:
+            if not isinstance(data[key], str) or not re.fullmatch(r"[a-f0-9]{1,64}", data[key]):
+                return invalid
+            result[key] = data[key]
+    for key in ("initial_restart_succeeded", "service_healthy", "rollback_dependencies_restored"):
+        if key in data and (data[key] is None or isinstance(data[key], bool)):
+            result[key] = data[key]
+    if "revision_verified" in data:
+        result["revision_verified"] = False
+    return result
 
 
 def _check_uncached(
@@ -995,6 +1037,7 @@ def _startup_check_command(install: Installation, config_path: Path | None) -> l
 #: expands ``${VAR}`` (and collapses ``$$``) in the ExecStart of the
 #: transient unit before ``sh`` sees it, so ``${10}`` would arrive empty.
 _WATCHDOG_SCRIPT = r"""
+umask 077
 delay=$1 service=$2 url=$3 root=$4 from=$5 to=$6 py=$7 status=$8 wait=$9
 shift 9
 settle=$1
@@ -1004,9 +1047,13 @@ initial_restart_succeeded=null
 rollback_dependencies_restored=null
 service_healthy=null
 write_status() {
+  tmp=$(mktemp "$status.XXXXXX") || { log "cannot create restart status"; return 1; }
   printf '{"at": %s, "from": "%s", "to": "%s", "outcome": "%s", "revision_verified": false, "initial_restart_succeeded": %s, "rollback_dependencies_restored": %s, "service_healthy": %s}\n' \
     "$(date +%s)" "$from" "$to" "$1" "$initial_restart_succeeded" \
-    "$rollback_dependencies_restored" "$service_healthy" > "$status.tmp" && mv "$status.tmp" "$status"
+    "$rollback_dependencies_restored" "$service_healthy" > "$tmp" && mv -f "$tmp" "$status" && return 0
+  rm -f "$tmp"
+  log "cannot persist restart status"
+  return 1
 }
 expect_head() {
   if ! head=$(git -C "$root" rev-parse HEAD); then
@@ -1167,13 +1214,27 @@ class _Watchdog:
     settle_seconds: int = _SETTLE_SECONDS
 
 
-def _write_status(root: Path, payload: dict[str, Any]) -> None:
-    import json
-
+def _write_status(root: Path, payload: dict[str, Any]) -> bool:
     try:
-        (root / STATUS_FILE).write_text(json.dumps(payload) + "\n", encoding="utf-8")
+        fd, tmp = tempfile.mkstemp(prefix=STATUS_FILE + ".", dir=root)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(payload) + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(tmp, root / STATUS_FILE)
+        except OSError:
+            Path(tmp).unlink(missing_ok=True)
+            raise
+        if os.name == "posix":
+            directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _schedule_restart(
@@ -1493,17 +1554,24 @@ def _apply_update_locked(
                 from_sha=from_ref, to_sha=to_sha, python=install.python,
                 pip=_pip_command(install),
             )
-        mode = _schedule_restart(install.service, restart_delay, watchdog)
+        # a fast watchdog can finish before the scheduling command returns
+        status = {
+            "at": int(time.time()), "from": from_ref, "to": to_sha,
+            "outcome": "pending", "revision_verified": False,
+        }
+        persisted = _write_status(root, status)
+        mode = _schedule_restart(install.service, restart_delay, watchdog) if persisted else None
         scheduled = mode is not None
         watched = mode == "watched"
         result.restart_mode = mode
         result.restart_scheduled = scheduled
         result.restart_in_seconds = restart_delay if scheduled else 0
-        if scheduled:
-            _write_status(root, {
-                "at": int(time.time()), "from": from_ref, "to": to_sha,
-                "outcome": "pending" if watched else "unwatched",
-            })
+        if persisted and not watched:
+            status["outcome"] = "unwatched" if scheduled else "restart_not_scheduled"
+            persisted = _write_status(root, status)
+        if not persisted:
+            result.code = "restart_status_unavailable"
+            result.steps.append(UpdateStep("write-status", False, f"Could not persist {STATUS_FILE}."))
         result.steps.append(
             UpdateStep(
                 "restart", scheduled,
@@ -1514,11 +1582,13 @@ def _apply_update_locked(
                         if watched else ", without a post-restart health check"
                     )
                 )
-                if scheduled else "could not schedule a restart (no systemctl)",
+                if scheduled else "restart not scheduled",
             )
         )
 
     bits = [f"Updated {result.from_ref} -> {result.to_ref} ({target.name})."]
+    if result.code == "restart_status_unavailable":
+        bits.append(f"Could not record the restart state. Check {STATUS_FILE} and the service manually.")
     if result.restart_scheduled:
         bits.append(
             f"The service restarts in {restart_delay}s to run the new code."
