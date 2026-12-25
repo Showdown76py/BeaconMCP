@@ -1440,3 +1440,29 @@ async def test_expired_request_never_publishes_or_issues_a_link(env, monkeypatch
         assert transfers.get_download_store().pending_bytes() == 0
     finally:
         auth.current_bearer_token.reset(context)
+
+
+def test_cleanup_refuses_a_recycled_inode_of_a_different_type(tmp_path, monkeypatch):
+    staged = tmp_path / "staged"
+    staged.write_text("fixture")
+    owned = staged.stat()
+    staged.unlink()
+    replacement = tmp_path / "other"
+    replacement.write_text("replacement")
+    staged.symlink_to(replacement)
+    # ext4 can immediately reuse the old regular file's inode
+    monkeypatch.setattr(os.path, "samestat", lambda *_: True)
+    transfers.unlink_owned(staged, owned)
+    assert staged.is_symlink() and staged.read_bytes() == b"replacement"
+
+
+async def test_download_will_not_remove_a_substituted_regular_file(env, tmp_path, monkeypatch):
+    result = await _mint(env)
+    link = transfers.get_download_store().get(result["link_id"])
+    path = link.staged_path
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"replacement")
+    replacement.replace(path)
+    monkeypatch.setattr(os.path, "samestat", lambda *_: True)
+    assert (await env.http.get(result["url"])).status_code == 404
+    assert path.read_bytes() == b"replacement"

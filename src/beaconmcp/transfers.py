@@ -248,9 +248,14 @@ def internal_name(name: str) -> bool:
     return _INTERNAL_NAME.fullmatch(name) is not None
 
 
+def same_staged_file(current: os.stat_result, original: os.stat_result) -> bool:
+    # some filesystems reuse the same inode on the next create
+    return stat.S_ISREG(current.st_mode) and stat.S_ISREG(original.st_mode) and os.path.samestat(current, original)
+
+
 def unlink_owned(path: Path, info: os.stat_result) -> None:
     try:
-        if os.path.samestat(path.lstat(), info):
+        if same_staged_file(path.lstat(), info):
             path.unlink(missing_ok=True)
     except FileNotFoundError:
         pass
@@ -374,7 +379,7 @@ async def _receive_and_push(request: Request, link: UploadLink) -> tuple[dict[st
             return _error("Empty request body."), 400
         if declared is not None and int(declared) != received:
             return _error("Upload length does not match Content-Length."), 400
-        if received != owned.st_size or not os.path.samestat(part.lstat(), owned):
+        if received != owned.st_size or not same_staged_file(part.lstat(), owned):
             return _error("Upload staging file changed."), 500
         publish_noclobber(part, staged)
         published = True
@@ -475,8 +480,8 @@ class DownloadLink:
 
     def matches(self, info: os.stat_result) -> bool:
         return (
-            stat.S_ISREG(info.st_mode)
-            and os.path.samestat(info, self._file_info)
+            same_staged_file(info, self._file_info)
+            and info.st_ctime_ns == self._file_info.st_ctime_ns
             and info.st_size == self.size
             and info.st_mtime_ns == self._file_info.st_mtime_ns
         )
@@ -671,7 +676,8 @@ class DownloadLinkStore:
             link._timer.cancel()
             link._timer = None
         try:
-            unlink_owned(link.staged_path, link._file_info)
+            if link.matches(link.staged_path.lstat()):
+                link.staged_path.unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -733,8 +739,8 @@ class DownloadLinkStore:
                 raise RuntimeError(
                     f"Pending download links already hold {held} staged bytes; "
                     f"{size} more would exceed the {max_total_bytes} byte cap "
-                    "(server.transfers_max_mb counts every staged file). Use "
-                    "or let some expire before minting more."
+                    "(server.transfers_max_mb counts every staged file). "
+                    "Wait for a download to finish or expire before creating another."
                 )
             link_id = link_id or new_link_id()
             if link_id in self._by_id:

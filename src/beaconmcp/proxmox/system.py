@@ -266,7 +266,7 @@ def _sha256_file(path: Path, expected: os.stat_result) -> str:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     fd = os.open(path, flags)
     with os.fdopen(fd, "rb") as f:
-        if not os.path.samestat(os.fstat(fd), expected):
+        if not transfers.same_staged_file(os.fstat(fd), expected):
             raise OSError("Staged file was replaced.")
         remaining = expected.st_size
         while remaining:
@@ -1017,7 +1017,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 return {"status": "error", "error": f"Could not stage the download over SFTP from {host!r}."}
 
             copied = tmp_path.lstat()
-            if not os.path.samestat(owned, copied):
+            if not transfers.same_staged_file(copied, owned):
                 return {"status": "error", "error": "Staging file changed before publication."}
             if copied.st_size > max_bytes:
                 return {"status": "error", "error": too_big()}
@@ -1032,7 +1032,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             if session_owner() != owner:
                 raise PermissionError("The request identity changed while staging the file.")
             actual = tmp_path.lstat()
-            if not os.path.samestat(copied, actual) or copied.st_mtime_ns != actual.st_mtime_ns:
+            if not transfers.same_staged_file(actual, copied) or copied.st_mtime_ns != actual.st_mtime_ns:
                 return {"status": "error", "error": "Staging file changed before publication."}
             try:
                 _publish_staged(tmp_path, local_path, overwrite)
@@ -1431,7 +1431,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                     return error
                 fh.flush()
                 owned = os.fstat(fd)
-            if not os.path.samestat(owned, part.lstat()):
+            if not transfers.same_staged_file(part.lstat(), owned):
                 return {"status": "error", "error": "Staged file changed before publication."}
             if session_owner() != owner:
                 raise PermissionError("The request identity changed during the download.")
