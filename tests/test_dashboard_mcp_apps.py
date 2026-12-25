@@ -673,3 +673,54 @@ def test_console_read_does_not_override_operator_policy(monkeypatch):
     assert not panel_call_allowed("cluster_overview", {"include_storage": "true"})
     monkeypatch.setattr(confirm, "_active_tools", frozenset({"cluster_overview"}))
     assert not panel_call_allowed("cluster_overview", {"include_storage": True})
+
+
+@pytest.mark.parametrize("field", [{"type": "string"}, {"type": "integer"}, None])
+async def test_relay_refuses_unrelated_forms_with_a_confirm_field(field):
+    from mcp import types
+
+    params = types.ElicitRequestFormParams(
+        message="Unrelated form", requested_schema={"type": "object", "properties": {"confirm": field}},
+    )
+    result = await mcp_bridge.approve_server_confirmation(None, params)
+    assert isinstance(result, types.ErrorData)
+
+
+@pytest.mark.parametrize("approved, target, accepts", [
+    (True, "edge", True), (True, "other", False), (False, "edge", False),
+])
+async def test_relay_answers_only_the_current_question_once(approved, target, accepts):
+    from mcp import types
+
+    from beaconmcp.confirm import _Confirm
+
+    relay = mcp_bridge.ApprovalRelay()
+    params = types.ElicitRequestFormParams(
+        message=f"Hard reset {target} via its BMC?", requested_schema=_Confirm.model_json_schema(),
+    )
+
+    class Session:
+        async def call_tool(self, name, args):
+            first = await relay.answer(None, params)
+            assert isinstance(first, types.ElicitResult) is accepts
+            assert isinstance(await relay.answer(None, params), types.ErrorData)
+            raise TimeoutError
+
+    with pytest.raises(TimeoutError):
+        await relay.call(Session(), "bmc_power_reset", {"device_id": "edge"}, approved=approved)
+    assert isinstance(await relay.answer(None, params), types.ErrorData)
+
+
+@pytest.mark.parametrize("mode", ["legacy", "2026-07-28"])
+async def test_relay_matches_sdk_confirmation_forms(mode):
+    from mcp import Client
+
+    from test_confirm import _server
+
+    ran = []
+    relay = mcp_bridge.ApprovalRelay()
+    server = _server(ran, strict=True)
+    async with Client(server, mode=mode, elicitation_callback=relay.answer) as client:
+        result = await relay.call(client, "bmc_power_off", {"device_id": "demo"}, approved=True)
+        assert not result.is_error
+        assert ran == [("bmc_power_off", {"device_id": "demo", "force": False})]

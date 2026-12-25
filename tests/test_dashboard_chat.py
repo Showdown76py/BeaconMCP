@@ -1124,3 +1124,40 @@ async def test_confirmation_ids_are_unique_and_session_scoped():
     assert store.resolve(call_id=c, session_id="test-b", approved=False)
     assert await cf is False
     assert not store.pending_for("test-a")
+
+
+@pytest.mark.parametrize("change", ["arguments", "signout", "revocation", "none"])
+def test_confirmation_rechecks_the_request_after_waiting(app_and_client, deps, engine, change):
+    import asyncio
+
+    _, client = app_and_client
+    csrf = _login(client)
+    conv_id = client.post(
+        "/app/api/conversations", headers={"X-CSRF-Token": csrf}, json={},
+    ).json()["conversation"]["id"]
+    received = []
+
+    async def run(turn):
+        session = deps.session_store.list_for_client("c")[0]
+        req = ToolConfirmRequired("demo", "proxmox_vm_stop", {"node": "lab", "vmid": 100})
+        yield req
+        decision = asyncio.create_task(turn.confirm_tool(req))
+        await asyncio.sleep(0)
+        call_id, = deps.confirmations.pending_for(session.session_id)
+        if change == "arguments":
+            req.args["vmid"] = 101
+        elif change == "signout":
+            deps.session_store.delete(session.session_id)
+        elif change == "revocation":
+            deps.token_store.revoke(turn.bearer)
+        assert deps.confirmations.resolve(call_id=call_id, session_id=session.session_id, approved=True)
+        received.append(await decision)
+
+    engine.run = run
+    response = client.post(
+        "/app/api/chat/stream", headers={"X-CSRF-Token": csrf},
+        json={"conversation_id": conv_id, "content": "stop guest 100"},
+    )
+    assert response.status_code == 200
+    assert received == [change == "none"]
+    assert not any(name == "error" for name, _ in _parse_sse(response.text))

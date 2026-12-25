@@ -44,20 +44,40 @@ CLIENT_EXTENSIONS: dict[str, dict[str, Any]] = {UI_EXTENSION_ID: _UI_CAPABILITY}
 async def approve_server_confirmation(
     context: Any, params: types.ElicitRequestParams,
 ) -> types.ElicitResult | types.ErrorData:
-    """Answer the server's yes/no dialog (``confirm.confirm_destructive``) with yes.
-
-    Only safe because every dashboard path that reaches a tool the server
-    would ask about has already put it in front of the human: the chat card
-    (``chat._tool_call_requires_confirmation`` includes the server rule) or a
-    click in a panel (``chat.panel_call_allowed``). Anything that is not the
-    plain ``confirm`` form is refused.
-    """
+    """Encode an existing decision for BeaconMCP's boolean form."""
     if not isinstance(params, types.ElicitRequestFormParams):
         return types.ErrorData(code=types.INVALID_REQUEST, message="Only the confirm form is supported")
     props = (params.requested_schema or {}).get("properties", {})
-    if set(props) != {"confirm"}:
+    if (
+        not isinstance(props, dict)
+        or set(props) != {"confirm"}
+        or not isinstance(props["confirm"], dict)
+        or props["confirm"].get("type") != "boolean"
+    ):
         return types.ErrorData(code=types.INVALID_REQUEST, message="Only the confirm form is supported")
     return types.ElicitResult(action="accept", content={"confirm": True})
+
+
+class ApprovalRelay:
+    """One dashboard turn has one MCP session and executes calls serially."""
+
+    def __init__(self) -> None:
+        self._question: str | None = None
+
+    async def answer(self, context: Any, params: types.ElicitRequestParams) -> types.ElicitResult | types.ErrorData:
+        question, self._question = self._question, None
+        if question is None or params.message != question:
+            return types.ErrorData(code=types.INVALID_REQUEST, message="No matching approved tool call")
+        return await approve_server_confirmation(context, params)
+
+    async def call(self, session: ClientSession, name: str, args: dict, *, approved: bool) -> types.CallToolResult:
+        from ..confirm import _message
+
+        self._question = _message(name, args) if approved is True else None
+        try:
+            return await session.call_tool(name, args)
+        finally:
+            self._question = None
 
 
 @asynccontextmanager
@@ -77,7 +97,7 @@ async def open_session(
 
     ``elicitation_callback`` makes the session declare form elicitation and
     answers the server's confirmation dialogs (see
-    :func:`approve_server_confirmation`).
+    :class:`ApprovalRelay`).
     """
     extra: dict[str, Any] = {}
     if elicitation_callback is not None:

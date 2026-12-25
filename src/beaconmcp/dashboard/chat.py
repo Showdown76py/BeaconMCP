@@ -736,7 +736,7 @@ class GeminiChatEngine:
         # ``generate_content_stream`` call until no function_call remains.
         try:
             from .mcp_bridge import (
-                approve_server_confirmation,
+                ApprovalRelay,
                 call_result_to_wire,
                 open_session,
                 ui_resource_uri,
@@ -757,16 +757,7 @@ class GeminiChatEngine:
         # tools point at instead of showing their JSON. It initializes
         # before yielding, so handshake failures surface when entering it;
         # the stack keeps them reportable as an ErrorEvent.
-        approval_in_flight = False
-
-        async def _answer_server(context, params):
-            if not approval_in_flight:
-                from mcp import types as mcp_types
-                return mcp_types.ErrorData(
-                    code=mcp_types.INVALID_REQUEST, message="No current approved tool call",
-                )
-            return await approve_server_confirmation(context, params)
-
+        relay = ApprovalRelay()
         stack = AsyncExitStack()
         try:
             session = await stack.enter_async_context(
@@ -779,7 +770,7 @@ class GeminiChatEngine:
                     # the server's own dialog would ask (see
                     # _tool_call_requires_confirmation), so accept it and
                     # keep working under server.confirm_strict.
-                    elicitation_callback=_answer_server,
+                    elicitation_callback=relay.answer,
                 )
             )
             # Already initialized: returns the cached handshake result.
@@ -1058,9 +1049,7 @@ class GeminiChatEngine:
                                     approved = False
                                 else:
                                     try:
-                                        approved = bool(
-                                            await turn.confirm_tool(req)
-                                        )
+                                        approved = (await turn.confirm_tool(req)) is True
                                     except asyncio.CancelledError:
                                         raise
                                     except Exception:  # noqa: BLE001
@@ -1096,8 +1085,9 @@ class GeminiChatEngine:
 
                             ui: dict[str, Any] | None = None
                             try:
-                                approval_in_flight = needs_confirmation and approved
-                                result = await session.call_tool(name, args)
+                                result = await relay.call(
+                                    session, name, args, approved=needs_confirmation and approved,
+                                )
                                 payload = _mcp_call_result_to_response(result)
                                 status = (
                                     "error"
@@ -1118,8 +1108,6 @@ class GeminiChatEngine:
                             except Exception as e:  # noqa: BLE001
                                 payload = {"error": str(e)}
                                 status = "error"
-                            finally:
-                                approval_in_flight = False
                             duration = int((time.monotonic() - start) * 1000)
 
                             yield ToolCallEnd(

@@ -1635,7 +1635,18 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                 try:
                     if original is not req or _confirmation_snapshot(req) != snapshot:
                         return False
-                    return (await asyncio.wait_for(fut, timeout=300)) is True
+                    if (await asyncio.wait_for(fut, timeout=300)) is not True:
+                        return False
+                    # the turn can outlive a session or its original bearer
+                    current = _load_session(request, deps)
+                    return (
+                        current is not None
+                        and current.client_id == session.client_id
+                        and current.session_id == session.session_id
+                        and current.mcp_bearer == session.mcp_bearer
+                        and _bearer_live(deps, current)
+                        and _confirmation_snapshot(req) == snapshot
+                    )
                 except asyncio.TimeoutError:
                     return False
                 finally:
