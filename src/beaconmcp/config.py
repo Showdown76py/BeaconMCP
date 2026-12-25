@@ -25,7 +25,7 @@ from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import yaml
 
@@ -682,15 +682,13 @@ class Config:
             )
 
         srv_raw = _mapping(raw.get("server"), "server", ServerConfig.__dataclass_fields__)
-        confirm_tools = srv_raw.get("confirm_tools")
-        if confirm_tools is not None and not isinstance(confirm_tools, list):
-            raise ConfigError("server.confirm_tools must be a list")
+        confirm_tools = _confirmation_tools(srv_raw.get("confirm_tools"))
         tokens_db = _optional_text(srv_raw.get("tokens_db"), "server.tokens_db")
         server = ServerConfig(
             host=validate_bind_host(srv_raw.get("host", "0.0.0.0")),
             port=validate_port(srv_raw.get("port", 8420), "server.port"),
-            allowed_hosts=_str_list(srv_raw.get("allowed_hosts"), "server.allowed_hosts"),
-            allowed_origins=_str_list(srv_raw.get("allowed_origins"), "server.allowed_origins"),
+            allowed_hosts=_allowlist(srv_raw.get("allowed_hosts"), "server.allowed_hosts"),
+            allowed_origins=_allowlist(srv_raw.get("allowed_origins"), "server.allowed_origins", origins=True),
             trusted_proxies=_parse_trusted_proxies(srv_raw.get("trusted_proxies")),
             clients_file=_path(
                 srv_raw.get("clients_file", "/opt/beaconmcp/clients.json"), "server.clients_file"
@@ -717,7 +715,7 @@ class Config:
             ),
             access=_parse_access(srv_raw["access"]) if "access" in srv_raw else None,
             confirm_profile=_parse_confirm_profile(srv_raw.get("confirm_profile")),
-            confirm_tools=_str_list(confirm_tools, "server.confirm_tools") if confirm_tools is not None else None,
+            confirm_tools=confirm_tools,
             confirm_strict=_bool(srv_raw.get("confirm_strict", False), "server.confirm_strict"),
             oidc=_parse_oidc(srv_raw.get("oidc")),
         )
@@ -751,7 +749,7 @@ class Config:
             gemini_api_key=_optional_text(dash_raw.get("gemini_api_key"), "features.dashboard.gemini_api_key") or "",
             limit_5h_usd=_budget(limits_raw.get("per_5h_usd", 2.0), "per_5h_usd"),
             limit_week_usd=_budget(limits_raw.get("per_week_usd", 10.0), "per_week_usd"),
-            public_url=_optional_text(dash_raw.get("public_url"), "features.dashboard.public_url"),
+            public_url=_public_url(dash_raw.get("public_url"), "features.dashboard.public_url"),
             mcp_mode=mode,
         )
         updates_raw = _mapping(feat_raw.get("updates"), "features.updates", UpdatesConfig.__dataclass_fields__)
@@ -865,11 +863,7 @@ class Config:
     def redacted(self) -> dict:
         """Return a dict suitable for printing/logging with secrets masked."""
         def mask(value: str) -> str:
-            if not value:
-                return ""
-            if len(value) <= 4:
-                return "***"
-            return value[:2] + "***" + value[-2:]
+            return "***" if value else ""
 
         return {
             "server": {
@@ -922,19 +916,14 @@ class Config:
                         "client_id": self.server.oidc.client_id,
                         "client_secret": mask(self.server.oidc.client_secret),
                         "scopes": self.server.oidc.scopes,
-                        "redirect_uri": self.server.oidc.redirect_uri
-                        or "(default: <public base>/oauth/oidc/callback)",
+                        "redirect_uri": (
+                            self.server.oidc.redirect_uri.partition("?")[0] if self.server.oidc.redirect_uri
+                            else "(default: <public base>/oauth/oidc/callback)"
+                        ),
                         "token_auth_method": self.server.oidc.token_auth_method,
-                        "allow": [
-                            {
-                                "client": r.client if r.client is not None
-                                else "(identity: sign in as themselves)",
-                                "emails": r.emails,
-                                "groups": r.groups,
-                                "subjects": r.subjects,
-                            }
-                            for r in self.server.oidc.allow
-                        ],
+                        "require_email_verified": self.server.oidc.require_email_verified,
+                        "allow_rules": len(self.server.oidc.allow),
+                        "identity_rules": len(self.server.oidc.identity_rules),
                     }
                     if self.server.oidc.enabled
                     else {"enabled": False}
@@ -1004,7 +993,7 @@ class Config:
                     "require_signed": self.features.updates.require_signed,
                 },
             },
-            "infrastructure": self.infrastructure,
+            "infrastructure": f"({len(self.infrastructure)} entries omitted)",
         }
 
 
@@ -1274,6 +1263,51 @@ def _str_list(value: Any, ctx: str) -> list[str]:
     return [_text(v, f"{ctx}[{i}]").strip() for i, v in enumerate(value)]
 
 
+_AUTHORITY = re.compile(r"(?:[a-zA-Z0-9._-]+|\[[0-9a-fA-F:.]+\])(?::[0-9]{1,5})?")
+
+
+def _allowlist(value: Any, key: str, *, origins: bool = False) -> list[str]:
+    items = _str_list(value, key)
+    for i, item in enumerate(items):
+        authority = item.removesuffix(":*")
+        if origins:
+            scheme, _, authority = authority.partition("://")
+            if scheme not in ("http", "https"):
+                raise ConfigError(f"{key}[{i}]: expected an HTTP or HTTPS origin")
+        if not _AUTHORITY.fullmatch(authority):
+            raise ConfigError(f"{key}[{i}]: expected a host with an optional port")
+        _address(authority, f"{key}[{i}]", port=True)
+        if item.endswith(":*") and urlsplit("//" + authority).port is not None:
+            raise ConfigError(f"{key}[{i}]: use a port or :*")
+    return items
+
+
+def _public_url(value: Any, key: str) -> str | None:
+    public = _optional_text(value, key)
+    if not public:
+        return None
+    origin = public.removesuffix("/")
+    if origin.endswith(":*"):
+        raise ConfigError(f"{key}: a public endpoint needs a concrete port")
+    _allowlist([origin], key, origins=True)
+    return origin
+
+
+def _confirmation_tools(value: Any) -> list[str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ConfigError("server.confirm_tools must be a list")
+    tools = _str_list(value, "server.confirm_tools")
+    if tools:
+        from .tool_annotations import TOOL_ANNOTATIONS
+
+        for i, tool in enumerate(tools):
+            if tool not in TOOL_ANNOTATIONS:
+                raise ConfigError(f"server.confirm_tools[{i}]: unknown tool name")
+    return tools
+
+
 def _parse_access(value: Any) -> AccessPolicy:
     if not isinstance(value, dict) or value.keys() - {"default_role", "clients"}:
         raise ConfigError("server.access must be a mapping with default_role and optional clients.")
@@ -1303,7 +1337,7 @@ def _parse_auth_mode(raw: Any, oidc: OidcConfig) -> str:
     mode = str(raw).strip().lower()
     if mode not in AUTH_MODES:
         raise ConfigError(
-            f"server.auth_mode: expected one of {', '.join(AUTH_MODES)}, got {raw!r}."
+            f"server.auth_mode: expected one of {', '.join(AUTH_MODES)}"
         )
     if mode == "builtin" and oidc.enabled:
         raise ConfigError(
@@ -1334,10 +1368,31 @@ def _oidc_rule_client(entry: dict[str, Any], rctx: str) -> str | None:
     if OIDC_WILDCARD in client and client != OIDC_WILDCARD:
         # no globbing: "abc*" would look like a prefix match it isn't
         raise ConfigError(
-            f"{rctx}.client: {client!r} is ambiguous. use an exact client id "
+            f"{rctx}.client: ambiguous pattern. Use an exact client id "
             f"or \"*\" alone for every client."
         )
     return client
+
+
+def _oidc_url(value: Any, key: str, *, issuer: bool = False) -> str:
+    url = _text(value, key)
+    invalid = ConfigError(f"{key}: expected an https URL without credentials (http only for localhost)")
+    try:
+        parsed = urlsplit(url)
+        local = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+        valid = (
+            (parsed.scheme == "https" or (parsed.scheme == "http" and local))
+            and _AUTHORITY.fullmatch(parsed.netloc)
+            and parsed.port != 0
+            and url.isascii() and url.isprintable()
+            and not re.search(r"[\s\\#]", url)
+            and not (issuer and "?" in url)
+        )
+    except ValueError:
+        raise invalid from None
+    if not valid:
+        raise invalid
+    return url
 
 
 def _parse_oidc(raw: Any) -> OidcConfig:
@@ -1350,26 +1405,16 @@ def _parse_oidc(raw: Any) -> OidcConfig:
         return OidcConfig()
 
     ctx = "server.oidc"
-    issuer = _required(raw, "issuer", ctx).strip()
-    parsed = urlparse(issuer)
-    local = parsed.hostname in ("localhost", "127.0.0.1", "::1")
-    if not parsed.netloc or not (
-        parsed.scheme == "https" or (parsed.scheme == "http" and local)
-    ):
-        raise ConfigError(
-            f"{ctx}.issuer: must be an https URL (http only for localhost), got {issuer!r}."
-        )
-    redirect_uri = raw.get("redirect_uri") or None
+    _check_keys(raw, ctx, OidcConfig.__dataclass_fields__)
+    issuer = _oidc_url(raw.get("issuer"), f"{ctx}.issuer", issuer=True)
+    redirect_uri = _optional_text(raw.get("redirect_uri"), f"{ctx}.redirect_uri")
     if redirect_uri is not None:
-        redirect_uri = str(redirect_uri).strip()
-        rp = urlparse(redirect_uri)
-        if rp.scheme not in ("https", "http") or not rp.netloc:
-            raise ConfigError(f"{ctx}.redirect_uri: must be an absolute URL.")
-    method = str(raw.get("token_auth_method") or "client_secret_basic").strip()
+        redirect_uri = _oidc_url(redirect_uri, f"{ctx}.redirect_uri")
+    method = _text(raw.get("token_auth_method", "client_secret_basic"), f"{ctx}.token_auth_method").strip()
     if method not in OIDC_TOKEN_AUTH_METHODS:
         raise ConfigError(
             f"{ctx}.token_auth_method: expected one of "
-            f"{', '.join(OIDC_TOKEN_AUTH_METHODS)}, got {method!r}."
+            f"{', '.join(OIDC_TOKEN_AUTH_METHODS)}"
         )
     scopes = _str_list(raw.get("scopes"), f"{ctx}.scopes") or [
         "openid", "email", "profile",
@@ -1412,10 +1457,10 @@ def _parse_oidc(raw: Any) -> OidcConfig:
         client_id=_required(raw, "client_id", ctx).strip(),
         client_secret=_required(raw, "client_secret", ctx),
         scopes=scopes,
-        label=str(raw.get("label") or "SSO").strip() or "SSO",
+        label=(_optional_text(raw.get("label"), f"{ctx}.label") or "SSO").strip(),
         redirect_uri=redirect_uri,
         token_auth_method=method,
-        groups_claim=str(raw.get("groups_claim") or "groups").strip() or "groups",
+        groups_claim=_text(raw.get("groups_claim", "groups"), f"{ctx}.groups_claim").strip(),
         require_email_verified=_bool(raw.get("require_email_verified", True), "server.oidc.require_email_verified"),
         allow=rules,
     )
@@ -1460,9 +1505,7 @@ def _verify_ssl(value: Any) -> bool | str:
     if os.path.isfile(path) or os.path.isdir(path):
         return path
     raise ConfigError(
-        f"proxmox.verify_ssl: expected true, false or the path of a CA bundle "
-        f"(e.g. a copy of /etc/pve/pve-root-ca.pem); {raw!r} is not an "
-        "existing file."
+        "proxmox.verify_ssl: expected true, false or an existing CA bundle path"
     )
 
 

@@ -225,3 +225,72 @@ def test_ssh_lookup_by_address_is_not_an_identity_tiebreaker(tmp_path):
     cfg = load(tmp_path, yaml.safe_dump(raw))
     assert cfg.get_ssh_host("another").user == "auditor"
     assert cfg.get_ssh_host_by_address("192.0.2.10") is None
+
+
+def provider(**fields):
+    return {"enabled": True, "issuer": "https://idp.invalid/tenant",
+            "client_id": "client", "client_secret": "fixture",
+            "allow": [{"groups": ["operators"]}], **fields}
+
+
+@pytest.mark.parametrize("fields", [
+    {"issuer": "https://user:fixture-secret@idp.invalid"},
+    {"issuer": "https://idp.invalid?token=fixture-secret"},
+    {"issuer": "https://idp.invalid/#fragment"},
+    {"issuer": "https://idp.invalid:99999"},
+    {"issuer": "https://idp.invalid\\name"},
+    {"issuer": "https://idp.invalid:bad"},
+    {"redirect_uri": "http://remote.invalid/oauth/oidc/callback"},
+    {"redirect_uri": "https://beacon.invalid/oauth/oidc/callback#fragment"},
+    {"redirect_uri": True},
+    {"require_verified_email": False},
+    {"groups_claim": ["roles"]},
+    {"allow": [{"groups": [1]}]},
+    {"allow": [{"emails": [None]}]},
+])
+def test_oidc_rejects_ambiguous_endpoints_and_non_string_identities(tmp_path, fields):
+    with pytest.raises(ConfigError, match="server.oidc") as err:
+        load_data(tmp_path, sections={"server": {"oidc": provider(**fields)}})
+    assert "fixture-secret" not in str(err.value)
+
+
+def test_oidc_keeps_local_development_and_explicit_provider_paths(tmp_path):
+    explicit = provider(issuer="http://[::1]:8000/tenant", redirect_uri="http://localhost:8420/oauth/oidc/callback")
+    cfg = load_data(tmp_path, sections={"server": {"oidc": explicit}})
+    assert cfg.server.oidc.issuer == explicit["issuer"]
+    assert cfg.server.oidc.redirect_uri == explicit["redirect_uri"]
+
+
+@pytest.mark.parametrize("url", [
+    "https://beacon.invalid/mcp", "https://beacon.invalid?token=fixture-secret",
+    "https://user:fixture-secret@host.invalid", "https://beacon.invalid:0", "file:///unused",
+])
+def test_dashboard_public_url_must_be_an_origin(tmp_path, url):
+    with pytest.raises(ConfigError, match="public_url") as err:
+        load_data(tmp_path, sections={"features": {"dashboard": {"public_url": url}}})
+    assert "fixture-secret" not in str(err.value)
+
+
+def test_redacted_config_never_prints_secret_fragments_or_identity_rules(tmp_path):
+    cfg = load_data(tmp_path, sections={
+        "server": {"session_key": "FixtureSessionKey", "oidc": provider(
+            allow=[{"subjects": ["private-subject"], "groups": ["private-group"]}],
+        )},
+        "infrastructure": {"private_note": "fixture-secret"},
+    })
+    result = cfg.redacted()
+    assert result["server"]["session_key"] == "***"
+    assert result["server"]["oidc"]["client_secret"] == "***"
+    for hidden in ("private-subject", "private-group", "fixture-secret"):
+        assert hidden not in repr(result)
+
+
+@pytest.mark.parametrize("server", [
+    {"allowed_hosts": ["https://beacon.invalid"]},
+    {"allowed_hosts": ["beacon.invalid:65536"]},
+    {"allowed_origins": ["http://localhost/path"]},
+    {"confirm_tools": ["bmc_power_of"]},
+])
+def test_allowlists_and_approvals_do_not_accept_ineffective_values(tmp_path, server):
+    with pytest.raises(ConfigError, match=next(iter(server))):
+        load_data(tmp_path, sections={"server": server})
