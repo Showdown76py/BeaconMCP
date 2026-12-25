@@ -360,7 +360,7 @@ def test_token_store_cap_is_three():
 
 
 def test_token_store_cap_frees_after_revoke():
-    from beaconmcp.auth import TokenStore
+    from beaconmcp.auth import TokenStore, _hash_secret
 
     ts = TokenStore()
     t1, _ = ts.issue("cid", name="a")
@@ -369,7 +369,7 @@ def test_token_store_cap_frees_after_revoke():
     assert ts.count_named("cid") == 3
 
     # Expire (not just schedule-revoke) the first token so the cap count drops.
-    ts._tokens[t1].expires_at = 0
+    ts._tokens[_hash_secret(t1)].expires_at = 0
     # Re-issue should now succeed.
     ts.issue("cid", name="d")
     assert ts.count_named("cid") == 3

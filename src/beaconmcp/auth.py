@@ -32,13 +32,15 @@ from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlsplit
 
 import pyotp
+
+from .sqlite_state import prepare_database
 
 try:
     import fcntl
@@ -309,6 +311,7 @@ class AccessToken:
     # end-of-session revoke every bearer of the family at once.
     family_id: str | None = None
     revoked: bool = False
+    prefix: str = ""
 
 
 @dataclass
@@ -988,7 +991,7 @@ class TokenStore:
     ``db_path`` is given, so a ``systemctl restart`` / redeploy no longer
     silently invalidates it:
 
-    * *named* tokens (dashboard "API tokens" page), stored as-is;
+    * named tokens, stored as SHA-256 digests with a public display prefix,
     * OAuth access tokens and refresh tokens (``issue_oauth`` / ``refresh``),
       stored as SHA-256 hashes and kept in memory keyed by that hash.
     """
@@ -1037,7 +1040,7 @@ class TokenStore:
         self._db: sqlite3.Connection | None = None
         self._data_version: int | None = None
         self._unpruned_clients: set[str] = set()
-        # revoke_named -> revoke and refresh -> revoke_family share a transaction
+        # refresh -> revoke_family shares a transaction
         self._lock = threading.RLock()
         # Effective named-token lifetime: explicit value wins, else default.
         # ``0`` is a deliberate setting (tokens never expire, revoke-only),
@@ -1063,21 +1066,11 @@ class TokenStore:
     def _init_db(self, path: Path) -> None:
         conn = None
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            try:
-                os.fchmod(fd, 0o600)
-            finally:
-                os.close(fd)
+            prepare_database(path)
             conn = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS named_tokens ("
-                " token TEXT PRIMARY KEY,"
-                " client_id TEXT NOT NULL,"
-                " name TEXT NOT NULL,"
-                " expires_at REAL NOT NULL,"
-                " created_at REAL NOT NULL)"
-            )
+            conn.execute("PRAGMA secure_delete = ON")
+            conn.execute("BEGIN IMMEDIATE")
+            self._upgrade_named_tokens(conn)
             # OAuth material is stored hashed: a leaked tokens.db must not
             # hand out working bearers or refresh tokens.
             conn.execute(
@@ -1099,7 +1092,6 @@ class TokenStore:
                 " family_expires_at REAL)"
             )
             with conn:
-                conn.execute("BEGIN IMMEDIATE")
                 self._bound_legacy_sessions(conn)
                 now = time.time()
                 for table in ("named_tokens", "oauth_tokens", "refresh_tokens"):
@@ -1111,6 +1103,32 @@ class TokenStore:
             if conn is not None:
                 conn.close()
             _logger.exception("token persistence disabled (db init failed)")
+
+    @staticmethod
+    def _upgrade_named_tokens(conn: sqlite3.Connection) -> None:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(named_tokens)")}
+        if "token_hash" in columns:
+            return
+        if columns:
+            conn.execute("ALTER TABLE named_tokens RENAME TO legacy_named_tokens")
+        conn.execute(
+            "CREATE TABLE named_tokens ("
+            " token_hash TEXT PRIMARY KEY NOT NULL, prefix TEXT NOT NULL,"
+            " client_id TEXT NOT NULL, name TEXT NOT NULL,"
+            " expires_at REAL NOT NULL, created_at REAL NOT NULL)"
+        )
+        if columns:
+            for raw, owner, name, expires, created in conn.execute(
+                "SELECT token, client_id, name, expires_at, created_at FROM legacy_named_tokens"
+            ):
+                if not isinstance(raw, str) or not raw:
+                    raise sqlite3.DatabaseError("invalid legacy named token")
+                digest = _hash_secret(raw)
+                # very old short values cannot double as their display prefix
+                prefix = raw[:12] if len(raw) >= 44 else digest[:12]
+                conn.execute("INSERT INTO named_tokens VALUES (?,?,?,?,?,?)",
+                             (digest, prefix, owner, name, expires, created))
+            conn.execute("DROP TABLE legacy_named_tokens")
 
     def _reload_tokens(self, db: sqlite3.Connection) -> None:
         # data_version changes only on commits from another connection
@@ -1125,13 +1143,13 @@ class TokenStore:
         }
         oauth = {key: token for key, token in self._oauth_tokens.items() if token.revoked}
         refresh = {}
-        for key, client, name, expires, created in db.execute(
-            "SELECT token, client_id, name, expires_at, created_at "
+        for key, prefix, client, name, expires, created in db.execute(
+            "SELECT token_hash, prefix, client_id, name, expires_at, created_at "
             "FROM named_tokens WHERE expires_at > ?", (now,),
         ):
             if client in self._unpruned_clients:
                 continue
-            tokens[key] = AccessToken(key, client, expires, name=name, created_at=created)
+            tokens[key] = AccessToken(key, client, expires, name=name, prefix=prefix, created_at=created)
         for key, client, family, expires, created in db.execute(
             "SELECT token_hash, client_id, family_id, expires_at, created_at "
             "FROM oauth_tokens WHERE expires_at > ?", (now,),
@@ -1215,12 +1233,12 @@ class TokenStore:
         if at.name is not None:
             self._db_write(
                 "INSERT OR REPLACE INTO named_tokens "
-                "(token, client_id, name, expires_at, created_at) VALUES (?, ?, ?, ?, ?)",
-                (at.token, at.client_id, at.name, at.expires_at, at.created_at),
+                "(token_hash, prefix, client_id, name, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (at.token, at.prefix, at.client_id, at.name, at.expires_at, at.created_at),
             )
 
     def _unpersist(self, token: str) -> None:
-        self._db_write("DELETE FROM named_tokens WHERE token = ?", (token,))
+        self._db_write("DELETE FROM named_tokens WHERE token_hash = ?", (token,))
 
     def _db_write(self, sql: str, params: tuple[Any, ...] = ()) -> None:
         if self._db is not None:
@@ -1267,13 +1285,14 @@ class TokenStore:
             now = time.time()
             expires_at = float("inf") if (name is not None and ttl == 0) else now + ttl
             at = AccessToken(
-                token=token,
+                token=_hash_secret(token),
+                prefix=token[:12] if name is not None else "",
                 client_id=client_id,
                 expires_at=expires_at,
                 name=name,
                 created_at=now,
             )
-            self._tokens[token] = at
+            self._tokens[at.token] = at
             if name is not None:
                 self._persist(at)
             self._cleanup()
@@ -1452,7 +1471,7 @@ class TokenStore:
         with self._guard():
             self._cleanup()
             out = [
-                t for t in self._tokens.values()
+                replace(t, token=t.prefix) for t in self._tokens.values()
                 if t.client_id == client_id and t.name is not None and not t.revoked
             ]
         out.sort(key=lambda t: t.created_at, reverse=True)
@@ -1472,20 +1491,21 @@ class TokenStore:
         The prefix must match exactly one of the client's named tokens.
         Returns ``True`` on successful revocation, ``False`` otherwise.
         """
-        if len(token_prefix) < 6:
+        if not 6 <= len(token_prefix) <= 64:
             return False
+        digest = _hash_secret(token_prefix)
         with self._guard(write=True):
             matches = [
                 t for t in self._tokens.values()
-                if t.token.startswith(token_prefix)
-                and t.client_id == client_id
+                if t.client_id == client_id
+                and (t.prefix.startswith(token_prefix) or t.token == digest)
                 and t.name is not None
                 and not t.revoked
                 and t.expires_at > time.time()
             ]
             if len(matches) != 1:
                 return False
-            return self.revoke(matches[0].token)
+            return self._revoke_digest(matches[0].token)
 
     def validate_for_request(self, token: str) -> str | None:
         return self.validate(token, allow_grace=False)
@@ -1493,9 +1513,9 @@ class TokenStore:
     def validate(self, token: str, *, allow_grace: bool = True) -> str | None:
         """In-flight calls retain their identity briefly for audit attribution."""
         with self._guard():
-            access_token = self._tokens.get(token)
+            token_hash = _hash_secret(token)
+            access_token = self._tokens.get(token_hash)
             if not access_token:
-                token_hash = _hash_secret(token)
                 access_token = self._oauth_tokens.get(token_hash)
                 if access_token is None:
                     return None
@@ -1504,8 +1524,8 @@ class TokenStore:
                     return None
             elif time.time() >= access_token.expires_at:
                 if access_token.name is not None:
-                    self._unpersist(token)
-                del self._tokens[token]
+                    self._unpersist(token_hash)
+                del self._tokens[token_hash]
                 return None
             if access_token.revoked and not allow_grace:
                 return None
@@ -1515,23 +1535,30 @@ class TokenStore:
 
     def revoke(self, token: str) -> bool:
         """Reject new requests immediately and let the current response finish."""
-        with self._guard():
-            access_token = self._tokens.get(token)
+        digest = _hash_secret(token)
+        with self._lock:
+            current = self._tokens.get(digest)
+            if current is not None and current.name is None:
+                return self._revoke_digest(digest)
+        with self._guard(write=True):
+            return self._revoke_digest(digest)
+
+    def _revoke_digest(self, token_hash: str) -> bool:
+        access_token = self._tokens.get(token_hash)
+        if access_token is None:
+            access_token = self._oauth_tokens.get(token_hash)
             if access_token is None:
-                token_hash = _hash_secret(token)
-                access_token = self._oauth_tokens.get(token_hash)
-                if access_token is None:
-                    return False
-                if access_token.family_id is not None:
-                    self.revoke_family(access_token.family_id)
-                    self._oauth_tokens[token_hash] = access_token
-                else:
-                    self._db_write("DELETE FROM oauth_tokens WHERE token_hash = ?", (token_hash,))
-            elif access_token.name is not None:
-                self._unpersist(token)
-            access_token.revoked = True
-            access_token.expires_at = min(access_token.expires_at, time.time() + self.REVOKE_GRACE_SECONDS)
-            return True
+                return False
+            if access_token.family_id is not None:
+                self.revoke_family(access_token.family_id)
+                self._oauth_tokens[token_hash] = access_token
+            else:
+                self._db_write("DELETE FROM oauth_tokens WHERE token_hash = ?", (token_hash,))
+        elif access_token.name is not None:
+            self._unpersist(token_hash)
+        access_token.revoked = True
+        access_token.expires_at = min(access_token.expires_at, time.time() + self.REVOKE_GRACE_SECONDS)
+        return True
 
     def _cleanup(self) -> None:
         with self._lock:

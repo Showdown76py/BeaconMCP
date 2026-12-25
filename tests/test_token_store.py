@@ -18,7 +18,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
-from beaconmcp.auth import TokenCapExceeded, TokenStore
+from beaconmcp.auth import TokenCapExceeded, TokenStore, _hash_secret
 
 
 def test_issue_then_validate_returns_client_id() -> None:
@@ -36,9 +36,9 @@ def test_expired_token_is_rejected_and_dropped() -> None:
     store = TokenStore()
     token, _ = store.issue("client_a")
     # Force expiry in the past.
-    store._tokens[token].expires_at = time.time() - 1
+    store._tokens[_hash_secret(token)].expires_at = time.time() - 1
     assert store.validate(token) is None
-    assert token not in store._tokens
+    assert _hash_secret(token) not in store._tokens
 
 
 def test_revoke_applies_grace_then_rejects() -> None:
@@ -48,7 +48,7 @@ def test_revoke_applies_grace_then_rejects() -> None:
     # Within the grace window it is still valid.
     assert store.validate(token) == "client_a"
     # After the grace deadline it is rejected.
-    store._tokens[token].expires_at = time.time() - 1
+    store._tokens[_hash_secret(token)].expires_at = time.time() - 1
     assert store.validate(token) is None
 
 
@@ -72,7 +72,7 @@ def test_revoke_named_by_prefix() -> None:
     token, _ = store.issue("client_a", name="laptop")
     assert store.revoke_named(token[:12], "client_a") is True
     # Revoked named token starts its grace countdown.
-    store._tokens[token].expires_at = time.time() - 1
+    store._tokens[_hash_secret(token)].expires_at = time.time() - 1
     assert store.validate(token) is None
 
 

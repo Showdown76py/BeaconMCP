@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from beaconmcp.auth import TokenCapExceeded, TokenStore
+from beaconmcp.auth import TokenCapExceeded, TokenStore, _hash_secret
 
 
 def test_named_token_survives_restart(tmp_path: Path) -> None:
@@ -51,8 +51,8 @@ def test_expired_rows_dropped_on_load(tmp_path: Path) -> None:
     store = TokenStore(db_path=db)
     token, _ = store.issue("client-a", name="laptop")
     # Force expiry, then simulate the process being down past the TTL.
-    store._tokens[token].expires_at = 1.0
-    store._persist(store._tokens[token])
+    store._tokens[_hash_secret(token)].expires_at = 1.0
+    store._persist(store._tokens[_hash_secret(token)])
 
     reborn = TokenStore(db_path=db)
     assert reborn.validate(token) is None
@@ -259,3 +259,101 @@ async def test_failed_storage_does_not_confirm_dashboard_or_oauth(tmp_path, monk
         assert store.validate(named) == owner
         assert (await browser.post("/app/tokens/revoke", data=data)).status_code == 303
         assert TokenStore(tmp_path / "tokens.db").validate(named) is None
+
+
+def test_named_credentials_are_not_in_records_or_the_sqlite_file(tmp_path):
+    path = tmp_path / "tokens.db"
+    store = TokenStore(path, require_persistence=True)
+    issued, _ = store.issue("operator", name="workstation")
+    listed, = store.list_named("operator")
+    assert listed.token == issued[:12]
+    assert issued not in repr(listed)
+    assert issued.encode() not in path.read_bytes()
+    assert store.validate_for_request(listed.token) is None
+    listed.client_id = "unrelated"
+    assert store.validate_for_request(issued) == "operator"
+    restored = TokenStore(path, require_persistence=True)
+    assert restored.validate_for_request(issued) == "operator"
+    assert restored.validate_for_request(restored.list_named("operator")[0].token) is None
+    assert restored.revoke_named(issued, "operator")
+    assert store.validate_for_request(issued) is None
+
+
+def test_named_legacy_upgrade_keeps_the_credential_and_discards_the_cleartext(tmp_path):
+    import secrets
+    import sqlite3
+
+    path = tmp_path / "tokens.db"
+    issued = secrets.token_hex(32)
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "CREATE TABLE named_tokens(token TEXT PRIMARY KEY, client_id TEXT NOT NULL,"
+            "name TEXT NOT NULL, expires_at REAL NOT NULL, created_at REAL NOT NULL)"
+        )
+        db.execute("INSERT INTO named_tokens VALUES (?,?,?,?,?)",
+                   (issued, "operator", "workstation", 1e15, 123.0))
+    store = TokenStore(path, require_persistence=True)
+    assert store.validate_for_request(issued) == "operator"
+    assert issued.encode() not in path.read_bytes()
+    restored = TokenStore(path, require_persistence=True)
+    assert restored.validate_for_request(issued) == "operator"
+    assert restored.list_named("operator")[0].created_at == 123.0
+    assert all(restored.validate_for_request(value) is None for value in
+               restored._db.execute("SELECT token_hash, prefix FROM named_tokens").fetchone())
+    assert restored.revoke_named(issued[:12], "operator")
+    assert store.validate_for_request(issued) is None
+
+
+def test_prefix_collisions_refuse_ambiguous_revocation(tmp_path, monkeypatch):
+    import secrets
+
+    values = iter(("a" * 64, "a" * 12 + "b" * 52))
+    monkeypatch.setattr(secrets, "token_hex", lambda _: next(values))
+    store = TokenStore(tmp_path / "tokens.db", require_persistence=True)
+    first, _ = store.issue("owner", name="first")
+    second, _ = store.issue("owner", name="second")
+    assert not store.revoke_named(first[:12], "owner")
+    assert store.revoke_named(first, "owner")
+    assert store.validate_for_request(second) == "owner"
+
+
+def test_token_db_refuses_hardlinks_before_changing_a_file(tmp_path):
+    target = tmp_path / "other"
+    target.touch()
+    target.chmod(0o640)
+    path = tmp_path / "tokens.db"
+    path.hardlink_to(target)
+    with pytest.raises(OSError):
+        TokenStore(path, require_persistence=True)
+    assert not target.read_bytes()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+
+def test_invalid_legacy_upgrade_keeps_the_original_table(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "tokens.db"
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "CREATE TABLE named_tokens(token TEXT PRIMARY KEY, client_id TEXT NOT NULL,"
+            "name TEXT NOT NULL, expires_at REAL NOT NULL, created_at REAL NOT NULL)"
+        )
+        db.execute("INSERT INTO named_tokens VALUES (NULL,'owner','broken',1e15,1)")
+    with pytest.raises(OSError):
+        TokenStore(path, require_persistence=True)
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT token,name FROM named_tokens").fetchall() == [(None, "broken")]
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='legacy_named_tokens'").fetchone()
+
+
+def test_memory_session_can_still_be_revoked_while_named_storage_is_busy(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "tokens.db"
+    store = TokenStore(path, require_persistence=True)
+    session, _ = store.issue("operator")
+    store._db.execute("PRAGMA busy_timeout=0")
+    with sqlite3.connect(path) as db:
+        db.execute("BEGIN IMMEDIATE")
+        assert store.revoke(session)
+        assert not store.validate_for_request(session)

@@ -756,7 +756,7 @@ def test_revoke_named_removes_from_list_and_frees_cap():
     named = [store.issue("owner", name=str(index))[0] for index in range(store.NAMED_TOKEN_CAP)]
     assert store.revoke_named(named[0][:12], "owner")
     assert store.count_named("owner") == len(named) - 1
-    assert named[0] not in {record.token for record in store.list_named("owner")}
+    assert named[0][:12] not in {record.token for record in store.list_named("owner")}
     assert not store.revoke_named(named[0][:12], "owner")
     store.issue("owner", name="replacement")
 

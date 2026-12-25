@@ -8,9 +8,10 @@ from __future__ import annotations
 
 import os
 import sqlite3
-import stat
 import threading
 from pathlib import Path
+
+from ..sqlite_state import prepare_database
 
 DEFAULT_DB_PATH = Path("/opt/beaconmcp/dashboard.db")
 
@@ -237,7 +238,6 @@ class Database:
 
     def __init__(self, path: Path | None = None) -> None:
         self._path = path or db_path()
-        self._path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         self._local = threading.local()
         conn = self._connect()
         try:
@@ -245,33 +245,8 @@ class Database:
         finally:
             conn.close()
 
-    def _restrict_permissions(self) -> None:
-        for suffix in ("", "-wal", "-shm", "-journal"):
-            path = self._path.with_name(self._path.name + suffix)
-            # closing a second descriptor could release sqlite's process locks
-            try:
-                info = path.lstat()
-            except FileNotFoundError:
-                if suffix:
-                    continue
-                try:
-                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-                except FileExistsError:
-                    info = path.lstat()
-                else:
-                    os.close(fd)
-                    continue
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise OSError("dashboard files must be private regular files")
-            if stat.S_IMODE(info.st_mode) != 0o600:
-                try:
-                    os.chmod(path, 0o600, follow_symlinks=False)
-                except FileNotFoundError:
-                    if not suffix:
-                        raise
-
     def _connect(self) -> sqlite3.Connection:
-        self._restrict_permissions()
+        prepare_database(self._path)
         conn = sqlite3.connect(
             str(self._path),
             isolation_level=None,  # autocommit; we manage transactions explicitly
