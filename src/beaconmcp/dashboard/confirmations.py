@@ -18,6 +18,8 @@ import secrets
 import time
 from dataclasses import dataclass
 
+APPROVAL_TTL = 300
+
 
 @dataclass
 class _Pending:
@@ -39,7 +41,7 @@ class ConfirmationStore:
         call_id = secrets.token_urlsafe(32)
         while call_id in self._pending:
             call_id = secrets.token_urlsafe(32)
-        self._pending[call_id] = _Pending(future=fut, session_id=session_id, deadline=time.monotonic() + 300)
+        self._pending[call_id] = _Pending(future=fut, session_id=session_id, deadline=time.monotonic() + APPROVAL_TTL)
         return call_id, fut
 
     def resolve(self, *, call_id: str, session_id: str, approved: bool) -> bool:

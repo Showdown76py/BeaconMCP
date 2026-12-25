@@ -1161,3 +1161,45 @@ def test_confirmation_rechecks_the_request_after_waiting(app_and_client, deps, e
     assert response.status_code == 200
     assert received == [change == "none"]
     assert not any(name == "error" for name, _ in _parse_sse(response.text))
+
+
+def test_sse_error_does_not_expose_exception_details(app_and_client, engine):
+    async def broken(turn):
+        raise RuntimeError("private detail")
+        yield
+
+    engine.run = broken
+    _, client = app_and_client
+    csrf = _login(client)
+    headers = {"X-CSRF-Token": csrf}
+    conv = client.post("/app/api/conversations", headers=headers, json={}).json()["conversation"]
+    reply = client.post("/app/api/chat/stream", headers=headers,
+                        json={"conversation_id": conv["id"], "content": "fixture"})
+    assert "private detail" not in reply.text
+    assert any(name == "error" for name, _ in _parse_sse(reply.text))
+
+
+def test_confirmation_describes_target_and_expires_without_a_decision(app_and_client, engine, deps, monkeypatch):
+    from beaconmcp.dashboard import confirmations
+
+    monkeypatch.setattr(confirmations, "APPROVAL_TTL", 0.02, raising=False)
+    _, client = app_and_client
+    csrf = _login(client)
+    headers = {"X-CSRF-Token": csrf}
+    conv = client.post("/app/api/conversations", headers=headers, json={}).json()["conversation"]
+
+    async def run(turn):
+        request = ToolConfirmRequired("tc", "proxmox_vm_restart", {"node": "lab", "vmid": 120})
+        yield request
+        assert not await turn.confirm_tool(request)
+        yield ToolCallEnd("tc", request.decision, "fixture", 20)
+
+    engine.run = run
+    reply = client.post("/app/api/chat/stream", headers=headers,
+                        json={"conversation_id": conv["id"], "content": "test"})
+    events = dict(_parse_sse(reply.text))
+    prompt = events["tool_confirm_required"]
+    assert "lab" in prompt["question"] and "120" in prompt["question"]
+    assert prompt["expires_in"] == 0.02
+    assert events["tool_result"]["status"] == "expired"
+    assert not deps.confirmations.pending_for(deps.session_store.list_for_client("c")[0].session_id)

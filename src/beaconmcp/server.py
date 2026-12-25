@@ -31,6 +31,7 @@ import time
 from . import audit, confirm
 from .auth import current_client_id
 from .metrics import tool_calls, tool_latency_ms
+from .outcomes import tool_outcome
 from .tool_annotations import TOOL_ANNOTATIONS
 
 config = Config.load()
@@ -202,11 +203,7 @@ def _metric_tool(*args, **kwargs):
                     result = await anyio.to_thread.run_sync(
                         partial(func, *f_args, **f_kwargs)
                     )
-                if isinstance(result, dict) and (
-                    result.get("error") or result.get("ok") is False
-                    or result.get("status") in ("error", "failed", "timeout")
-                ):
-                    status = "error"
+                status = tool_outcome(result)
                 return result
             except anyio.get_cancelled_exc_class():
                 status = "cancelled"
@@ -217,7 +214,7 @@ def _metric_tool(*args, **kwargs):
                 raise
             except Exception as e:
                 status = "error"
-                raise ToolError(str(e)) from e
+                raise ToolError(f"{tool_name} failed. Verify the target state before retrying.") from e
             finally:
                 latency = (time.monotonic() - start) * 1000
                 tool_calls.inc(tool=tool_name, status=status)

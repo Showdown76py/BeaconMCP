@@ -119,6 +119,8 @@ def _message(tool: str, kw: dict) -> str:
         return f"Hard reset {device} via its BMC?"
     if tool == "vm_bulk_action":
         ids = kw.get("vmids") or []
+        if not isinstance(ids, (list, tuple)):
+            return "Invalid guest list. Reject this request."
         guests = ", ".join(_flat(v) for v in ids)
         force = "Force " if kw.get("force") else ""
         return f"{force}{label('action')} {len(ids)} guests with IDs {guests}? Each guest runs independently."
@@ -131,7 +133,8 @@ def _message(tool: str, kw: dict) -> str:
     if tool == "proxmox_vm_migrate":
         return f"Migrate {vm} to {label('target_node')}?"
     if tool == "proxmox_vm_clone":
-        kind = {True: "full", False: "linked"}.get(kw.get("full"), "server-selected")
+        full = kw.get("full")
+        kind = "full" if full is True else "linked" if full is False else "server-selected"
         return (
             f"Create a {kind} clone of {vm} as {label('newid')} on "
             f"{label('target', label('node'))} using {label('storage', 'default storage')}?"
