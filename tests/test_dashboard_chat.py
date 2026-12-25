@@ -1203,3 +1203,69 @@ def test_confirmation_describes_target_and_expires_without_a_decision(app_and_cl
     assert prompt["expires_in"] == 0.02
     assert events["tool_result"]["status"] == "expired"
     assert not deps.confirmations.pending_for(deps.session_store.list_for_client("c")[0].session_id)
+
+
+@pytest.mark.parametrize("overrides", [
+    {"content": 7}, {"content": "x" * 32769}, {"content": ["hello"]},
+    {"allow_search": "false"}, {"effort": "ULTRA"}, {"model": "unknown"},
+])
+def test_bad_stream_parameters_do_not_create_messages(app_and_client, deps, engine, overrides):
+    _, client = app_and_client
+    headers = {"X-CSRF-Token": _login(client)}
+    cid = client.post("/app/api/conversations", headers=headers, json={}).json()["conversation"]["id"]
+    response = client.post("/app/api/chat/stream", headers=headers, json={
+        "conversation_id": cid, "content": "hello", **overrides,
+    })
+    assert response.status_code == 400
+    assert not engine.calls and not deps.conversations.list_messages(cid)
+
+
+def test_failed_stream_remains_interrupted_in_history(app_and_client, deps, engine):
+    _, client = app_and_client
+    headers = {"X-CSRF-Token": _login(client)}
+    cid = client.post("/app/api/conversations", headers=headers, json={}).json()["conversation"]["id"]
+    engine.script = FakeScript(
+        events=[TextDelta(text="Starting…"), ErrorEvent("failure", "Interrupted.")],
+        title_text="Misleading title",
+    )
+    response = client.post("/app/api/chat/stream", headers=headers, json={
+        "conversation_id": cid, "content": "hi", "allow_search": True,
+    })
+    events = dict(_parse_sse(response.text))
+    assert events["done"]["status"] == "error"
+    assert engine.calls[0].allow_search
+    assert "title_updated" not in events
+    history = client.get(f"/app/api/conversations/{cid}").json()["messages"]
+    assert history[-1]["status"] == "error"
+    assert history[-1]["content"] == "Starting…"
+
+
+def test_second_connection_cannot_start_a_parallel_turn_or_delete_the_first(app_and_client, deps, tmp_path):
+    _, client = app_and_client
+    headers = {"X-CSRF-Token": _login(client)}
+    ids = [client.post("/app/api/conversations", headers=headers, json={}).json()["conversation"]["id"]
+           for _ in range(2)]
+    other = ConversationStore(Database(tmp_path / "dashboard.db"))
+    with other.turn("c", ids[0]) as ticket:
+        assert ticket
+        response = client.post("/app/api/chat/stream", headers=headers, json={
+            "conversation_id": ids[1], "content": "hi",
+        })
+        assert dict(_parse_sse(response.text))["error"]["code"] == "turn_in_progress"
+        assert not deps.conversations.list_messages(ids[1])
+        assert client.delete(f"/app/api/conversations/{ids[0]}", headers=headers).status_code == 409
+        with other.turn("different", "other") as own:
+            assert own
+    assert client.delete(f"/app/api/conversations/{ids[0]}", headers=headers).status_code == 204
+
+
+def test_timed_out_stream_cannot_resume_after_another_turn_starts(tmp_path, monkeypatch):
+    store = ConversationStore(Database(tmp_path / "lease.db"))
+    t0 = time.time()
+    with store.turn("c", "one") as first:
+        assert store.renew_turn("c", first)
+        monkeypatch.setattr(time, "time", lambda: t0 + 7200)
+        with store.turn("c", "two") as second:
+            assert second and first != second
+            assert not store.renew_turn("c", first)
+            assert store.renew_turn("c", second)

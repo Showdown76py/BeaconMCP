@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -53,7 +55,7 @@ class ToolCall:
     id: str
     name: str
     args: dict[str, Any] = field(default_factory=dict)
-    status: str = "pending"  # pending | ok | error
+    status: str = "pending"
     preview: str | None = None
     duration_ms: int | None = None
     # ``ui://`` panel this tool declared, when it ships one (MCP Apps).
@@ -76,6 +78,7 @@ class Message:
     model: str | None
     effort: str | None
     created_at: float
+    status: str = "complete"
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -88,6 +91,7 @@ class Message:
             "model": self.model,
             "effort": self.effort,
             "created_at": self.created_at,
+            "status": self.status,
         }
 
 
@@ -130,11 +134,40 @@ def _encode_tool_calls(tcs: list[ToolCall]) -> str | None:
     return json.dumps([tc.to_json() for tc in tcs])
 
 
+_LEASE_SECONDS = 600
+
+
 class ConversationStore:
     def __init__(self, db: Database) -> None:
         self._db = db
 
-    # --- conversations -----------------------------------------------------
+    @contextmanager
+    def turn(self, client_id: str, conversation_id: str) -> Iterator[str | None]:
+        # serialize budget checks across tabs without holding a database lock during io
+        ticket = _new_id()
+        now = _now()
+        claimed = self._db.conn().execute(
+            "INSERT INTO chat_turns(client_id, conversation_id, ticket, expires_at) VALUES (?,?,?,?) "
+            "ON CONFLICT(client_id) DO UPDATE SET conversation_id=excluded.conversation_id, "
+            "ticket=excluded.ticket, expires_at=excluded.expires_at WHERE chat_turns.expires_at <= ?",
+            (client_id, conversation_id, ticket, now + _LEASE_SECONDS, now),
+        )
+        if not claimed.rowcount:
+            yield None
+            return
+        try:
+            yield ticket
+        finally:
+            self._db.conn().execute(
+                "DELETE FROM chat_turns WHERE client_id=? AND ticket=?", (client_id, ticket)
+            )
+
+    def renew_turn(self, client_id: str, ticket: str) -> bool:
+        now = _now()
+        return self._db.conn().execute(
+            "UPDATE chat_turns SET expires_at=? WHERE client_id=? AND ticket=? AND expires_at>?",
+            (now + _LEASE_SECONDS, client_id, ticket, now),
+        ).rowcount == 1
 
     def create(self, *, client_id: str, model: str, effort: str) -> Conversation:
         if model not in VALID_MODELS:
@@ -223,8 +256,10 @@ class ConversationStore:
 
     def delete(self, conversation_id: str, *, client_id: str) -> bool:
         cur = self._db.conn().execute(
-            "DELETE FROM conversations WHERE id = ? AND client_id = ?",
-            (conversation_id, client_id),
+            "DELETE FROM conversations WHERE id = ? AND client_id = ? "
+            "AND NOT EXISTS (SELECT 1 FROM chat_turns WHERE conversation_id=? "
+            "AND client_id=? AND expires_at>?)",
+            (conversation_id, client_id, conversation_id, client_id, _now()),
         )
         return (cur.rowcount or 0) > 0
 
@@ -234,7 +269,7 @@ class ConversationStore:
         rows = self._db.conn().execute(
             """
             SELECT id, conversation_id, role, content, tool_calls,
-                   thinking_summary, model, effort, created_at
+                   thinking_summary, model, effort, created_at, status
               FROM messages WHERE conversation_id = ?
               ORDER BY created_at ASC, id ASC
             """,
@@ -251,6 +286,7 @@ class ConversationStore:
                 model=r["model"],
                 effort=r["effort"],
                 created_at=r["created_at"],
+                status=r["status"],
             )
             for r in rows
         ]
@@ -279,9 +315,12 @@ class ConversationStore:
         thinking_summary: str | None,
         model: str,
         effort: str,
+        status: str = "complete",
+        message_id: str | None = None,
     ) -> Message:
         msg = Message(
-            id=_new_id(),
+            id=message_id or _new_id(),
+            status=status,
             conversation_id=conversation_id,
             role="assistant",
             content=content,
@@ -298,13 +337,13 @@ class ConversationStore:
         self._db.conn().execute(
             """
             INSERT INTO messages (id, conversation_id, role, content, tool_calls,
-                                  thinking_summary, model, effort, created_at)
-              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  thinking_summary, model, effort, created_at, status)
+              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 msg.id, msg.conversation_id, msg.role, msg.content,
                 _encode_tool_calls(msg.tool_calls),
-                msg.thinking_summary, msg.model, msg.effort, msg.created_at,
+                msg.thinking_summary, msg.model, msg.effort, msg.created_at, msg.status,
             ),
         )
         self.touch(msg.conversation_id)

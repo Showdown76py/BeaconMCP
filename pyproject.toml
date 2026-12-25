@@ -25,7 +25,9 @@ dependencies = [
     # id_token checks for the optional OIDC sso (server.oidc)
     "pyjwt[crypto]>=2.8",
     "jinja2>=3",
-    "google-genai>=1.0",
+    "google-genai>=2.29,<3",
+    "jsonschema>=4.21",
+    "referencing>=0.35",
     "httpx>=0.27",
     # to_thread.run_sync lives under this namespace from anyio 4 onwards.
     "anyio>=4",

@@ -1,26 +1,8 @@
-"""Per-client usage accounting and budget enforcement.
+"""Estimated token costs per request and per-owner spending limits.
 
-Two moving parts:
-
-- :class:`UsageMeter` -- stateless pricing calculator. Turns Gemini
-  ``usage_metadata`` (prompt/cached/output token counts + model) into a
-  USD cost using the public Google AI Studio rate card.
-- :class:`UsageStore` -- SQLite-backed ledger + 5h session tracker. One
-  row per assistant turn in ``usage_events`` (immutable), plus one
-  live-session row per ``client_id`` in ``usage_5h_sessions`` that is
-  reset whenever the 5-hour window expires.
-
-Windows:
-
-- **5h session (Anthropic-style)**: a contiguous 5h window that opens on
-  the first turn after any inactivity of >=5h. While the window is open,
-  turns accumulate into it. Once the window closes (now - started_at >=
-  18000s at check time), the next turn resets the window to 0 and starts
-  a new one beginning at that moment.
-- **Weekly (rolling)**: a trailing 7-day sum over ``usage_events``.
-
-Both caps are configurable via env vars, read in ``__main__`` and passed
-into :class:`Budget`. Cap <= 0 means "unlimited".
+The first request opens a fixed five-hour window. A separate rolling
+seven-day window includes all metered requests, including earlier
+rounds of an interrupted turn.
 """
 
 from __future__ import annotations
@@ -33,19 +15,8 @@ from typing import Any
 from .db import Database
 
 
-# ---------------------------------------------------------------------------
-# Pricing
-# ---------------------------------------------------------------------------
-
-# Rates are in USD per 1M tokens. Pulled from the Google AI Studio pricing
-# page on 2026-07-29. Keys with ``_hi`` suffixes apply when the prompt
-# token count exceeds :data:`_TIER_THRESHOLD`; only the Pro models have
-# a high tier in the public rate card.
-#
-# The retired entries at the bottom are deliberate. A model leaving
-# ``VALID_MODELS`` does not erase the turns it billed, and ``cost_usd`` is
-# called again whenever a stored turn is re-priced -- dropping the rates
-# would silently re-bill that history at the fallback model's price.
+# standard usd per million tokens without temporary promotions
+# keep retired models for history
 _PRICING: dict[str, dict[str, float]] = {
     "gemini-3.6-flash": {
         "input": 1.50, "cached": 0.15, "output": 7.50,
@@ -57,7 +28,6 @@ _PRICING: dict[str, dict[str, float]] = {
         "input": 2.00, "cached": 0.20, "output": 12.00,
         "input_hi": 4.00, "cached_hi": 0.40, "output_hi": 18.00,
     },
-    # --- no longer selectable, kept so old turns keep their real price ---
     "gemini-2.5-flash": {
         "input": 0.30, "cached": 0.03, "output": 2.50,
     },
@@ -198,7 +168,7 @@ class UsageStore:
         """Append a ledger row and update the 5h session row atomically."""
         ts = now if now is not None else time.time()
         conn = self._db.conn()
-        conn.execute("BEGIN")
+        conn.execute("BEGIN IMMEDIATE")
         try:
             conn.execute(
                 """
@@ -321,9 +291,6 @@ class UsageStore:
                 reset_at=snap.session_5h_reset_at,
             )
         if snap.limit_week_usd > 0 and snap.spent_week_usd >= snap.limit_week_usd:
-            # Rolling 7 days -> the reset moment isn't a single clock tick,
-            # so we leave ``reset_at`` unset; the UI formats this as
-            # "sur 7 jours glissants" rather than an absolute time.
             return BudgetBlock(
                 window="week",
                 spent_usd=snap.spent_week_usd,

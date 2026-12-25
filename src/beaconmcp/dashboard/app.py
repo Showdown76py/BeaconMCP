@@ -37,21 +37,11 @@ from ..auth import TOTP_REPLAY_MESSAGE, ClientRegistryUnavailable, TotpResult
 from ..oidc import CLOCK_LEEWAY
 from ..ratelimit import forwarded_host, forwarded_scheme
 from . import csrf as csrf
-from . import confirmations as approval_policy
 from ..outcomes import tool_outcome
 from .brand import brand_asset
 from .console import ConsoleConfig
-from .chat import (
-    ChatEngine,
-    ErrorEvent,
-    TextDelta,
-    ThinkingDelta,
-    ToolCallEnd,
-    ToolCallStart,
-    ToolConfirmRequired,
-    TurnInput,
-    UsageAccumulated,
-)
+from .chat import ChatEngine, TurnInput
+from .turns import stream_turn
 from .confirmations import ConfirmationStore
 from .conversations import (
     DEFAULT_EFFORT,
@@ -65,7 +55,7 @@ from .dyn_reg import DynamicSlugStore, PendingLimitReached
 from .passkeys import MAX_PASSKEYS_PER_CLIENT, PasskeyError, PasskeyService, is_secure_context
 from .session import SESSION_TTL_SECONDS, Session, SessionStore
 from .setup_guides import GUIDES, config_example, lifetime, public_endpoint
-from .usage import UsageMeter, UsageStore
+from .usage import UsageStore
 
 
 SESSION_COOKIE = "beaconmcp_session"
@@ -315,7 +305,7 @@ def _load_session(request: Request, deps: DashboardDeps) -> Session | None:
         # off: an sso user's session has no way to renew. drop either
         _retire_session(deps, session_id)
         return None
-    if session:
+    if session and time.time() - session.last_seen_at >= 60:
         deps.session_store.touch(session.session_id)
     return session
 
@@ -1568,7 +1558,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         body = await _read_json(request)
         conv = _require_conversations().create(
             client_id=session.client_id,
-            model=str(body.get("model") or "gemini-3-flash"),
+            model=str(body.get("model") or DEFAULT_MODEL),
             effort=str(body.get("effort") or "low"),
         )
         return _json({"conversation": conv.to_json()}, status=201)
@@ -1617,7 +1607,10 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         if not await csrf.verify(request):
             return _json({"error": "csrf"}, status=403)
         conv_id = request.path_params["conv_id"]
-        if not _require_conversations().delete(conv_id, client_id=session.client_id):
+        store = _require_conversations()
+        if not store.delete(conv_id, client_id=session.client_id):
+            if store.get(conv_id, client_id=session.client_id):
+                return _json({"error": "turn_in_progress"}, status=409)
             return _json({"error": "not_found"}, status=404)
         return Response(status_code=204)
 
@@ -1676,12 +1669,18 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             return _json({"error": "chat_disabled"}, status=503)
 
         body = await _read_json(request)
-        conv_id = str(body.get("conversation_id") or "").strip()
-        user_text = str(body.get("content") or "").strip()
-        override_model = body.get("model")
-        override_effort = body.get("effort")
-        app_context = _sanitize_app_context(body.get("app_context"))
-        if not conv_id or not user_text:
+        conv_id = body.get("conversation_id")
+        text = body.get("content")
+        model = body.get("model")
+        effort = body.get("effort")
+        search = body.get("allow_search", False)
+        if (
+            not isinstance(conv_id, str) or not conv_id.strip() or len(conv_id) > 128
+            or not isinstance(text, str) or not text.strip() or len(text) > 32768
+            or (model is not None and model not in VALID_MODELS)
+            or (effort is not None and effort not in VALID_EFFORTS)
+            or type(search) is not bool
+        ):
             return _json({"error": "invalid_request"}, status=400)
 
         store = deps.conversations
@@ -1689,213 +1688,30 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         if conv is None:
             return _json({"error": "not_found"}, status=404)
 
-        model = override_model if override_model in VALID_MODELS else conv.model
-        effort = override_effort if override_effort in VALID_EFFORTS else conv.thinking_effort
-        if model != conv.model or effort != conv.thinking_effort:
-            store.patch(
-                conv.id, client_id=session.client_id,
-                model=model if isinstance(model, str) else None,
-                effort=effort if isinstance(effort, str) else None,
+        def active() -> bool:
+            current = _load_session(request, deps)
+            return bool(
+                current and current.client_id == session.client_id
+                and current.session_id == session.session_id
+                and current.mcp_bearer == session.mcp_bearer
+                and _bearer_live(deps, current)
             )
 
-        async def stream():
-            if not _bearer_live(deps, session):
-                yield _sse("session_expired", {})
-                return
-
-            # Budget pre-check. Refuse the turn BEFORE we hit Google so
-            # we never burn tokens on a user who is already over-cap.
-            if deps.usage is not None:
-                block = deps.usage.check_budget(session.client_id)
-                if block is not None:
-                    yield _sse("error", {
-                        "code": "quota_exceeded",
-                        "message": _format_quota_message(block),
-                    })
-                    yield _sse("usage_update", deps.usage.snapshot(
-                        session.client_id,
-                    ).to_json())
-                    return
-
-            # History = everything prior to this turn. The engine appends
-            # the user message itself via TurnInput.user_text.
-            history = store.list_messages(conv.id)
-            is_first_turn = not any(m.role == "user" for m in history)
-            store.add_user_message(conv.id, user_text)
-
-            collected: list[Any] = []
-            usage_event: UsageAccumulated | None = None
-
-            confirmations = deps.confirmations
-            # Associate each emitted request object with its own immutable
-            # argument snapshot and one server-generated approval token.
-            # The provider's call ID is only for display/correlation.
-            pending: dict[int, tuple[ToolConfirmRequired, str, str, float, asyncio.Future[bool]]] = {}
-            issued_call_ids: list[str] = []
-
-            def _confirmation_snapshot(req: ToolConfirmRequired) -> str:
-                return json.dumps([req.name, req.args], sort_keys=True, allow_nan=False)
-
-            async def _confirm(req: ToolConfirmRequired) -> bool:
-                entry = pending.pop(id(req), None)
-                if entry is None or confirmations is None:
-                    return False
-                original, approval_id, snapshot, deadline, fut = entry
-                req.decision = "invalidated"
-                try:
-                    if original is not req or _confirmation_snapshot(req) != snapshot:
-                        return False
-                    answer = await asyncio.wait_for(fut, timeout=deadline - time.monotonic())
-                    if time.monotonic() >= deadline:
-                        req.decision = "expired"
-                        return False
-                    if answer is not True:
-                        req.decision = "rejected"
-                        return False
-                    current = _load_session(request, deps)
-                    if (
-                        current is None
-                        or current.client_id != session.client_id
-                        or current.session_id != session.session_id
-                        or current.mcp_bearer != session.mcp_bearer
-                        or not _bearer_live(deps, current)
-                        or _confirmation_snapshot(req) != snapshot
-                    ):
-                        return False
-                    req.decision = "approved"
-                    return True
-                except TimeoutError:
-                    req.decision = "expired"
-                    return False
-                finally:
-                    confirmations.cancel(approval_id, session_id=session.session_id)
-
-            turn = TurnInput(
-                history=history,
-                user_text=user_text,
-                model=model,
-                effort=effort,
-                bearer=session.mcp_bearer or "",
-                mcp_url=_resolve_mcp_url(request, deps),
-                mcp_mode=deps.mcp_mode,
-                confirm_tool=_confirm,
-                app_context=app_context,
-            )
-
-            try:
-                async for event in deps.engine.run(turn):  # type: ignore[union-attr]
-                    collected.append(event)
-                    if isinstance(event, TextDelta):
-                        yield _sse("text_delta", {"text": event.text})
-                    elif isinstance(event, ThinkingDelta):
-                        yield _sse("thinking_delta", {"summary": event.summary})
-                    elif isinstance(event, ToolCallStart):
-                        yield _sse("tool_call", {
-                            "id": event.id, "name": event.name, "args": event.args,
-                        })
-                    elif isinstance(event, ToolConfirmRequired):
-                        approval_id = None
-                        if confirmations is not None:
-                            snapshot = _confirmation_snapshot(event)
-                            deadline = time.monotonic() + approval_policy.APPROVAL_TTL
-                            approval_id, fut = confirmations.create(session_id=session.session_id)
-                            issued_call_ids.append(approval_id)
-                            pending[id(event)] = (event, approval_id, snapshot, deadline, fut)
-                        yield _sse("tool_confirm_required", {
-                            "id": event.id, "approval_id": approval_id,
-                            "expires_in": approval_policy.APPROVAL_TTL,
-                            "question": confirm._message(event.name, event.args),
-                            "name": event.name, "args": event.args,
-                        })
-                    elif isinstance(event, ToolCallEnd):
-                        yield _sse("tool_result", {
-                            "id": event.id, "status": event.status,
-                            "preview": event.preview, "duration_ms": event.duration_ms,
-                            # Present only for tools that ship an MCP Apps
-                            # panel: {resourceUri, result}. The browser
-                            # mounts the iframe and pushes ``result`` into
-                            # it as ui/notifications/tool-result.
-                            "ui": event.ui,
-                        })
-                    elif isinstance(event, UsageAccumulated):
-                        # Engine-internal event: keep the last one the
-                        # engine emitted (it always sends exactly one
-                        # at end-of-turn) and skip SSE forwarding.
-                        usage_event = event
-                        continue
-                    elif isinstance(event, ErrorEvent):
-                        yield _sse("error", {
-                            "code": event.code, "message": event.message,
-                        })
-                        break
-
-                    if await request.is_disconnected():
-                        yield _sse("aborted", {})
-                        break
-            except Exception:
-                yield _sse("error", {
-                    "code": "internal", "message": "The turn was interrupted. Verify any submitted operations.",
-                })
-            finally:
-                # Free any confirmation futures left dangling (client
-                # disconnected before approving, engine errored mid-loop).
-                if confirmations is not None:
-                    for cid in issued_call_ids:
-                        confirmations.cancel(cid, session_id=session.session_id)
-
-            from .chat import assemble_assistant_message  # local to avoid cycle
-            content, tool_calls, thinking = assemble_assistant_message(collected)
-            msg = store.add_assistant_message(
-                conv.id,
-                content=content,
-                tool_calls=tool_calls,
-                thinking_summary=thinking,
-                model=model,
-                effort=effort,
-            )
-            yield _sse("done", {"message_id": msg.id})
-
-            # Bill the client now that the assistant message has an id.
-            # Swallow DB failures here -- a billing blip shouldn't break
-            # a turn the user has already seen complete.
-            if deps.usage is not None and usage_event is not None:
-                try:
-                    cost = UsageMeter.cost_usd(
-                        usage_event.model,
-                        prompt_tokens=usage_event.prompt_tokens,
-                        cached_tokens=usage_event.cached_tokens,
-                        output_tokens=usage_event.output_tokens,
-                    )
-                    deps.usage.record_turn(
-                        client_id=session.client_id,
-                        conversation_id=conv.id,
-                        message_id=msg.id,
-                        model=usage_event.model,
-                        prompt_tokens=usage_event.prompt_tokens,
-                        cached_tokens=usage_event.cached_tokens,
-                        output_tokens=usage_event.output_tokens,
-                        cost_usd=cost,
-                    )
-                except Exception:  # noqa: BLE001
-                    pass
-                yield _sse(
-                    "usage_update",
-                    deps.usage.snapshot(session.client_id).to_json(),
-                )
-
-            if is_first_turn and deps.engine is not None:
-                title = await deps.engine.title(model=model, user_text=user_text)
-                if title:
-                    store.patch(conv.id, client_id=session.client_id, title=title)
-                    yield _sse("title_updated", {
-                        "conversation_id": conv.id, "title": title,
-                    })
-
+        turn = TurnInput(
+            history=[], user_text=text.strip(), model=model or conv.model,
+            effort=effort or conv.thinking_effort, bearer=session.mcp_bearer or "",
+            mcp_url=_resolve_mcp_url(request, deps), mcp_mode=deps.mcp_mode,
+            app_context=_sanitize_app_context(body.get("app_context")), allow_search=search,
+        )
         response = StreamingResponse(
-            stream(),
+            stream_turn(
+                request, session=session, active=active, conversation_id=conv.id,
+                turn=turn, store=store, engine=deps.engine,
+                confirmations=deps.confirmations, usage=deps.usage,
+            ),
             media_type="text/event-stream",
             headers={
-                "Cache-Control": "no-cache, no-transform",
+                "Cache-Control": "no-store, no-transform",
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
             },
@@ -2118,8 +1934,13 @@ def _json(payload: Any, *, status: int = 200) -> Response:
 
 async def _read_json(request: Request) -> dict[str, Any]:
     try:
-        data = await request.json()
-    except Exception:  # noqa: BLE001
+        body = bytearray()
+        async for part in request.stream():
+            if len(body) + len(part) > 512 * 1024:
+                return {}
+            body.extend(part)
+        data = json.loads(body)
+    except (UnicodeError, ValueError, RecursionError, RuntimeError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -2287,41 +2108,5 @@ def _sanitize_app_context(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
-def _sse(event: str, data: Any) -> bytes:
-    payload = json.dumps(data, ensure_ascii=False)
-    return f"event: {event}\ndata: {payload}\n\n".encode("utf-8")
-
-
 def _human_time(ts: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(ts))
-
-
-def _format_quota_message(block: Any) -> str:
-    """Build a French user-facing sentence for a :class:`BudgetBlock`.
-
-    Kept here (rather than on ``BudgetBlock``) so the usage module stays
-    locale-agnostic and UI-agnostic.
-    """
-    spent = f"${block.spent_usd:.2f}"
-    limit = f"${block.limit_usd:.2f}"
-    if block.window == "5h":
-        reset_at = block.reset_at
-        if reset_at:
-            # Format in local time, HH:MM
-            import datetime as _dt
-            tail = _dt.datetime.fromtimestamp(reset_at).strftime("%H:%M")
-            reset_txt = f"The session resets at {tail}."
-        else:
-            reset_txt = (
-                "The session will reset after 5 h of inactivity."
-            )
-        return (
-            f"Per-5h-session limit of {limit} reached "
-            f"(spent {spent}). {reset_txt}"
-        )
-    # weekly
-    return (
-        f"Weekly limit of {limit} reached "
-        f"(spent {spent} over the rolling 7-day window). "
-        "Try again later."
-    )

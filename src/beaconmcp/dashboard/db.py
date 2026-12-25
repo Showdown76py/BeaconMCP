@@ -21,7 +21,7 @@ def db_path() -> Path:
     return Path(override) if override else DEFAULT_DB_PATH
 
 
-_LATEST_VERSION = 8
+_LATEST_VERSION = 9
 
 
 def _apply_schema(conn: sqlite3.Connection, script: str) -> None:
@@ -224,6 +224,16 @@ def _upgrade(conn: sqlite3.Connection) -> None:
     if version < 8 and conn.execute("PRAGMA table_info(sessions)").fetchone():
         # v7 used the primary key as a browser credential
         conn.execute("DELETE FROM sessions")
+
+    if version < 9:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(messages)")}
+        if columns and "status" not in columns:
+            conn.execute("ALTER TABLE messages ADD COLUMN status TEXT NOT NULL DEFAULT 'complete'")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS chat_turns ("
+            "client_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, "
+            "ticket TEXT NOT NULL, expires_at REAL NOT NULL)"
+        )
 
     conn.execute(f"PRAGMA user_version = {_LATEST_VERSION}")
 

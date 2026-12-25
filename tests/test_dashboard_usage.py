@@ -435,3 +435,45 @@ def test_usage_endpoint_returns_disabled_snapshot_when_store_missing(tmp_path):
     u = r.json()["usage"]
     assert u["limit_5h_usd"] == 0.0
     assert u["limit_week_usd"] == 0.0
+
+
+def test_billing_uses_each_rounds_rate_and_reports_interrupted_turns(tmp_path):
+    from beaconmcp.dashboard.chat import ErrorEvent
+    engine = FakeChatEngine(FakeScript(events=[
+        UsageAccumulated("gemini-3.1-pro-preview", 120_000, 0, 0),
+        UsageAccumulated("gemini-3.1-pro-preview", 120_000, 0, 0),
+        ErrorEvent("interrupted", "Third request failed."),
+    ]))
+    deps = _build_deps(tmp_path, engine=engine, budget=Budget(limit_5h_usd=1, limit_week_usd=5))
+    client = TestClient(Starlette(routes=build_dashboard_routes(deps)), follow_redirects=False)
+    headers = {"X-CSRF-Token": _login(client)}
+    cid = client.post("/app/api/conversations", headers=headers, json={}).json()["conversation"]["id"]
+    response = client.post("/app/api/chat/stream", headers=headers, json={"conversation_id": cid, "content": "hi"})
+    assert "event: error" in response.text
+    summary = client.get("/app/api/usage").json()["usage"]
+    assert summary["spent_5h_usd"] == pytest.approx(0.48)
+    assert summary["spent_week_usd"] == pytest.approx(0.48)
+    assert deps.database.conn().execute(
+        "SELECT count(*) FROM usage_events JOIN messages ON messages.id=usage_events.message_id"
+    ).fetchone()[0] == 2
+
+
+def test_metering_failure_surfaces_and_stops_before_another_tool(tmp_path, monkeypatch):
+    from beaconmcp.dashboard.chat import ToolCallStart
+
+    engine = FakeChatEngine(FakeScript(events=[
+        UsageAccumulated("gemini-3.6-flash", 500, 0, 0),
+        ToolCallStart("second", "ssh_run", {"host": "lab"}),
+    ]))
+    deps = _build_deps(tmp_path, engine=engine, budget=Budget(limit_5h_usd=1, limit_week_usd=5))
+    client = TestClient(Starlette(routes=build_dashboard_routes(deps)), follow_redirects=False)
+    headers = {"X-CSRF-Token": _login(client)}
+    cid = client.post("/app/api/conversations", headers=headers, json={}).json()["conversation"]["id"]
+
+    def fail(**kwargs):
+        raise OSError("private file error")
+
+    monkeypatch.setattr(deps.usage, "record_turn", fail)
+    response = client.post("/app/api/chat/stream", headers=headers, json={"conversation_id": cid, "content": "hi"})
+    assert "meter_unavailable" in response.text and "private file error" not in response.text
+    assert "event: tool_call" not in response.text

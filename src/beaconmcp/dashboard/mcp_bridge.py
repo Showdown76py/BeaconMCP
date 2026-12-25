@@ -103,6 +103,7 @@ async def open_session(
     if elicitation_callback is not None:
         extra["elicitation_callback"] = elicitation_callback
     async with httpx2.AsyncClient(
+        trust_env=False,
         headers={"Authorization": f"Bearer {bearer}"},
         timeout=httpx2.Timeout(float(timeout), read=float(sse_read_timeout)),
     ) as http:
