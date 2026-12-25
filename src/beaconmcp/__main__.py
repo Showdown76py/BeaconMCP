@@ -955,7 +955,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
 
     def _prune_pending() -> None:
         now = time.time()
-        for key in [k for k, (_, exp) in pending_authorizations.items() if now > exp]:
+        for key in [k for k, (_, exp) in pending_authorizations.items() if now >= exp]:
             del pending_authorizations[key]
         for key in [k for k in pending_binds if k not in pending_authorizations]:
             del pending_binds[key]
@@ -973,7 +973,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         if entry is None:
             return None
         params, expires_at = entry
-        return params if time.time() <= expires_at else None
+        return params if time.time() < expires_at else None
 
     def _peek_pending(ticket: str) -> dict[str, str] | None:
         """Read a ticket without spending it (passkey enrolment mid-screen)."""
@@ -982,7 +982,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         if entry is None:
             return None
         params, expires_at = entry
-        return params if time.time() <= expires_at else None
+        return params if time.time() < expires_at else None
 
     def _passkey_owner(client_id: str) -> str:
         """Client whose passkeys guard ``client_id``.
@@ -1616,7 +1616,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         # client's TOTP budget. The per-IP guard above still applies.
         try:
             options, state = passkey_service.authentication_options(
-                request, client_id=_passkey_owner(client_id),
+                request, client_id=_passkey_owner(client_id), oauth_client_id=client_id,
             )
         except passkeys_mod.PasskeyError as exc:
             return JSONResponse(
@@ -1655,7 +1655,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             )
         try:
             record = passkey_service.verify_authentication(
-                request, state=state, credential=credential,
+                request, state=state, credential=credential, oauth_client_id=client_id,
             )
         except passkeys_mod.PasskeyError as exc:
             audit.emit(
@@ -1678,28 +1678,40 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         )
         return _authorize_approved(request, normalized, as_json=True)
 
-    async def oauth_passkey_register_options(request: Request) -> Response:
-        blocked = _authorize_passkey_guard(request)
-        if blocked is not None:
-            return blocked
-        body = await _authorize_json_body(request)
-        normalized = _peek_pending(str(body.get("ticket") or ""))
+    async def _passkey_registration_owner(ticket: str) -> str | Response:
+        if ticket in pending_authorizations:
+            await asyncio.to_thread(client_store.read_current)
+        # final consent can spend the ticket while the registry is being read
+        normalized = _peek_pending(ticket)
         if normalized is None:
             return JSONResponse(
                 {"ok": False, "error": "This approval expired. Start again."},
                 status_code=400,
             )
-        if not _builtin_factors(normalized["client_id"]):
+        client_id = normalized["client_id"]
+        owner = client_store.identity_for(client_id)
+        if owner is None or not _builtin_factors(client_id):
             return JSONResponse(
-                {"ok": False, "error": "Passkeys are handled by your SSO provider."},
+                {"ok": False, "error": "Passkey registration is unavailable for this account."},
                 status_code=403,
             )
-        owner = _passkey_owner(normalized["client_id"])
+        return owner
+
+    async def oauth_passkey_register_options(request: Request) -> Response:
+        blocked = _authorize_passkey_guard(request)
+        if blocked is not None:
+            return blocked
+        body = await _authorize_json_body(request)
+        ticket = str(body.get("ticket") or "")
+        owner = await _passkey_registration_owner(ticket)
+        if isinstance(owner, Response):
+            return owner
         try:
             options, state = passkey_service.registration_options(
                 request,
                 client_id=owner,
                 client_name=client_store.get_name(owner) or owner,
+                session_id=f"oauth:{ticket}",
             )
         except passkeys_mod.PasskeyError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
@@ -1710,12 +1722,10 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         if blocked is not None:
             return blocked
         body = await _authorize_json_body(request)
-        normalized = _peek_pending(str(body.get("ticket") or ""))
-        if normalized is None:
-            return JSONResponse(
-                {"ok": False, "error": "This approval expired. Start again."},
-                status_code=400,
-            )
+        ticket = str(body.get("ticket") or "")
+        owner = await _passkey_registration_owner(ticket)
+        if isinstance(owner, Response):
+            return owner
         credential = body.get("credential")
         state = str(body.get("state") or "")
         if not isinstance(credential, dict) or not state:
@@ -1726,6 +1736,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         try:
             record = passkey_service.verify_registration(
                 request, state=state, credential=credential,
+                session_id=f"oauth:{ticket}", expected_client_id=owner,
             )
         except passkeys_mod.PasskeyError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)

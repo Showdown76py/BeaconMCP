@@ -825,3 +825,155 @@ def test_login_page_hides_passkeys_when_unavailable(tmp_path, monkeypatch):
     body = client.get("/app/login").text
     assert 'data-passkeys-enabled="false"' in body
     assert "passkey-login-btn" not in body
+
+
+def test_registration_limit_is_enforced_after_challenges_are_issued(service, store, monkeypatch):
+    from beaconmcp.dashboard import passkeys
+
+    monkeypatch.setattr(passkeys, "MAX_PASSKEYS_PER_CLIENT", 1)
+    request = FakeRequest()
+    first, first_state = service.registration_options(request, client_id="owner", client_name="owner")
+    next_opts, next_state = service.registration_options(request, client_id="owner", client_name="owner")
+    service.verify_registration(request, state=first_state, credential=SoftwareAuthenticator().create(first))
+    with pytest.raises(PasskeyError, match="passkeys"):
+        service.verify_registration(
+            request, state=next_state, credential=SoftwareAuthenticator().create(next_opts),
+        )
+    assert store.count_for_client("owner") == 1
+
+
+@pytest.mark.parametrize("change", ["revoked", "newer"])
+def test_assertion_checks_the_same_credential_version_after_verification(
+    service, store, enrolled, change, monkeypatch,
+):
+    from beaconmcp.dashboard import passkeys
+
+    auth, record = enrolled
+    request = FakeRequest()
+    options, state = service.authentication_options(request, client_id=record.client_id)
+    verify = passkeys._webauthn.verify_authentication_response
+
+    def change_during_verification(**kwargs):
+        verified = verify(**kwargs)
+        if change == "revoked":
+            assert store.delete(record.credential_id, record.client_id)
+        else:
+            store.touch(record.credential_id, verified.new_sign_count + 1)
+        return verified
+
+    monkeypatch.setattr(passkeys._webauthn, "verify_authentication_response", change_during_verification)
+    with pytest.raises(PasskeyError):
+        service.verify_authentication(request, state=state, credential=auth.get(options))
+    if change == "newer":
+        assert store.get(record.credential_id).sign_count == auth.sign_count + 1
+    else:
+        assert store.get(record.credential_id) is None
+
+
+def test_challenge_expires_at_its_deadline(monkeypatch):
+    store = ChallengeStore(ttl_seconds=60)
+    now = [time.time()]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    state = store.issue(purpose="register", challenge=b"fixture", client_id="owner")
+    now[0] += 60
+    assert store.consume(state, "register") is None
+
+
+async def test_oauth_enrollment_is_bound_to_the_same_consent_ticket(tmp_path, monkeypatch):
+    import pyotp
+
+    from beaconmcp.auth import ClientStore
+    from test_oidc import HOST, _authorize_params, _browser
+    from test_sso_identity import _build, _ticket
+
+    clients = ClientStore(tmp_path / "clients.json")
+    first, _, first_seed = clients.create("first")
+    second, _, second_seed = clients.create("second")
+    app, _ = _build(tmp_path, monkeypatch)
+    store = PasskeyStore(Database(tmp_path / "dashboard.db"))
+    async with _browser(app) as browser:
+        browser.headers["X-Forwarded-Proto"] = "https"
+        tickets = []
+        for account, seed in ((first, first_seed), (second, second_seed)):
+            approved = await browser.post("/oauth/authorize", data={
+                **_authorize_params(account), "totp": pyotp.TOTP(seed).now(),
+            })
+            tickets.append(_ticket(approved))
+        for ticket in (tickets[1], tickets[0]):
+            options = await browser.post("/oauth/passkey/register/options", json={"ticket": tickets[0]})
+            assert options.status_code == 200
+            credential = SoftwareAuthenticator().create(
+                options.json()["options"], origin=f"https://{HOST}", rp_id=HOST,
+            )
+            result = await browser.post("/oauth/passkey/register/verify", json={
+                "ticket": ticket, "state": options.json()["state"], "credential": credential,
+            })
+            expected = 0 if ticket != tickets[0] else 1
+            assert result.status_code == (201 if expected else 400)
+            assert store.count_for_client(first) == expected
+            assert store.count_for_client(second) == 0
+
+
+async def test_oauth_assertion_cannot_switch_to_another_connector_of_the_same_owner(
+    tmp_path, monkeypatch,
+):
+    from beaconmcp.auth import ClientStore
+    from test_oidc import HOST, _authorize_params, _browser
+    from test_sso_identity import _build
+
+    clients = ClientStore(tmp_path / "clients.json")
+    owner, _, _ = clients.create("owner")
+    child, _ = clients.create_dynamic(
+        owner_client_id=owner, name="connector", registration_source="chatgpt:fixture",
+    )
+    app, _ = _build(tmp_path, monkeypatch)
+    service = PasskeyService(PasskeyStore(Database(tmp_path / "dashboard.db")))
+    request = FakeRequest(host=HOST)
+    options, state = service.registration_options(request, client_id=owner, client_name="owner")
+    authenticator = SoftwareAuthenticator()
+    origin = f"https://{HOST}"
+    service.verify_registration(
+        request, state=state, credential=authenticator.create(options, origin=origin, rp_id=HOST),
+    )
+    async with _browser(app) as browser:
+        browser.headers["X-Forwarded-Proto"] = "https"
+        for target in (owner, child):
+            options = await browser.post("/oauth/passkey/options", json={"client_id": child})
+            assert options.status_code == 200
+            credential = authenticator.get(options.json()["options"], origin=origin, rp_id=HOST)
+            result = await browser.post("/oauth/passkey/verify", json={
+                "params": _authorize_params(target), "state": options.json()["state"],
+                "credential": credential,
+            })
+            assert result.status_code == (200 if target == child else 401)
+            assert bool(result.json().get("ticket")) == (target == child)
+
+
+async def test_oauth_enrollment_rechecks_the_owner_before_saving(tmp_path, monkeypatch):
+    import pyotp
+
+    from beaconmcp.auth import ClientStore
+    from test_oidc import HOST, _authorize_params, _browser
+    from test_sso_identity import _build, _ticket
+
+    clients = ClientStore(tmp_path / "clients.json")
+    owner, _, seed = clients.create("owner")
+    app, _ = _build(tmp_path, monkeypatch)
+    store = PasskeyStore(Database(tmp_path / "dashboard.db"))
+    async with _browser(app) as browser:
+        browser.headers["X-Forwarded-Proto"] = "https"
+        approved = await browser.post("/oauth/authorize", data={
+            **_authorize_params(owner), "totp": pyotp.TOTP(seed).now(),
+        })
+        ticket = _ticket(approved)
+        options = await browser.post("/oauth/passkey/register/options", json={"ticket": ticket})
+        assert options.status_code == 200
+        credential = SoftwareAuthenticator().create(
+            options.json()["options"], origin=f"https://{HOST}", rp_id=HOST,
+        )
+        assert clients.revoke(owner)
+        result = await browser.post("/oauth/passkey/register/verify", json={
+            "ticket": ticket, "state": options.json()["state"], "credential": credential,
+        })
+        assert result.status_code == 403
+        assert not store.count_for_client(owner)

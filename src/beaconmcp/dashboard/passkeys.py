@@ -197,12 +197,14 @@ class PasskeyStore:
         backed_up: bool,
     ) -> PasskeyRecord:
         now = time.time()
-        self._db.conn().execute(
+        inserted = self._db.conn().execute(
             """
             INSERT INTO passkeys (
               credential_id, client_id, public_key, sign_count,
               transports, label, created_at, last_used_at, backed_up
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?)
+            ) SELECT ?, ?, ?, ?, ?, ?, ?, NULL, ?
+              WHERE (SELECT COUNT(*) FROM passkeys WHERE client_id = ?) < ?
+              ON CONFLICT(credential_id) DO NOTHING
             """,
             (
                 credential_id,
@@ -213,8 +215,14 @@ class PasskeyStore:
                 label,
                 now,
                 1 if backed_up else 0,
+                client_id,
+                MAX_PASSKEYS_PER_CLIENT,
             ),
         )
+        if inserted.rowcount != 1:
+            if self.get(credential_id) is not None:
+                raise PasskeyError("This passkey is already registered.")
+            raise PasskeyError("Remove one of your passkeys before adding another.")
         return PasskeyRecord(
             credential_id=credential_id,
             client_id=client_id,
@@ -257,12 +265,21 @@ class PasskeyStore:
         ).fetchone()
         return int(row["n"]) if row is not None else 0
 
-    def touch(self, credential_id: str, sign_count: int) -> None:
-        self._db.conn().execute(
+    def touch(self, credential_id: str, sign_count: int, *, expected: PasskeyRecord | None = None) -> None:
+        expected = expected or self.get(credential_id)
+        if expected is None or sign_count < expected.sign_count:
+            raise PasskeyError("This passkey changed. Start again.")
+        changed = self._db.conn().execute(
             "UPDATE passkeys SET sign_count = ?, last_used_at = ? "
-            "WHERE credential_id = ?",
-            (sign_count, time.time(), credential_id),
+            "WHERE credential_id = ? AND client_id = ? AND public_key = ? "
+            "AND created_at = ? AND sign_count = ?",
+            (
+                sign_count, time.time(), credential_id, expected.client_id,
+                expected.public_key, expected.created_at, expected.sign_count,
+            ),
         )
+        if changed.rowcount != 1:
+            raise PasskeyError("This passkey changed. Start again.")
 
     def delete(self, credential_id: str, client_id: str) -> bool:
         cur = self._db.conn().execute(
@@ -289,6 +306,7 @@ class _Challenge:
     client_id: str
     session_id: str | None
     expires_at: float
+    oauth_client_id: str | None = None
 
 
 class ChallengeStore:
@@ -310,6 +328,7 @@ class ChallengeStore:
         challenge: bytes,
         client_id: str,
         session_id: str | None = None,
+        oauth_client_id: str | None = None,
     ) -> str:
         state = secrets.token_urlsafe(24)
         with self._lock:
@@ -320,6 +339,7 @@ class ChallengeStore:
                 client_id=client_id,
                 session_id=session_id,
                 expires_at=time.time() + self._ttl,
+                oauth_client_id=oauth_client_id,
             )
         return state
 
@@ -329,13 +349,13 @@ class ChallengeStore:
             item = self._items.pop(state, None)
         if item is None or item.purpose != purpose:
             return None
-        if time.time() > item.expires_at:
+        if time.time() >= item.expires_at:
             return None
         return item
 
     def _prune_locked(self) -> None:
         now = time.time()
-        for key in [k for k, v in self._items.items() if now > v.expires_at]:
+        for key in [k for k, v in self._items.items() if now >= v.expires_at]:
             del self._items[key]
 
 
@@ -483,6 +503,7 @@ class PasskeyService:
         credential: dict[str, Any],
         label: str | None = None,
         session_id: str | None = None,
+        expected_client_id: str | None = None,
     ) -> PasskeyRecord:
         """Verify a ``navigator.credentials.create`` result and persist it."""
         self._require()
@@ -491,8 +512,10 @@ class PasskeyService:
             raise PasskeyError(
                 "This passkey request expired. Start the registration again."
             )
-        if pending.session_id is not None and pending.session_id != session_id:
+        if pending.session_id != session_id:
             raise PasskeyError("This passkey request belongs to another session.")
+        if expected_client_id is not None and pending.client_id != expected_client_id:
+            raise PasskeyError("This passkey request belongs to a different client.")
 
         try:
             verified = _webauthn.verify_registration_response(
@@ -502,11 +525,9 @@ class PasskeyService:
                 expected_origin=origin_for(request, self._trusted_proxies),
             )
         except Exception as exc:  # noqa: BLE001 - library raises many subtypes
-            raise PasskeyError(f"Passkey registration rejected: {exc}") from exc
+            raise PasskeyError("Passkey registration rejected. Start again.") from exc
 
         credential_id = b64url_encode(verified.credential_id)
-        if self.store.get(credential_id) is not None:
-            raise PasskeyError("This passkey is already registered.")
 
         transports = []
         raw_transports = (credential.get("response") or {}).get("transports")
@@ -527,7 +548,7 @@ class PasskeyService:
     # --- authentication --------------------------------------------------
 
     def authentication_options(
-        self, request: "Request", *, client_id: str,
+        self, request: "Request", *, client_id: str, oauth_client_id: str | None = None,
     ) -> tuple[dict[str, Any], str]:
         """Return ``(options_dict, state)`` for ``navigator.credentials.get``."""
         self._require()
@@ -552,11 +573,13 @@ class PasskeyService:
             purpose="authenticate",
             challenge=options.challenge,
             client_id=client_id,
+            oauth_client_id=oauth_client_id,
         )
         return json.loads(_webauthn.options_to_json(options)), state
 
     def verify_authentication(
         self, request: "Request", *, state: str, credential: dict[str, Any],
+        oauth_client_id: str | None = None,
     ) -> PasskeyRecord:
         """Verify a ``navigator.credentials.get`` result.
 
@@ -570,6 +593,8 @@ class PasskeyService:
             raise PasskeyError(
                 "This passkey request expired. Try signing in again."
             )
+        if pending.oauth_client_id != oauth_client_id:
+            raise PasskeyError("This passkey request belongs to a different client.")
 
         raw_id = credential.get("id") or credential.get("rawId")
         if not isinstance(raw_id, str) or not raw_id:
@@ -596,9 +621,11 @@ class PasskeyService:
             # assertion whose signature counter did not move forward, as
             # long as either side maintains one (platform authenticators
             # commonly pin it at 0, and that stays legal).
-            raise PasskeyError(f"Passkey rejected: {exc}") from exc
+            if "sign count" in str(exc).lower():
+                raise PasskeyError("Passkey sign count is invalid.") from exc
+            raise PasskeyError("Passkey rejected. Try signing in again.") from exc
 
-        self.store.touch(record.credential_id, verified.new_sign_count)
+        self.store.touch(record.credential_id, verified.new_sign_count, expected=record)
         record.sign_count = verified.new_sign_count
         record.last_used_at = time.time()
         return record

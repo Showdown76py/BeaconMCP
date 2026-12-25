@@ -1184,6 +1184,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                 credential=credential,
                 label=label_raw if isinstance(label_raw, str) else None,
                 session_id=session.session_id,
+                expected_client_id=session.client_id,
             )
         except PasskeyError as exc:
             audit.emit(
