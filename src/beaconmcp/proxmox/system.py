@@ -3,13 +3,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import os
 import ipaddress
+import os
+import re
 import shlex
 import socket
+import stat
 import threading
 import time
 import uuid
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -211,6 +214,8 @@ def _check_source_stat(stdout: str | None, source: str) -> tuple[int, str | None
         size = int(size_s)
     except ValueError:
         return 0, f"Could not read the size of {source!r}: unexpected stat output."
+    if size < 0:
+        return 0, f"Could not read the size of {source!r}: negative file size."
     if kind.strip() not in _REGULAR_FILE_KINDS:
         return size, f"{source!r} is a {kind.strip() or 'unknown file type'}, not a regular file."
     return size, None
@@ -233,9 +238,9 @@ def _staging_path(client: ProxmoxClient, name: str) -> Path:
     """
     if not isinstance(name, str) or not name or name in (".", ".."):
         raise ValueError("staging filename must be a non-empty basename")
-    if name in (transfers.DOWNLOAD_SUBDIR, transfers.CLIENT_SUBDIR):
+    if name in (transfers.DOWNLOAD_SUBDIR, transfers.CLIENT_SUBDIR) or transfers.internal_name(name):
         raise ValueError("staging filename is reserved")
-    if "/" in name or "\\" in name or name.startswith(".."):
+    if "/" in name or "\\" in name or "\x00" in name or name.startswith(".."):
         raise ValueError(
             "staging filename must be a plain basename (no slashes, no '..')"
         )
@@ -253,11 +258,23 @@ def _staging_path(client: ProxmoxClient, name: str) -> Path:
     return target
 
 
-def _sha256_file(path: Path) -> str:
+def _sha256_file(path: Path, expected: os.stat_result) -> str:
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as f:
+        if not os.path.samestat(os.fstat(fd), expected):
+            raise OSError("Staged file was replaced.")
+        remaining = expected.st_size
+        while remaining:
+            chunk = f.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise OSError("Staged file was truncated.")
+            remaining -= len(chunk)
             h.update(chunk)
+        actual = os.fstat(fd)
+        if actual.st_size != expected.st_size or actual.st_mtime_ns != expected.st_mtime_ns:
+            raise OSError("Staged file changed.")
     return h.hexdigest()
 
 
@@ -495,19 +512,18 @@ async def _remove_quietly(ssh_client: Any, host: str, path: str) -> None:
 
 
 def _checksum_from(sum_res: dict[str, Any]) -> tuple[str | None, str | None]:
-    """``(sha, error)`` from a ``sha256sum <dest>`` run in the guest.
-
-    Only a missing ``sha256sum`` (exit 127) or no output counts as "can't
-    verify". Any other failure (a directory, no permission, a wrong path)
-    means the file is not where the caller asked, so it is an error.
-    """
     code = sum_res.get("exit_code")
-    if code == 0 and sum_res.get("stdout"):
-        return sum_res["stdout"].split()[0], None
-    if code in (0, 127):
+    if code == 127:
         return None, None
-    detail = (sum_res.get("stderr") or sum_res.get("error") or f"exit {code}").strip()
-    return None, f"Checksum check of the pushed file failed: {detail}"
+    if code != 0:
+        return None, "Checksum check failed. Check guest file access and SSH connectivity."
+    output = sum_res.get("stdout")
+    fields = output.split(maxsplit=1) if isinstance(output, str) else []
+    # gnu sha256sum prefixes a backslash for escaped filenames
+    digest = fields[0].removeprefix("\\") if fields else ""
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", digest):
+        return None, "Checksum check returned no valid SHA-256 digest."
+    return digest.lower(), None
 
 
 async def _push_staged(
@@ -535,7 +551,7 @@ async def _push_staged(
         return err
 
     started = time.monotonic()
-    local_sha = await loop.run_in_executor(None, _sha256_file, local_path) if verify_checksum else None
+    local_sha = await loop.run_in_executor(None, _sha256_file, local_path, local_path.lstat()) if verify_checksum else None
 
     if vm_type == "lxc":
         node_tmp = f"/tmp/beaconmcp-upload-{uuid.uuid4().hex[:12]}"
@@ -823,7 +839,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
     async def _pull_to_staging(
         node: str, vmid: int, source: str, local_path: Path, verify_checksum: bool,
         budget: int | None = None, overwrite: bool = False,
-        published: set[Path] | None = None,
+        published: dict[Path, os.stat_result] | None = None,
     ) -> dict[str, Any]:
         """Bound the whole pull by ``_PULL_TIMEOUT``.
 
@@ -843,8 +859,15 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 "status": "error",
                 "error": (
                     f"Transfer of {source!r} from VM/CT {vmid} timed out after "
-                    f"{_PULL_TIMEOUT:g} s; partial files were removed."
+                    f"{_PULL_TIMEOUT:g} s. Remote cleanup is best effort."
                 ),
+            }
+        except PermissionError:
+            raise
+        except OSError:
+            return {
+                "status": "error",
+                "error": "Could not stage the download. Check staging filesystem support and available space.",
             }
 
     def _download_checksum(source: str, max_bytes: int) -> str:
@@ -858,7 +881,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
     async def _pull_to_staging_unbounded(
         node: str, vmid: int, source: str, local_path: Path, verify_checksum: bool,
         budget: int | None = None, overwrite: bool = False,
-        published: set[Path] | None = None,
+        published: dict[Path, os.stat_result] | None = None,
     ) -> dict[str, Any]:
         """Pull ``source`` out of a guest into ``local_path`` (the staging dir).
 
@@ -868,7 +891,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         download links have not already staged); the check stays before any
         data moves.
         """
-        loop = asyncio.get_running_loop()
+        owner = session_owner()
         vm_type, err = await _running_guest(client, node, vmid, verb="pulled from")
         if err is not None:
             return err
@@ -898,196 +921,126 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 f"transfers_max_mb ({cap_mb} MB)."
             )
 
-        if vm_type == "lxc":
-            # Pre-flight: refuse oversized files before any data movement.
-            size_res = await ssh_client.exec_command(
-                node,
-                f"pct exec {vmid} -- stat -L -c {shlex.quote(_STAT_FORMAT)} {shlex.quote(source)}",
-                timeout=60,
-            )
-            if size_res.get("exit_code") != 0:
+        container = vm_type == "lxc"
+        host = node if container else str(vmid)
+        prefix = f"pct exec {vmid} -- " if container else ""
+        if not container:
+            try:
+                ssh_client.resolve(host)
+            except Exception:
                 return {
                     "status": "error",
-                    "error": f"Could not stat {source!r} in CT {vmid}: {size_res.get('stderr') or size_res.get('error')}",
+                    "error": f"VM {vmid} needs a unique SSH declaration. Check ssh.hosts[] or ssh.vmid_to_ip.",
                 }
-            src_size, stat_err = _check_source_stat(size_res.get("stdout"), source)
-            if stat_err:
-                return {"status": "error", "error": stat_err}
-            if src_size > max_bytes:
-                return {"status": "error", "error": too_big(src_size)}
-            remote_sha = None
-            if verify_checksum:
-                sum_res = await ssh_client.exec_command(
-                    node,
-                    f"pct exec {vmid} -- {_download_checksum(source, max_bytes)}",
-                    timeout=300,
-                )
-                if (sum_res.get("stdout") or "").startswith("read-error"):
-                    return {"status": "error", "error": f"Could not read {source!r} for checksum."}
-                if sum_res.get("exit_code") == 0 and sum_res.get("stdout"):
-                    remote_sha = sum_res["stdout"].split()[0]
-            node_tmp = f"/tmp/beaconmcp-download-{uuid.uuid4().hex[:12]}"
-            # Stream into a sibling .part file and rename on success so an
-            # interrupted transfer never leaves a half-written file at dest.
-            part_name = local_path.name + ".part" if local_path.parent.name == transfers.DOWNLOAD_SUBDIR else f"{local_path.name}.{uuid.uuid4().hex}.part"
-            tmp_path = local_path.with_name(part_name)
-            owns_part = False
-            try:
-                # Capped copy: `head -c` stops one byte past the cap whatever the
-                # source became after the pre-flight stat. `pct pull` has no
-                # limit: a file swapped for a symlink to /dev/zero in between
-                # would stream into the node's /tmp until the timeout.
-                pull_res = await ssh_client.exec_command(
-                    node,
-                    f"umask 077 && set -C && pct exec {vmid} -- head -c {max_bytes + 1} -- {shlex.quote(source)}"
-                    f" > {shlex.quote(node_tmp)}",
-                    timeout=600,
-                )
-                if pull_res.get("exit_code") != 0:
-                    return {
-                        "status": "error",
-                        "error": f"Copy out of CT {vmid} failed: {pull_res.get('stderr') or pull_res.get('error') or 'unknown'}",
-                    }
-                # The pre-flight size can be stale or wrong: measure what landed on
-                # the node before streaming it here.
-                node_stat = await ssh_client.exec_command(
-                    node, f"stat -c %s {shlex.quote(node_tmp)}", timeout=60,
-                )
-                try:
-                    node_size = int((node_stat.get("stdout") or "").strip())
-                except ValueError:
-                    node_size = None
-                if node_stat.get("exit_code") != 0 or node_size is None:
-                    return {"status": "error", "error": f"Could not stat the pulled copy of {source!r} on node {node!r}."}
-                if node_size > max_bytes:
-                    return {"status": "error", "error": too_big()}
-                try:
-                    tmp_path.touch(mode=0o600, exist_ok=False)
-                    owns_part = True
-                    await ssh_client.sftp_get(node, node_tmp, str(tmp_path), max_bytes=max_bytes)
-                except SFTPTooLarge:
-                    return {"status": "error", "error": too_big()}
-                except Exception as e:
-                    return {"status": "error", "error": f"SFTP from node {node!r} failed: {e}"}
-                if tmp_path.stat().st_size > max_bytes:
-                    return {"status": "error", "error": too_big()}
-                local_sha = await loop.run_in_executor(None, _sha256_file, tmp_path) if verify_checksum else None
-                if verify_checksum and remote_sha and local_sha != remote_sha:
-                    size = tmp_path.stat().st_size
-                    return {
-                        "status": "error",
-                        "error": f"Checksum mismatch after download: remote={remote_sha} local={local_sha}",
-                        "bytes": size,
-                    }
-                try:
-                    _publish_staged(tmp_path, local_path, overwrite)
-                except FileExistsError:
-                    return {"status": "error", "error": "Staging destination already exists."}
-                owns_part = False
-                if published is not None:
-                    published.add(local_path)
-            finally:
-                # Whatever the exit (error, cancellation), leave nothing behind:
-                # the node's /tmp copy and the half-written .part file.
-                await ssh_client.sftp_remove(node, node_tmp)
-                if owns_part:
-                    tmp_path.unlink(missing_ok=True)
-            result: dict[str, Any] = {
-                "status": "success", "vmid": vmid, "node": node,
-                "source": source, "staged_path": str(local_path),
-                "bytes": local_path.stat().st_size, "sha256": local_sha or remote_sha,
-                "duration_s": round(time.monotonic() - started, 2),
-                "transport": "pct_exec+sftp",
-                "checksum_verified": remote_sha is not None,
-            }
-            if verify_checksum and remote_sha is None:
-                result["warning"] = (
-                    "sha256sum unavailable in guest; transfer was not checksum-verified."
-                )
-            return result
 
-        # QEMU: direct SSH.
-        try:
-            ssh_client.resolve(str(vmid))
-        except Exception as e:
-            return {
-                "status": "error",
-                "error": (
-                    f"VM {vmid} is not reachable via SSH ({e}). "
-                    "Either declare it under ssh.hosts[] (or set ssh.vmid_to_ip), "
-                    "or use proxmox_read_file for files ≤1MB."
-                ),
-            }
         size_res = await ssh_client.exec_command(
-            str(vmid), f"stat -L -c {shlex.quote(_STAT_FORMAT)} {shlex.quote(source)}", timeout=60,
+            host, f"{prefix}stat -L -c {shlex.quote(_STAT_FORMAT)} {shlex.quote(source)}", timeout=60,
         )
         if size_res.get("exit_code") != 0:
-            return {
-                "status": "error",
-                "error": f"Could not stat {source!r} in VM {vmid}: {size_res.get('stderr') or size_res.get('error')}",
-            }
+            return {"status": "error", "error": f"Could not stat {source!r} in VM/CT {vmid}."}
         src_size, stat_err = _check_source_stat(size_res.get("stdout"), source)
         if stat_err:
             return {"status": "error", "error": stat_err}
         if src_size > max_bytes:
             return {"status": "error", "error": too_big(src_size)}
+
         remote_sha = None
         if verify_checksum:
             sum_res = await ssh_client.exec_command(
-                str(vmid), _download_checksum(source, max_bytes), timeout=300,
+                host, prefix + _download_checksum(source, max_bytes), timeout=300,
             )
-            if (sum_res.get("stdout") or "").startswith("read-error"):
-                return {"status": "error", "error": f"Could not read {source!r} for checksum."}
-            if sum_res.get("exit_code") == 0 and sum_res.get("stdout"):
-                remote_sha = sum_res["stdout"].split()[0]
-        # Stream into a sibling .part file and rename on success so an
-        # interrupted transfer never leaves a half-written file at dest.
-        part_name = local_path.name + ".part" if local_path.parent.name == transfers.DOWNLOAD_SUBDIR else f"{local_path.name}.{uuid.uuid4().hex}.part"
+            remote_sha, sum_err = _checksum_from(sum_res)
+            if sum_err:
+                return {"status": "error", "error": sum_err}
+
+        part_name = (
+            local_path.name + ".part" if local_path.parent.name == transfers.DOWNLOAD_SUBDIR
+            else f".stage-{uuid.uuid4().hex}.part"
+        )
         tmp_path = local_path.with_name(part_name)
-        owns_part = False
+        owned = None
         try:
+            remote = ssh_client.staging_file(node) if container else nullcontext(source)
             try:
-                # Capped read: a source swapped after the pre-flight stat (a
-                # symlink to /dev/zero) is cut one chunk past the cap.
-                tmp_path.touch(mode=0o600, exist_ok=False)
-                owns_part = True
-                await ssh_client.sftp_get(str(vmid), source, str(tmp_path), max_bytes=max_bytes)
+                async with remote as remote_path:
+                    if container:
+                        # cap the node copy even if the guest file grew after stat
+                        pull_res = await ssh_client.exec_command(
+                            node,
+                            f"umask 077 && set -C && {prefix}head -c {max_bytes + 1} -- {shlex.quote(source)}"
+                            f" > {shlex.quote(remote_path)}",
+                            timeout=600,
+                        )
+                        if pull_res.get("exit_code") != 0:
+                            return {"status": "error", "error": f"Copy out of CT {vmid} failed."}
+                        node_stat = await ssh_client.exec_command(
+                            node, f"stat -c %s {shlex.quote(remote_path)}", timeout=60,
+                        )
+                        try:
+                            node_size = int(node_stat.get("stdout", ""))
+                        except (TypeError, ValueError):
+                            node_size = -1
+                        if node_stat.get("exit_code") != 0 or node_size < 0:
+                            return {"status": "error", "error": f"Could not stat the copy on node {node!r}."}
+                        if node_size > max_bytes:
+                            return {"status": "error", "error": too_big()}
+                        if node_size != src_size:
+                            return {"status": "error", "error": "Guest file size changed during the node copy."}
+
+                    fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    try:
+                        owned = os.fstat(fd)
+                    finally:
+                        os.close(fd)
+                    await ssh_client.sftp_get(
+                        host, remote_path, str(tmp_path), max_bytes=max_bytes, expected=owned,
+                    )
             except SFTPTooLarge:
                 return {"status": "error", "error": too_big()}
-            except Exception as e:
-                return {"status": "error", "error": f"SFTP from VM {vmid} failed: {e}"}
-            if tmp_path.stat().st_size > max_bytes:
+            except TimeoutError:
+                raise
+            except Exception:
+                return {"status": "error", "error": f"Could not stage the download over SFTP from {host!r}."}
+
+            copied = tmp_path.lstat()
+            if not os.path.samestat(owned, copied):
+                return {"status": "error", "error": "Staging file changed before publication."}
+            if copied.st_size > max_bytes:
                 return {"status": "error", "error": too_big()}
-            local_sha = await loop.run_in_executor(None, _sha256_file, tmp_path) if verify_checksum else None
-            if verify_checksum and remote_sha and local_sha != remote_sha:
-                size = tmp_path.stat().st_size
+            if copied.st_size != src_size:
+                return {"status": "error", "error": "Copy size differs from the guest file. Retry with a stable source."}
+            local_sha = await asyncio.to_thread(_sha256_file, tmp_path, copied) if verify_checksum else None
+            if remote_sha and local_sha != remote_sha:
                 return {
-                    "status": "error",
-                    "error": f"Checksum mismatch after download: remote={remote_sha} local={local_sha}",
-                    "bytes": size,
+                    "status": "error", "error": "Checksum mismatch after download.",
+                    "bytes": copied.st_size,
                 }
+            if session_owner() != owner:
+                raise PermissionError("The request identity changed while staging the file.")
+            actual = tmp_path.lstat()
+            if not os.path.samestat(copied, actual) or copied.st_mtime_ns != actual.st_mtime_ns:
+                return {"status": "error", "error": "Staging file changed before publication."}
             try:
                 _publish_staged(tmp_path, local_path, overwrite)
             except FileExistsError:
                 return {"status": "error", "error": "Staging destination already exists."}
-            owns_part = False
+            owned = None
             if published is not None:
-                published.add(local_path)
+                published[local_path] = copied
         finally:
-            if owns_part:
-                tmp_path.unlink(missing_ok=True)
+            if owned is not None:
+                transfers.unlink_owned(tmp_path, owned)
+
         result: dict[str, Any] = {
-            "status": "success", "vmid": vmid, "node": node,
+            "status": "success", "vmid": vmid, "node": node, "vm_type": vm_type,
             "source": source, "staged_path": str(local_path),
-            "bytes": local_path.stat().st_size, "sha256": local_sha or remote_sha,
+            "bytes": copied.st_size, "sha256": local_sha,
             "duration_s": round(time.monotonic() - started, 2),
-            "transport": "sftp",
+            "transport": "pct_exec+sftp" if container else "sftp",
             "checksum_verified": remote_sha is not None,
         }
         if verify_checksum and remote_sha is None:
-            result["warning"] = (
-                "sha256sum unavailable in guest; transfer was not checksum-verified."
-            )
+            result["warning"] = "sha256sum unavailable in guest. Checksum verification was skipped."
         return result
 
     @mcp.tool()
@@ -1168,13 +1121,18 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         base = _staging_dir(client)
         entries: list[dict[str, Any]] = []
         for entry in sorted(base.iterdir()):
-            if entry.is_symlink() or not entry.is_file():
+            if transfers.internal_name(entry.name):
                 continue
-            stat = entry.stat()
+            try:
+                info = entry.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
             entries.append({
                 "name": entry.name,
-                "bytes": stat.st_size,
-                "modified": int(stat.st_mtime),
+                "bytes": info.st_size,
+                "modified": int(info.st_mtime),
             })
         return {
             "transfers_dir": str(base),
@@ -1331,9 +1289,6 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             return {"status": "error", "error": "`node` and `vmid` are required to mint a link."}
         if not isinstance(source, str) or not source.startswith("/"):
             return {"status": "error", "error": "`source` must be an absolute path inside the guest."}
-        vm_type, err = await _running_guest(client, node, vmid, verb="pulled from")
-        if err is not None:
-            return err
 
         # One mint at a time: the byte budget is only known once the previous
         # file is staged and issued. Without this, parallel mints would each
@@ -1349,7 +1304,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             new_id = transfers.new_link_id()
             staged = _download_dir(client) / transfers.download_staged_name(new_id)
             issued = False
-            published: set[Path] = set()
+            published: dict[Path, os.stat_result] = {}
             try:
                 pulled = await _pull_to_staging(
                     node, vmid, source, staged, verify_checksum,
@@ -1363,7 +1318,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                         node=node, vmid=vmid, source=source, filename=filename,
                         staged_path=staged, size=int(pulled["bytes"]),
                         sha256=pulled.get("sha256"), max_total_bytes=max_total,
-                        link_id=new_id, ttl=expires_in,
+                        link_id=new_id, ttl=expires_in, expected=published[staged],
                     )
                 except RuntimeError as e:
                     # Refused at the last check: the file is not ours to keep.
@@ -1373,7 +1328,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 if not issued and staged in published:
                     # The pull owns its partial file; this call only owns a
                     # completed file published by that pull.
-                    staged.unlink(missing_ok=True)
+                    transfers.unlink_owned(staged, published[staged])
 
         path = f"{transfers.DOWNLOAD_PATH_PREFIX}{link.token}"
         base = transfers.public_base_url(client._config.features.dashboard.public_url)
@@ -1386,7 +1341,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             "curl": f"curl -sS -o <file> '{url}'",
             "node": node,
             "vmid": vmid,
-            "vm_type": vm_type,
+            "vm_type": pulled["vm_type"],
             "source": source,
             "filename": filename,
             "size": link.size,

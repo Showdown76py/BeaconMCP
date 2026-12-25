@@ -231,6 +231,21 @@ def staged_name(link: UploadLink) -> str:
     return f"upload-{link.link_id}"
 
 
+_INTERNAL_NAME = re.compile(r"(?:upload|fetch)-[0-9a-f]{12}(?:\.part)?|\.stage-[0-9a-f]{32}\.part")
+
+
+def internal_name(name: str) -> bool:
+    return _INTERNAL_NAME.fullmatch(name) is not None
+
+
+def unlink_owned(path: Path, info: os.stat_result) -> None:
+    try:
+        if os.path.samestat(path.lstat(), info):
+            path.unlink(missing_ok=True)
+    except FileNotFoundError:
+        pass
+
+
 def publish_noclobber(part: Path, dest: Path) -> None:
     """Expose a complete file without replacing an existing destination.
 
@@ -623,8 +638,7 @@ class DownloadLinkStore:
             link._timer.cancel()
             link._timer = None
         try:
-            if os.path.samestat(link.staged_path.lstat(), link._file_info):
-                link.staged_path.unlink(missing_ok=True)
+            unlink_owned(link.staged_path, link._file_info)
         except OSError:
             pass
 
@@ -669,6 +683,7 @@ class DownloadLinkStore:
         sha256: str | None,
         max_total_bytes: int,
         link_id: str | None = None,
+        expected: os.stat_result | None = None,
         ttl: int = DEFAULT_TTL,
     ) -> DownloadLink:
         """Register a link for a file already staged at ``staged_path``.
@@ -695,7 +710,11 @@ class DownloadLinkStore:
                 info = staged_path.lstat()
             except OSError as exc:
                 raise RuntimeError("The staged file is unavailable.") from exc
-            if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+            if not stat.S_ISREG(info.st_mode) or info.st_size != size or (
+                expected is not None and (
+                    not os.path.samestat(info, expected) or info.st_mtime_ns != expected.st_mtime_ns
+                )
+            ):
                 raise RuntimeError("The staged file changed before the download was issued.")
             link = DownloadLink(
                 link_id=link_id,

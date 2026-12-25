@@ -17,6 +17,8 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -95,6 +97,7 @@ class FakeSSH:
 
     async def sftp_get(
         self, host: str, remote_path: str, local_path: str, max_bytes: int | None = None,
+        *, expected: os.stat_result | None = None,
     ) -> None:
         # Same contract as SSHClient.sftp_get: with max_bytes, the read stops
         # one byte past the cap and raises, leaving the partial file behind.
@@ -117,6 +120,14 @@ class FakeSSH:
 
     async def sftp_remove(self, host: str, remote_path: str) -> None:
         self.node_files.pop(remote_path, None)
+
+    @asynccontextmanager
+    async def staging_file(self, host):
+        remote_path = f"/tmp/beaconmcp-{uuid.uuid4().hex}/payload"
+        try:
+            yield remote_path
+        finally:
+            await self.sftp_remove(host, remote_path)
 
     def _stat(self, files: dict[str, bytes], argv: list[str]) -> dict[str, Any]:
         # Like GNU stat: without -L a symlink reports itself, with -L its target.
@@ -1300,3 +1311,132 @@ async def test_download_file_does_not_replace_concurrent_destination(env, monkey
     assert (env.staging / "result.bin").read_bytes() == b"existing"
     assert [p.name for p in env.staging.iterdir()] == ["result.bin"]
     assert not env.ssh.node_files
+
+
+@pytest.mark.parametrize("vmid", [CT, VM])
+@pytest.mark.parametrize("failed", [
+    {"exit_code": 1, "stderr": "checksum command failed"},
+    {"exit_code": None, "status": "timeout"},
+    {"exit_code": 0, "stdout": "  "},
+])
+async def test_failed_checksums_never_fall_back_to_an_unverified_download(env, vmid, failed, monkeypatch):
+    original = env.ssh.exec_command
+
+    async def checksum(host, command, timeout):
+        if "sha256sum" in command:
+            return failed
+        return await original(host, command, timeout)
+
+    monkeypatch.setattr(env.ssh, "exec_command", checksum)
+    result = await _mint(env, vmid=vmid)
+    assert result["status"] == "error" and "checksum" in result["error"].lower()
+    assert env.ssh.sftp_gets == 0 and not _staged(env)
+
+
+@pytest.mark.parametrize("vmid", [CT, VM])
+async def test_missing_checksum_utility_is_reported_as_unverified(env, vmid, monkeypatch):
+    original = env.ssh.exec_command
+
+    async def missing(host, command, timeout):
+        if "sha256sum" in command:
+            return {"exit_code": 127}
+        return await original(host, command, timeout)
+
+    monkeypatch.setattr(env.ssh, "exec_command", missing)
+    result = await _mint(env, vmid=vmid)
+    assert result["status"] == "success" and not result["checksum_verified"]
+    assert "sha256sum" in result["warning"]
+    assert (await env.http.get(result["url"])).content == PAYLOAD
+
+
+@pytest.mark.parametrize("vmid", [CT, VM])
+async def test_short_copy_never_publishes_even_with_checksums_off(env, vmid, monkeypatch):
+    async def short(host, remote_path, local_path, **kwargs):
+        Path(local_path).write_bytes(b"partial")
+
+    monkeypatch.setattr(env.ssh, "sftp_get", short)
+    result = await _mint(env, vmid=vmid, verify_checksum=False)
+    assert result["status"] == "error"
+    assert not _staged(env) and not env.ssh.node_files
+
+
+@pytest.mark.parametrize("vmid", [CT, VM])
+async def test_active_part_is_hidden_and_unavailable_to_transit_tools(env, vmid, monkeypatch):
+    original = env.ssh.sftp_get
+    observations = []
+
+    async def during(host, remote_path, local_path, **kwargs):
+        await original(host, remote_path, local_path, **kwargs)
+        name = Path(local_path).name
+        listing = env.tools["proxmox_list_transfers"]()
+        deletion = env.tools["proxmox_delete_transfer"](name)
+        observations.append((listing["files"], deletion["status"]))
+
+    monkeypatch.setattr(env.ssh, "sftp_get", during)
+    result = await env.tools["proxmox_download_file"](NODE, vmid, SRC, "final")
+    assert observations == [([], "error")]
+    assert result["status"] == "success"
+    assert (env.staging / "final").read_bytes() == PAYLOAD
+
+
+@pytest.mark.parametrize("vmid", [CT, VM])
+async def test_publication_failure_is_safe_for_minted_links(env, vmid, monkeypatch):
+    def fail(part, dest):
+        raise OSError("private-local-path")
+
+    monkeypatch.setattr(transfers, "publish_noclobber", fail)
+    result = await _mint(env, vmid=vmid)
+    assert result["status"] == "error" and "private-local-path" not in repr(result)
+    assert not _staged(env) and not env.ssh.node_files
+
+
+async def test_guest_checked_only_once_inside_the_mint_lock(env, monkeypatch):
+    calls = []
+    original = env.proxmox.get
+
+    def track(node, path, **params):
+        calls.append(path)
+        return original(node, path, **params)
+
+    monkeypatch.setattr(env.proxmox, "get", track)
+    result = await _mint(env)
+    assert (await env.http.get(result["url"])).content == PAYLOAD
+    assert calls == [f"nodes/{NODE}/qemu/{CT}/status/current", f"nodes/{NODE}/lxc/{CT}/status/current"]
+
+
+async def test_replaced_partial_is_neither_published_nor_deleted(env, monkeypatch, tmp_path):
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(PAYLOAD)
+    new_path = []
+
+    async def switched(host, remote, local, **kwargs):
+        replacement.replace(local)
+        new_path.append(Path(local))
+
+    monkeypatch.setattr(env.ssh, "sftp_get", switched)
+    result = await _mint(env, vmid=VM, verify_checksum=False)
+    assert result["status"] == "error"
+    assert new_path[0].read_bytes() == PAYLOAD
+    assert transfers.get_download_store().pending_bytes() == 0
+
+
+async def test_expired_request_never_publishes_or_issues_a_link(env, monkeypatch):
+    from beaconmcp import auth
+
+    identity = ["operator"]
+    original = env.ssh.sftp_get
+
+    async def expire(*args, **kwargs):
+        await original(*args, **kwargs)
+        identity[0] = None
+
+    monkeypatch.setattr(auth, "current_client_id", lambda: identity[0])
+    monkeypatch.setattr(env.ssh, "sftp_get", expire)
+    context = auth.current_bearer_token.set("fixture")
+    try:
+        with pytest.raises(PermissionError):
+            await _mint(env)
+        assert not any(path.is_file() for path in env.staging.rglob("*"))
+        assert transfers.get_download_store().pending_bytes() == 0
+    finally:
+        auth.current_bearer_token.reset(context)
