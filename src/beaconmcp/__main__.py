@@ -1445,10 +1445,8 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             return response
 
         if params.get("error"):
-            # IdP said no (user cancelled, consent denied...). error is
-            # IdP-controlled text: logged, never echoed
             return _fail(
-                str(params.get("error"))[:64],
+                oidc.provider_error(params.get("error")),
                 "SSO sign-in was cancelled or refused.",
             )
         try:
@@ -1529,7 +1527,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             return response
 
         if params.get("error"):
-            return _fail("cancelled", str(params.get("error"))[:64])
+            return _fail("cancelled", oidc.provider_error(params.get("error")))
         try:
             claims = await oidc_provider.finish(pending, params.get("code", ""))
         except oidc.OidcError as exc:

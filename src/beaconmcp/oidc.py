@@ -8,10 +8,13 @@ account to the BeaconMCP clients it may authorize. deny by default.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
+import json
 import logging
+import math
 import secrets
 import threading
 import time
@@ -41,10 +44,22 @@ JWKS_REFRESH_GAP = 60.0
 CLOCK_LEEWAY = 60
 HTTP_TIMEOUT = 10.0
 MAX_PENDING = 1000
+MAX_DOCUMENT_BYTES = 1 << 20
 
 
 class OidcError(Exception):
     """sign-in failed. the message is for logs / audit, never shown verbatim to users."""
+
+
+def provider_error(value: object) -> str:
+    # callbacks and token responses can carry arbitrary text into audit logs
+    known = {
+        "invalid_request", "invalid_client", "invalid_grant", "invalid_scope",
+        "unauthorized_client", "unsupported_grant_type", "access_denied",
+        "server_error", "temporarily_unavailable", "interaction_required",
+        "login_required", "account_selection_required", "consent_required",
+    }
+    return value if isinstance(value, str) and value in known else "provider_error"
 
 
 @dataclass
@@ -146,33 +161,44 @@ class OidcProvider:
             transport=self.transport, timeout=HTTP_TIMEOUT, follow_redirects=False,
         )
 
-    async def _get_json(self, url: str) -> dict[str, Any]:
+    async def _request_json(
+        self, url: str, *, data: dict[str, str] | None = None, auth: httpx.BasicAuth | None = None,
+    ) -> dict[str, Any]:
+        kind = "token endpoint" if data is not None else "discovery or JWKS"
+        body = bytearray()
         try:
-            async with self._client() as http:
-                resp = await http.get(url, headers={"Accept": "application/json"})
-        except httpx.HTTPError as exc:
-            raise OidcError(f"fetch {url} failed: {exc.__class__.__name__}") from exc
+            async with asyncio.timeout(HTTP_TIMEOUT), self._client() as http:
+                async with http.stream(
+                    "POST" if data is not None else "GET", url, data=data, auth=auth,
+                    headers={"Accept": "application/json", "Accept-Encoding": "identity"},
+                ) as resp:
+                    if resp.headers.get("content-encoding", "identity").lower() != "identity":
+                        raise OidcError(f"{kind} returned unsupported encoding")
+                    async for chunk in resp.aiter_bytes(chunk_size=65536):
+                        if len(body) + len(chunk) > MAX_DOCUMENT_BYTES:
+                            raise OidcError(f"{kind} exceeded the size limit")
+                        body.extend(chunk)
+        except (httpx.HTTPError, httpx.InvalidURL, TimeoutError) as exc:
+            raise OidcError(f"{kind} request failed ({type(exc).__name__})") from exc
+        try:
+            result = json.loads(body)
+        except (ValueError, RecursionError) as exc:
+            raise OidcError(f"{kind} returned invalid JSON (HTTP {resp.status_code})") from exc
+        if not isinstance(result, dict):
+            raise OidcError(f"{kind} returned an invalid object")
         if resp.status_code != 200:
-            raise OidcError(f"fetch {url}: HTTP {resp.status_code}")
-        try:
-            data = resp.json()
-        except ValueError as exc:
-            raise OidcError(f"fetch {url}: not JSON") from exc
-        if not isinstance(data, dict):
-            raise OidcError(f"fetch {url}: not a JSON object")
-        return data
+            raise OidcError(f"{kind} HTTP {resp.status_code} {provider_error(result.get('error'))}")
+        return result
 
     async def metadata(self) -> dict[str, Any]:
         now = self._clock()
         if self._metadata is not None and now - self._metadata_at < METADATA_TTL:
             return self._metadata
         url = self.cfg.issuer.rstrip("/") + "/.well-known/openid-configuration"
-        data = await self._get_json(url)
+        data = await self._request_json(url)
         # OIDC discovery 4.3: the doc must name the issuer we asked for
         if str(data.get("issuer") or "").rstrip("/") != self.cfg.issuer.rstrip("/"):
-            raise OidcError(
-                f"discovery issuer mismatch: {data.get('issuer')!r} != {self.cfg.issuer!r}"
-            )
+            raise OidcError("discovery issuer mismatch")
         issuer = urlsplit(self.cfg.issuer)
         localhost = ("localhost", "127.0.0.1", "::1")
         local_dev = issuer.scheme == "http" and issuer.hostname in localhost
@@ -186,6 +212,8 @@ class OidcProvider:
                     bool(endpoint.hostname)
                     and endpoint.username is None
                     and endpoint.password is None
+                    and not endpoint.netloc.endswith(":")
+                    and value.isascii()
                     and "#" not in value
                     and not any(ch.isspace() or ord(ch) < 32 or ch == chr(92) for ch in value)
                     and (endpoint.port is None or endpoint.port > 0)
@@ -207,7 +235,7 @@ class OidcProvider:
         can_force = force and now - self._jwks_at >= JWKS_REFRESH_GAP
         if stale or can_force:
             meta = await self.metadata()
-            self._jwks = await self._get_json(meta["jwks_uri"])
+            self._jwks = await self._request_json(meta["jwks_uri"])
             self._jwks_at = now
         keys = (self._jwks or {}).get("keys")
         return [k for k in keys if isinstance(k, dict)] if isinstance(keys, list) else []
@@ -216,7 +244,7 @@ class OidcProvider:
 
     def _prune(self) -> None:
         now = self._clock()
-        for state in [s for s, p in self._pending.items() if p.expires_at < now]:
+        for state in [s for s, p in self._pending.items() if p.expires_at <= now]:
             del self._pending[state]
 
     async def start(
@@ -300,28 +328,8 @@ class OidcProvider:
                 quote(self.cfg.client_id, safe=""),
                 quote(self.cfg.client_secret, safe=""),
             )
-        try:
-            async with self._client() as http:
-                resp = await http.post(
-                    meta["token_endpoint"], data=data, auth=auth,
-                    headers={"Accept": "application/json"},
-                )
-        except httpx.HTTPError as exc:
-            raise OidcError(f"token request failed: {exc.__class__.__name__}") from exc
-        if resp.status_code != 200:
-            err = ""
-            try:
-                body = resp.json()
-                if isinstance(body, dict):
-                    err = str(body.get("error") or "")
-            except ValueError:
-                pass
-            raise OidcError(f"token endpoint HTTP {resp.status_code} {err}".strip())
-        try:
-            tokens = resp.json()
-        except ValueError as exc:
-            raise OidcError("token response not JSON") from exc
-        id_token = tokens.get("id_token") if isinstance(tokens, dict) else None
+        tokens = await self._request_json(meta["token_endpoint"], data=data, auth=auth)
+        id_token = tokens.get("id_token")
         if not isinstance(id_token, str) or not id_token:
             raise OidcError("token response has no id_token (is the openid scope allowed?)")
         claims = await self.validate_id_token(id_token, nonce=pending.nonce)
@@ -338,11 +346,11 @@ class OidcProvider:
     async def validate_id_token(self, id_token: str, *, nonce: str) -> dict[str, Any]:
         try:
             header = jwt.get_unverified_header(id_token)
-        except jwt.PyJWTError as exc:
-            raise OidcError(f"id_token malformed: {exc}") from exc
+        except (jwt.PyJWTError, TypeError, ValueError, RecursionError) as exc:
+            raise OidcError("id_token malformed") from exc
         alg = header.get("alg")
-        if alg not in ALLOWED_ALGS:
-            raise OidcError(f"id_token alg {alg!r} not allowed")
+        if not isinstance(alg, str) or alg not in ALLOWED_ALGS:
+            raise OidcError("id_token alg not allowed")
         kid = header.get("kid")
 
         jwk = self._pick_key(await self._jwks_keys(), kid, alg)
@@ -350,11 +358,11 @@ class OidcProvider:
             # key rotation at the IdP: refetch once
             jwk = self._pick_key(await self._jwks_keys(force=True), kid, alg)
         if jwk is None:
-            raise OidcError(f"no JWKS key for kid {kid!r}")
+            raise OidcError("no unique JWKS key for kid")
         try:
             key = jwt.PyJWK(jwk, algorithm=alg).key
-        except jwt.PyJWTError as exc:
-            raise OidcError(f"unusable JWKS key: {exc}") from exc
+        except (jwt.PyJWTError, TypeError, ValueError, KeyError, OverflowError) as exc:
+            raise OidcError("unusable JWKS key") from exc
 
         meta = await self.metadata()
         try:
@@ -367,8 +375,16 @@ class OidcProvider:
                 leeway=CLOCK_LEEWAY,
                 options={"require": ["exp", "iat", "iss", "aud", "sub"]},
             )
-        except jwt.PyJWTError as exc:
-            raise OidcError(f"id_token rejected: {exc}") from exc
+        except (jwt.PyJWTError, TypeError, ValueError, OverflowError, RecursionError) as exc:
+            raise OidcError(f"id_token rejected ({type(exc).__name__})") from exc
+
+        for field in ("exp", "iat", "nbf", "auth_time"):
+            if field in claims:
+                date = claims[field]
+                if type(date) not in (int, float) or (type(date) is float and not math.isfinite(date)):
+                    raise OidcError(f"id_token has invalid {field}")
+        if "auth_time" in claims and not 0 <= claims["auth_time"] <= self._clock() + CLOCK_LEEWAY:
+            raise OidcError("id_token auth_time outside the allowed range")
 
         # OIDC core 3.1.3.7: several aud -> azp must be us; azp present -> must be us
         aud = claims.get("aud")
@@ -376,9 +392,12 @@ class OidcProvider:
         if (multi_aud or "azp" in claims) and claims.get("azp") != self.cfg.client_id:
             raise OidcError("id_token azp does not name this client")
         got_nonce = claims.get("nonce")
-        if not isinstance(got_nonce, str) or not hmac.compare_digest(got_nonce, nonce):
+        if (
+            not isinstance(got_nonce, str) or not got_nonce.isascii()
+            or not hmac.compare_digest(got_nonce, nonce)
+        ):
             raise OidcError("id_token nonce mismatch")
-        if not str(claims.get("sub") or ""):
+        if not isinstance(claims.get("sub"), str) or not claims["sub"]:
             raise OidcError("id_token without sub")
         return claims
 
@@ -390,11 +409,7 @@ class OidcProvider:
             k for k in keys
             if k.get("use", "sig") == "sig"
             and (not k.get("alg") or k.get("alg") == alg)
+            and (kid is None or k.get("kid") == kid)
+            and ("key_ops" not in k or (isinstance(k["key_ops"], list) and "verify" in k["key_ops"]))
         ]
-        if kid is not None:
-            for k in candidates:
-                if k.get("kid") == kid:
-                    return k
-            return None
-        # no kid in the header: only ok when there's no ambiguity
         return candidates[0] if len(candidates) == 1 else None

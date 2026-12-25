@@ -32,6 +32,7 @@ from starlette.templating import Jinja2Templates
 
 from .. import audit
 from ..auth import TOTP_REPLAY_MESSAGE, ClientRegistryUnavailable, TotpResult
+from ..oidc import CLOCK_LEEWAY
 from ..ratelimit import forwarded_host, forwarded_scheme
 from . import csrf as csrf
 from .chat import (
@@ -341,8 +342,9 @@ def _sso_step_up_error(session: Session) -> str | None:
     only the id_token auth_time counts (OIDC core 2), never when the
     BeaconMCP session started: an IdP can sign someone in silently from an
     old session. no auth_time = no step-up (fails closed)."""
-    if session.auth_time is not None and (
-        time.time() - session.auth_time < SSO_STEP_UP_WINDOW
+    now = time.time()
+    if type(session.auth_time) in (int, float) and (
+        now - SSO_STEP_UP_WINDOW < session.auth_time <= now + CLOCK_LEEWAY
     ):
         return None
     return (
