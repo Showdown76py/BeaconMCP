@@ -1,811 +1,220 @@
 {% extends "base.html" %}
+{% from "access_forms.html" import endpoint, copy_button, issue, issued, revoke with context %}
 {% block title %}API access · BeaconMCP{% endblock %}
-{% block body_class %}tokens-page console-page{% endblock %}
+{% block body_class %}console-page{% endblock %}
+{% block head %}<link rel="stylesheet" href="/app/static/access.css?v={{ asset_v }}">{% endblock %}
 {% block body %}
 {% set console_view = "access" %}
+{% set open_registration = dcr_enabled and sso_user and sso_label %}
 {% include "console_nav.html" %}
-<svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-  <symbol id="i-chev-r" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></symbol>
-  <symbol id="i-chev-l" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></symbol>
-  <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v1"/></symbol>
-  <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
-  <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></symbol>
-  <symbol id="i-info" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v5"/><circle cx="12" cy="16" r="0.5" fill="currentColor"/></symbol>
-</svg>
-
-<div class="tk-wrap">
-
-  <h1>API access</h1>
-  <p class="tk-lede">
-    Signed in as <strong>{{ client_name }}</strong>. Pick your client and follow the matching flow —
-    every flow keeps your TOTP on your phone.
-  </p>
-
-  <div class="endpoint-hero">
-    <div class="eyebrow">MCP server URL</div>
-    <div class="endpoint-row">
-      <code>{{ mcp_url }}</code>
-      <button type="button" class="btn-copy" data-copy="{{ mcp_url }}" aria-label="Copy URL">
-        <svg width="13" height="13"><use href="#i-copy"/></svg>
-        <span>Copy</span>
-      </button>
+<main class="console-wrap access" id="console-view" tabindex="-1">
+  <header class="console-header">
+    <div>
+      <h1>API access</h1>
+      <p>Connect an MCP client and manage credentials for <strong>{{ client_name }}</strong>.</p>
     </div>
-  </div>
+    {% if dcr_enabled %}<a class="btn" href="/app/connectors">Manage connectors</a>{% endif %}
+  </header>
+  {{ endpoint() }}
 
-  <details class="cors">
-    <summary>
-      <svg width="13" height="13"><use href="#i-info"/></svg>
-      Browser clients need their origin allowlisted
-    </summary>
-    <div class="cors-body">
-      <p>
-        A browser calling a different host has to pass a CORS preflight. Web UIs
-        (<strong>Assistant</strong>, <strong>ChatGPT</strong>, <strong>Le Chat</strong>,
-        <strong>Perplexity</strong>, <strong>Gemini Web</strong>) all do this before they can reach
-        <code>/mcp</code>. If the origin isn't listed, every request fails silently in the
-        browser console.
-      </p>
-      <p>Add the origins you plan to use to <code>beaconmcp.yaml</code>:</p>
-<pre><code>server:
-  allowed_origins:
-    - https://claude.ai
-    - https://chatgpt.com
-    - https://chat.mistral.ai
-    - https://www.perplexity.ai
-    - https://gemini.google.com</code></pre>
-      <p class="small muted">
-        Desktop apps and CLI clients (Assistant Desktop, Gemini CLI, Cursor, VS Code, Mistral Vibe,
-        OpenCode) don't run in a browser and don't need an entry here.
-      </p>
-    </div>
-  </details>
+  {% if just_created %}
+    {{ issued(just_created.token, "token", "New token: " ~ just_created.name, "/app/tokens?client=" ~ selected ~ "#setup",
+        "Save this token in your credential manager now. It will not be shown again.") }}
+  {% endif %}
 
-  <div class="views">
-    <input type="radio" name="tk-view" id="view-method"{% if just_created or form_error %} checked{% endif %}>
-    <input type="radio" name="tk-view" id="view-platform"{% if not just_created and not form_error %} checked{% endif %}>
-    <div class="view-switch">
-      <label for="view-method" class="view-tab">By auth method</label>
-      <label for="view-platform" class="view-tab">By platform</label>
-    </div>
-
-    {# ============================================================ #}
-    {# VIEW: BY METHOD                                               #}
-    {# ============================================================ #}
-    <div class="view view-by-method">
-      <input type="radio" name="method-tab" id="tab-oauth"{% if not just_created and not form_error %} checked{% endif %}>
-      {% if dcr_enabled %}<input type="radio" name="method-tab" id="tab-dcr">{% endif %}
-      <input type="radio" name="method-tab" id="tab-bearer"{% if just_created or form_error %} checked{% endif %}>
-      <nav class="inner-tabs">
-        <label for="tab-oauth" class="inner-tab">
-          <span class="chip oauth">OAuth 2.1</span>
-          Pre-registered client
-        </label>
-        {% if dcr_enabled %}
-        <label for="tab-dcr" class="inner-tab">
-          <span class="chip dcr">OAuth + DCR</span>
-          Auto-registered
-        </label>
-        {% endif %}
-        <label for="tab-bearer" class="inner-tab">
-          <span class="chip bearer">Bearer</span>
-          Static token
-        </label>
-      </nav>
-
-      <div class="tab-panel" data-panel="oauth">
-        <article class="card">
-          <div class="card-head">
-            <div class="card-title">
-              <h2>OAuth 2.1 with a pre-registered client</h2>
-            </div>
-            <p class="muted">
-              The path most clients take: provision <code>client_id</code> /
-              <code>client_secret</code> here, paste them into the client, and let the client run
-              authorization code + PKCE against BeaconMCP. TOTP prompt lives on BeaconMCP's
-              authorization page; tokens last 24 h.
-            </p>
-          </div>
-          <div class="card-logos">
-            <span class="logo-pill">Assistant</span>
-            <span class="logo-pill">Codex</span>
-            <span class="logo-pill">Le Chat</span>
-            <span class="logo-pill">Gemini CLI</span>
-            <span class="logo-pill">Antigravity</span>
-            <span class="logo-pill">OpenCode</span>
-            <span class="logo-pill">Cursor</span>
-            <span class="logo-pill">VS Code</span>
-          </div>
-
-          <div class="subhead">1 · Provision credentials on the server</div>
-          <p>One client per install so you can revoke granularly:</p>
-<pre><code>beaconmcp auth create --name "Assistant iPhone"</code></pre>
-          <p>The CLI prints a <code>client_id</code>, a <code>client_secret</code>, and a TOTP QR code (scan it immediately — the secret is shown once).</p>
-
-          <div class="subhead">2 · Paste credentials into the client</div>
-          <p>
-            Every client has its own config file or UI panel. Switch to the
-            <strong>By platform</strong> view above for the exact snippet per client. The MCP URL
-            is always <code>{{ mcp_url }}</code>.
-          </p>
-        </article>
-      </div>
-
-      {% if dcr_enabled %}
-      <div class="tab-panel" data-panel="dcr">
-        <article class="card">
-          <div class="card-head">
-            <div class="card-title">
-              <h2>OAuth with Dynamic Client Registration</h2>
-            </div>
-            <p class="muted">
-              Reserved for clients whose UI won't let you paste <code>client_id</code> /
-              <code>client_secret</code> — they read BeaconMCP's <code>.well-known</code> metadata
-              and register themselves. On our side that needs a single-use bootstrap slug to gate
-              the registration.
-            </p>
-          </div>
-          <div class="card-logos"><span class="logo-pill">ChatGPT</span></div>
-          <p>
-            Mint a one-off connector URL, paste it into the client, it auto-registers. The slug is
-            single-use, expires in 15 min, and the derived client is bound to your account — 2FA
-            at <code>/oauth/authorize</code> delegates to your TOTP seed, so a leaked client can't
-            mint a token without your phone.
-          </p>
-          <a class="cta" href="/app/connectors">Open OAuth connectors
-            <svg width="13" height="13"><use href="#i-chev-r"/></svg>
-          </a>
-        </article>
-      </div>
-      {% endif %}
-
-      <div class="tab-panel" data-panel="bearer">
-        <article class="card">
-          <div class="card-head">
-            <div class="card-title">
-              <h2>Static bearer tokens</h2>
-            </div>
-            <p class="muted">For clients that attach <code>Authorization: Bearer …</code> to every call.</p>
-          </div>
-          <div class="card-logos">
-            <span class="logo-pill">Gemini</span><span class="logo-pill">Mistral</span>
-            <span class="logo-pill">VS Code</span><span class="logo-pill">Cursor</span>
-            <span class="logo-pill logo-pill-plus">+ REST</span>
-          </div>
-
-          {% if just_created %}
-          <div class="alert alert-success">
-            <strong>
-              <svg width="12" height="12"><use href="#i-check"/></svg>
-              New token: {{ just_created.name }} — copy it now, it won't be shown again
-            </strong>
-            <div class="token-value-wrap">
-              <code class="token-value">{{ just_created.token }}</code>
-              <button type="button" class="btn-copy" data-copy="{{ just_created.token }}">
-                <svg width="12" height="12"><use href="#i-copy"/></svg>
-                <span>Copy</span>
-              </button>
-            </div>
-          </div>
-          {% endif %}
-
-          {% if form_error %}
-            <div class="banner banner-error">{{ form_error }}</div>
-          {% endif %}
-
-          <div class="card-split">
-            <div>
-              <div class="subhead">Create a token <span class="counter">{{ count }} / {{ cap }}</span></div>
-              {% if can_create %}
-              <form method="POST" action="/app/tokens" class="tokens-form">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                <label>
-                  <span>Name (where it will be used)</span>
-                  <input type="text" name="name" required maxlength="60"
-                         placeholder="Gemini CLI, Cursor, Mistral…"
-                         value="{{ form_name or '' }}"
-                         {% if locked %}disabled{% endif %}>
-                </label>
-{% if sso_user %}
-                <p class="muted">Confirmed by your SSO sign-in. Older than 10 minutes?
-                  <a href="/app/sso?reauth=1&amp;next=/app/tokens">Sign in again</a> first.</p>
-                {% else %}
-                <label>
-                  <span>2FA code</span>
-                  <input type="text" name="totp" inputmode="numeric"
-                         pattern="\d{6}" maxlength="6"
-                         autocomplete="one-time-code" required
-                         placeholder="000000" {% if locked %}disabled{% endif %}>
-                </label>
-                {% endif %}
-                <button type="submit" {% if locked %}disabled{% endif %}>Create token</button>
-              </form>
-              {% else %}
-              <p class="muted">
-                You reached the limit of {{ cap }} active tokens. Revoke one before creating another.
-              </p>
-              {% endif %}
-            </div>
-
-            <div>
-              <div class="subhead">Active tokens</div>
-              {% if tokens %}
-              <ul class="tokens-list">
-                {% for t in tokens %}
-                <li>
-                  <div>
-                    <div class="token-row-head">
-                      <strong>{{ t.name }}</strong>
-                    </div>
-                    <div class="token-row-meta">{{ t.prefix }}… · {{ t.expires_label }}</div>
-                  </div>
-                  <form method="POST" action="/app/tokens/revoke" class="token-revoke-form">
-                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                    <input type="hidden" name="token_prefix" value="{{ t.prefix }}">
-                    <button type="submit" class="btn-danger" aria-label="Revoke {{ t.name }}">
-                      <svg width="12" height="12"><use href="#i-trash"/></svg>
-                      Revoke
-                    </button>
-                  </form>
-                </li>
-                {% endfor %}
-              </ul>
-              {% else %}
-              <p class="muted">No active tokens yet.</p>
-              {% endif %}
-            </div>
-          </div>
-
-          {% if passkeys_enabled %}
-          <div style="margin-top:22px">
-            <div class="subhead">Passkeys</div>
-            {% if passkeys %}
-            <div>
-              {% for p in passkeys %}
-              <div class="passkey-row">
-                <div class="passkey-meta">
-                  <div class="passkey-name">{{ p.label }}</div>
-                  <div class="passkey-sub">
-                    Added {{ p.created_human }}{% if p.last_used_human %} · last used {{ p.last_used_human }}{% else %} · never used{% endif %}
-                  </div>
-                </div>
-                <form method="POST" action="/app/passkeys/remove" class="token-revoke-form">
-                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-                  <input type="hidden" name="credential_id" value="{{ p.credential_id }}">
-                  <button type="submit" class="btn-danger" aria-label="Remove passkey">
-                    <svg width="12" height="12"><use href="#i-trash"/></svg>
-                    Remove
-                  </button>
-                </form>
-              </div>
-              {% endfor %}
-            </div>
-            {% else %}
-            <p class="muted">
-              No passkey registered. Add one right after your next sign-in to skip
-              the 2FA code on this device.
-            </p>
+  {% if mcp_url %}
+  <section class="console-section" id="setup" aria-labelledby="setup-title">
+    <h2 id="setup-title">Connect a client</h2>
+    <fieldset class="switch">
+      <legend class="sr-only">Choose setup instructions</legend>
+      <input class="sr-only" type="radio" name="view" id="view-client"{% if not just_created and not form_error %} checked{% endif %}>
+      <label for="view-client">By client</label>
+      <input class="sr-only" type="radio" name="view" id="view-method"{% if just_created or form_error %} checked{% endif %}>
+      <label for="view-method">By method</label>
+      <div class="guide by-client">
+        <form class="guide-picker" action="/app/tokens#setup" method="get">
+          <label for="guide-client" class="sr-only">Client</label>
+          <select id="guide-client" name="client">
+            {% for key, entry in guides.items() %}
+              <option value="{{ key }}"{% if key == selected %} selected{% endif %}>{{ entry.name }}</option>
+            {% endfor %}
+          </select>
+          <button type="submit" class="btn">Show guide</button>
+        </form>
+        <div class="steps">
+          <h3>{{ guide.name }}</h3>
+          {% if example %}
+            <ol>
+              <li><a href="#create-token">Create a token</a> for this client.
+                {% if selected == "vscode" %}Enter it when VS Code prompts you.
+                {% else %}Set <code>BEACONMCP_TOKEN</code> in the client’s environment to the token alone.{% endif %}</li>
+              <li>Merge the example into <code>{{ guide.config }}</code> in a trusted environment.</li>
+              <li>Restart the client and check its tool list before making a call.</li>
+            </ol>
+          {% elif selected == "antigravity" %}
+            <ol>
+              <li>Open your private MCP configuration. Use <code>serverUrl</code> for the server URL.</li>
+              <li>For header authentication, use a <a href="#create-token">dedicated token</a> in the
+                <code>Authorization</code> header with a <code>Bearer </code> prefix. Keep it out of shared files.</li>
+              <li>Reload the client and check its tool list.</li>
+            </ol>
+          {% elif dcr_enabled %}
+            <ol>
+              <li>{% if open_registration %}Copy the server URL above for SSO.
+                {% else %}<a href="/app/connectors">Create a private registration link</a> for {{ guide.name }}.{% endif %}</li>
+              <li>Add a custom MCP connection in {{ guide.name }}. Enter the complete URL and choose OAuth with
+                automatic registration. The client must be able to reach the server over HTTPS.</li>
+              <li>Check the destination on BeaconMCP, approve the request if you recognize it and verify the tool list.</li>
+            </ol>
+          {% else %}
+            <p>Dynamic registration is off. Ask the administrator whether
+              <code>server.allow_dynamic_registration</code> can be enabled for this client.</p>
+            {% if selected == "mistral" %}
+              <p>For a private connection, you can also enter the server URL and a dedicated
+                <a href="#create-token">bearer token</a>.</p>
+            {% elif selected in ("claude", "gemini") and builtin_login %}
+              <p>If the client accepts your own OAuth credentials, follow the registered client steps under By method.</p>
             {% endif %}
-          </div>
           {% endif %}
-
-          <p class="small muted" style="margin-top:14px">
-            Concrete setup per client is in the <strong>By platform</strong> tab.
-          </p>
-        </article>
+          <a class="docs-link" href="{{ guide.documentation }}" target="_blank" rel="noopener noreferrer">{{ guide.name }} documentation</a>
+        </div>
+        {% if example %}
+          <div class="config">
+            <div class="section-head">
+              <strong>Configuration</strong>
+              {{ copy_button("example", "example") }}
+            </div>
+            <p class="feedback" role="status" id="example-status"></p>
+            <pre><code id="example" translate="no">{{ example }}</code></pre>
+          </div>
+        {% endif %}
       </div>
+      <fieldset class="by-method">
+        <legend class="sr-only">Authentication method</legend>
+        <input type="radio" name="method" id="tab-bearer" checked>
+        <label for="tab-bearer">Bearer token</label>
+        {% if builtin_login %}
+          <input type="radio" name="method" id="tab-oauth">
+          <label for="tab-oauth">Registered OAuth client</label>
+        {% endif %}
+        {% if dcr_enabled %}
+          <input type="radio" name="method" id="tab-dcr">
+          <label for="tab-dcr">Dynamic registration</label>
+        {% endif %}
+        <ol class="bearer-steps">
+          <li>Use the server URL above with Streamable HTTP.</li>
+          <li><a href="#create-token">Create a token</a> per client and keep it in a secret store.</li>
+          <li>Send <code>Authorization: Bearer &lt;token&gt;</code> with each request and check the tool list.</li>
+        </ol>
+        {% if builtin_login %}
+          <ol class="oauth-steps">
+            <li>Have the administrator provision a dedicated identity with <code>beaconmcp auth create --name "My client"</code>.
+              Keep its secret private and enroll the authenticator.</li>
+            <li>Configure the server URL, client ID and secret in a trusted OAuth client that supports S256 PKCE.</li>
+            <li>Sign in on BeaconMCP and review the callback before granting access.</li>
+          </ol>
+        {% endif %}
+        {% if dcr_enabled %}
+          <ol class="dcr-steps">
+            <li>{% if open_registration %}Copy the server URL for SSO or {% endif %}<a href="/app/connectors">{{ "create" if open_registration else "Create" }} a private registration link</a>.</li>
+            <li>Use the full URL in a client with OAuth Dynamic Client Registration (DCR) and S256 PKCE.</li>
+            <li>Sign in on BeaconMCP and check the redirect destination before you approve.</li>
+          </ol>
+        {% endif %}
+      </fieldset>
+    </fieldset>
+    <details class="help">
+      <summary>Connection checks</summary>
+      <p>These guides describe client settings. Check the installed version, account permissions and support for
+        Streamable HTTP. A visible registration does not prove that the client can list or use tools.</p>
+      <p>Check that the reverse proxy preserves the public host and scheme. For requests made directly from a browser,
+        check the exact origin in <code>server.allowed_origins</code>. OAuth requires a trusted HTTPS callback or an HTTP
+        loopback callback. Keep client secrets out of shared files and chat.</p>
+    </details>
+  </section>
+  {% endif %}
+
+  <section class="console-section" aria-labelledby="tokens">
+    <div class="section-head">
+      <h2 id="tokens">Bearer tokens <span class="summary">{{ count }} / {{ cap }}</span></h2>
+      <a href="/app/tokens?client={{ selected }}#tokens">Refresh list</a>
     </div>
-
-    {# ============================================================ #}
-    {# VIEW: BY PLATFORM                                             #}
-    {# ============================================================ #}
-    <div class="view view-by-platform">
-      <input type="radio" name="platform-tab" id="p-assistant" checked>
-      {% if dcr_enabled %}<input type="radio" name="platform-tab" id="p-chatgpt">{% endif %}
-      <input type="radio" name="platform-tab" id="p-gemini">
-      <input type="radio" name="platform-tab" id="p-mistral">
-      <input type="radio" name="platform-tab" id="p-opencode">
-      <input type="radio" name="platform-tab" id="p-vscode">
-      <input type="radio" name="platform-tab" id="p-cursor">
-      <input type="radio" name="platform-tab" id="p-other">
-      <nav class="inner-tabs">
-        <label for="p-assistant" class="inner-tab">Assistant</label>
-        {% if dcr_enabled %}<label for="p-chatgpt" class="inner-tab">ChatGPT</label>{% endif %}
-        <label for="p-gemini" class="inner-tab">Gemini</label>
-        <label for="p-mistral" class="inner-tab">Mistral</label>
-        <label for="p-opencode" class="inner-tab">OpenCode</label>
-        <label for="p-vscode" class="inner-tab">VS Code</label>
-        <label for="p-cursor" class="inner-tab">Cursor</label>
-        <label for="p-other" class="inner-tab">Other</label>
-      </nav>
-
-      {# ---- Assistant ---- #}
-      <div class="tab-panel" data-panel="assistant">
-        <article class="card">
-          <div class="card-head">
-            <div class="card-title">
-              <h2>Assistant</h2>
-              <span class="chip oauth">OAuth 2.1</span>
+    <p class="console-muted">Each token grants your account’s tool permissions.
+      New tokens remain valid {{ "for " if named_ttl_label != "until revoked" else "" }}{{ named_ttl_label }}.</p>
+    {% if form_error %}
+      <p class="notice error" role="alert" tabindex="-1" autofocus>{{ form_error }}</p>
+    {% endif %}
+    {% if can_create %}
+      <details class="create" id="create-token"{% if form_error %} open{% endif %}>
+        <summary class="btn btn-primary"><span>New token</span><span>Cancel</span></summary>
+        {{ issue(true) }}
+      </details>
+    {% elif not form_error %}
+      <p class="notice" id="create-token">Limit reached. Revoke a token before creating another.</p>
+    {% endif %}
+    {% if tokens %}
+      <ul class="credentials">
+        {% for token in tokens %}
+          <li>
+            <div>
+              <strong>{{ token.name }}</strong>
+              <p><code>{{ token.prefix }}…</code> · Created {{ token.created }} · {{ "Expires " if token.expires_label != "Until revoked" else "" }}{{ token.expires_label }}</p>
             </div>
-            <p class="muted">
-              Assistant uses OAuth with a user-provided client. Same CLI command creates credentials
-              for every surface — what changes is where you paste them.
-            </p>
-          </div>
+            {{ revoke("/app/tokens/revoke", "token_prefix", token.prefix, token.name, token.prefix ~ "…",
+                "Revoke", "token", "Clients using this token will need a replacement.") }}
+          </li>
+        {% endfor %}
+      </ul>
+    {% else %}
+      <p class="console-muted">No active tokens.</p>
+    {% endif %}
+  </section>
 
-          <input type="radio" name="assistant-variant" id="cv-web" checked>
-          <input type="radio" name="assistant-variant" id="cv-desktop">
-          <nav class="sub-tabs">
-            <label for="cv-web" class="sub-tab">Web &amp; Mobile</label>
-            <label for="cv-desktop" class="sub-tab">Desktop</label>
-          </nav>
-
-          <div class="sub-panel" data-sub="assistant-web">
-            <ol class="steps">
-              <li>On the server:<pre><code>beaconmcp auth create --name "Assistant Web"</code></pre></li>
-              <li>claude.ai or iOS/Android app → <em>Settings → Integrations → Add custom connector</em>.</li>
-              <li>URL: <code>{{ mcp_url }}</code>. Paste <code>client_id</code> / <code>client_secret</code>.</li>
-              <li>Type your TOTP on the authorization page when Assistant redirects you.</li>
-            </ol>
+  {% if passkeys_enabled %}
+  <section class="console-section" id="passkeys" aria-labelledby="passkeys-title">
+    <h2 id="passkeys-title">Passkeys <span class="summary">{{ passkeys|length }} / {{ passkey_limit }}</span></h2>
+    <p class="console-muted">Use a passkey in place of a sign-in code. Keep your client ID, secret and authenticator
+      for recovery and creating credentials.</p>
+    {% if passkeys|length < passkey_limit and not just_created %}
+      <p id="passkey-help" class="console-muted">Adding a passkey requires JavaScript on an HTTPS hostname or localhost.</p>
+      <details class="create" id="create-passkey" hidden>
+        <summary class="btn"><span>Add passkey</span><span>Cancel</span></summary>
+        <form class="issue-form" id="passkey-form" method="post" action="/app/api/passkeys/register/options">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <div class="issue-fields">
+            <label>
+              Passkey name
+              <input type="text" name="label" required maxlength="60" autocomplete="off" placeholder="Work laptop">
+            </label>
+            <button type="submit" class="btn btn-primary">Register passkey</button>
           </div>
-          <div class="sub-panel" data-sub="assistant-desktop">
-            <p>Assistant Desktop loads MCP servers from a local JSON config.</p>
-<pre><code>// ~/Library/Application Support/Assistant/assistant_desktop_config.json (macOS)
-// %APPDATA%\Assistant\assistant_desktop_config.json (Windows)
-{
-  "mcpServers": {
-    "beaconmcp": {
-      "command": "npx",
-      "args": [
-        "-y", "mcp-remote",
-        "{{ mcp_url }}",
-        "--oauth"
-      ]
-    }
-  }
-}</code></pre>
-            <p class="small muted">
-              <code>mcp-remote</code> is the community OAuth-to-stdio proxy. It triggers the same
-              authorization code flow as the web app (TOTP prompt in your browser). Pre-provision
-              the client with <code>beaconmcp auth create</code> first.
-            </p>
-          </div>
-        </article>
-      </div>
-
-      {# ---- ChatGPT ---- #}
-      {% if dcr_enabled %}
-      <div class="tab-panel" data-panel="chatgpt">
-        <article class="card">
-          <div class="card-head">
-            <div class="card-title">
-              <h2>ChatGPT</h2>
-              <span class="chip dcr">OAuth + DCR</span>
+          <p role="status" class="feedback"></p>
+        </form>
+      </details>
+    {% elif just_created and passkeys|length < passkey_limit %}
+      <p class="console-muted">After saving your token, <a href="/app/tokens#passkeys">return to add a passkey</a>.</p>
+    {% elif passkeys|length >= passkey_limit %}
+      <p class="notice">Remove an unused passkey to add another.</p>
+    {% endif %}
+    {% if passkeys %}
+      <ul class="credentials">
+        {% for item in passkeys %}
+          <li>
+            <div>
+              <strong>{{ item.label }}</strong>
+              <p>Added {{ item.created_human }} · {{ "Last used " ~ item.last_used_human if item.last_used_human else "never used" }}</p>
             </div>
-          </div>
-
-          <input type="radio" name="chatgpt-variant" id="gv-web" checked>
-          <input type="radio" name="chatgpt-variant" id="gv-mobile">
-          <input type="radio" name="chatgpt-variant" id="gv-codex">
-          <nav class="sub-tabs">
-            <label for="gv-web" class="sub-tab">Web / Desktop</label>
-            <label for="gv-mobile" class="sub-tab">iOS / Android</label>
-            <label for="gv-codex" class="sub-tab">Codex CLI</label>
-          </nav>
-
-          <div class="sub-panel" data-sub="chatgpt-web">
-            <p class="muted">
-              ChatGPT's Developer Mode connector UI only exposes "No auth" and "OAuth" — no field
-              for <code>client_id</code> / <code>client_secret</code>. The OAuth path strictly
-              requires DCR, so you have to mint a single-use bootstrap URL.
-            </p>
-            <ol class="steps">
-              <li>Mint a connector URL from <a href="/app/connectors">OAuth connectors</a> (single-use, 15 min).</li>
-              <li><em>Settings → Connectors → Developer Mode → Add custom connector</em>.</li>
-              <li>Paste the <code>/mcp/c/&lt;slug&gt;</code> URL. Auth: OAuth.</li>
-              <li>ChatGPT runs DCR, then redirects you — type your TOTP.</li>
-            </ol>
-            <a class="cta" href="/app/connectors">Mint a connector URL
-              <svg width="13" height="13"><use href="#i-chev-r"/></svg>
-            </a>
-          </div>
-          <div class="sub-panel" data-sub="chatgpt-mobile">
-            <p class="muted">Same DCR flow as Web/Desktop — ChatGPT's mobile UI has no credentials field either.</p>
-            <ol class="steps">
-              <li>Mint a connector URL from <a href="/app/connectors">OAuth connectors</a>.</li>
-              <li>ChatGPT app → profile → <em>Settings → Connectors → Add custom</em>.</li>
-              <li>Paste the <code>/mcp/c/&lt;slug&gt;</code> URL. OAuth. TOTP in the in-app browser.</li>
-            </ol>
-            <p class="small muted">Mint a fresh slug per device if you want independent revocation.</p>
-          </div>
-          <div class="sub-panel" data-sub="chatgpt-codex">
-            <p><span class="chip oauth">OAuth 2.1</span></p>
-            <p>
-              Unlike the web connector, Codex (OpenAI's terminal/IDE MCP client) lets you
-              pre-register credentials via its <code>config.toml</code>. It catches the OAuth
-              redirect on an ephemeral local port and opens your default browser for the TOTP
-              prompt.
-            </p>
-            <ol class="steps">
-              <li>Provision a client on the server:<pre><code>beaconmcp auth create --name "Codex"</code></pre></li>
-              <li>Add BeaconMCP to your Codex config:
-<pre><code>[mcp_servers.beaconmcp]
-url = "{{ mcp_url }}"
-client_id = "beaconmcp_..."
-client_secret = "sk_..."</code></pre></li>
-              <li>Run <code>codex mcp login beaconmcp</code>. Your browser opens on BeaconMCP's authorization page — type your TOTP.</li>
-            </ol>
-            <p class="small muted">
-              Remote devbox (Codespaces, SSH container)? Set <code>mcp_oauth_callback_url</code>
-              in config.toml to your ingress URL so the redirect hits the right host.
-            </p>
-          </div>
-        </article>
-      </div>
-      {% endif %}
-
-      {# ---- Gemini ---- #}
-      <div class="tab-panel" data-panel="gemini">
-        <article class="card">
-          <div class="card-head">
-            <div class="card-title"><h2>Gemini</h2></div>
-          </div>
-          <input type="radio" name="gemini-variant" id="gem-cli" checked>
-          <input type="radio" name="gemini-variant" id="gem-antigravity">
-          <input type="radio" name="gemini-variant" id="gem-web">
-          <nav class="sub-tabs">
-            <label for="gem-cli" class="sub-tab">CLI</label>
-            <label for="gem-antigravity" class="sub-tab">Antigravity</label>
-            <label for="gem-web" class="sub-tab">Web / Mobile</label>
-          </nav>
-
-          <div class="sub-panel" data-sub="gem-cli">
-            <p><span class="chip oauth">OAuth 2.1</span> <span class="chip bearer">Bearer</span></p>
-            <p>
-              Gemini CLI accepts a pre-registered <code>client_id</code> / <code>client_secret</code>
-              in <code>settings.json</code>, so you don't need a DCR slug — just provision a client
-              via the CLI and paste the credentials. <code>/mcp auth beaconmcp</code> then runs the
-              browser flow with your TOTP prompt.
-            </p>
-            <p><strong>Recommended — OAuth 2.1 (pre-registered):</strong></p>
-            <ol class="steps">
-              <li><pre><code>beaconmcp auth create --name "Gemini CLI"</code></pre></li>
-              <li>Drop the credentials into <code>~/.gemini/settings.json</code>:
-<pre><code>{
-  "mcpServers": {
-    "beaconmcp": {
-      "httpUrl": "{{ mcp_url }}",
-      "oauth": {
-        "clientId": "beaconmcp_...",
-        "clientSecret": "sk_..."
-      }
-    }
-  }
-}</code></pre></li>
-              <li>In the CLI: <code>/mcp auth beaconmcp</code>. Type your TOTP in the browser that opens.</li>
-            </ol>
-            <p><strong>Alternative — Bearer:</strong></p>
-<pre><code>gemini mcp add beaconmcp \
-  --url {{ mcp_url }} \
-  --header "Authorization: Bearer &lt;token&gt;"</code></pre>
-          </div>
-
-          <div class="sub-panel" data-sub="gem-antigravity">
-            <p><span class="chip oauth">OAuth 2.1</span> <span class="chip bearer">Bearer</span></p>
-            <p>
-              Antigravity's visual connection manager handles both paths. OAuth keeps the TOTP
-              prompt on BeaconMCP's side; Bearer is a quick fallback when the OAuth flow misbehaves.
-            </p>
-            <p><strong>Recommended — OAuth 2.1 (pre-registered):</strong></p>
-            <ol class="steps">
-              <li><pre><code>beaconmcp auth create --name "Antigravity"</code></pre></li>
-              <li>In Antigravity: <em>Customizations → Connections → Add MCP server</em>. Paste the URL and the OAuth client credentials.</li>
-              <li>Authorize in the browser popup — your TOTP prompt shows up on BeaconMCP's page.</li>
-            </ol>
-            <p><strong>Alternative — Bearer:</strong></p>
-            <p>Edit <code>~/.gemini/antigravity/mcp_config.json</code> (macOS / Linux) or <code>%USERPROFILE%\.gemini\antigravity\mcp_config.json</code> (Windows):</p>
-<pre><code>{
-  "mcpServers": {
-    "beaconmcp": {
-      "serverUrl": "{{ mcp_url }}",
-      "headers": {
-        "Authorization": "Bearer &lt;token&gt;"
-      }
-    }
-  }
-}</code></pre>
-            <p class="small muted">
-              Antigravity uses <code>serverUrl</code> (not <code>url</code>). If the native HTTP
-              transport misbehaves, fall back to <code>npx mcp-remote</code> with <code>--header</code>.
-            </p>
-          </div>
-
-          <div class="sub-panel" data-sub="gem-web">
-            <p class="muted">
-              Gemini Web (gemini.google.com), the mobile apps, and the macOS native app do
-              <strong>not</strong> expose a custom-MCP connector yet. Only Gemini CLI and
-              Antigravity can reach BeaconMCP today.
-            </p>
-          </div>
-        </article>
-      </div>
-
-      {# ---- Mistral ---- #}
-      <div class="tab-panel" data-panel="mistral">
-        <article class="card">
-          <div class="card-head">
-            <div class="card-title"><h2>Mistral</h2></div>
-          </div>
-          <input type="radio" name="mistral-variant" id="mi-lechat" checked>
-          <input type="radio" name="mistral-variant" id="mi-vibe">
-          <nav class="sub-tabs">
-            <label for="mi-lechat" class="sub-tab">Le Chat</label>
-            <label for="mi-vibe" class="sub-tab">Vibe</label>
-          </nav>
-          <div class="sub-panel" data-sub="mi-lechat">
-            <p><span class="chip oauth">OAuth 2.1</span></p>
-            <p>
-              Le Chat speaks OAuth 2.1 natively. In the app:
-              <em>Intelligence → Connecteurs → Ajouter un connecteur → Connecteur MCP personnalisé</em>.
-            </p>
-            <ol class="steps">
-              <li><strong>Name:</strong> BeaconMCP</li>
-              <li><strong>MCP Server URL:</strong> <code>{{ mcp_url }}</code></li>
-              <li>Validate. Le Chat discovers the OAuth metadata and redirects you to BeaconMCP's authorization page — type your TOTP from your phone. Token lifetime: 24 h.</li>
-            </ol>
-            <p class="small muted">
-              Custom connectors are on Le Chat Pro / Enterprise plans; on the free tier the panel
-              may be hidden. Add <code>https://chat.mistral.ai</code> to
-              <code>server.allowed_origins</code> so the browser CORS preflight succeeds.
-            </p>
-          </div>
-          <div class="sub-panel" data-sub="mi-vibe">
-            <p><span class="chip bearer">Bearer (unverified)</span></p>
-            <p class="small muted">
-              Vibe's bearer path hasn't been tested against a live BeaconMCP. If the snippet below
-              fails, check the latest Vibe docs — the schema has been iterating fast.
-            </p>
-            <p>Vibe reads <code>./.vibe/config.toml</code> (per-project) or <code>~/.vibe/config.toml</code> (global). <strong>TOML format</strong>, not JSON.</p>
-<pre><code>[[mcp_servers]]
-name = "beaconmcp"
-transport = "http"
-url = "{{ mcp_url }}"
-headers = { "Authorization" = "Bearer &lt;token&gt;" }</code></pre>
-            <p class="small muted">
-              <code>transport</code> accepts <code>"http"</code>, <code>"streamable-http"</code>,
-              or <code>"stdio"</code>.
-            </p>
-          </div>
-        </article>
-      </div>
-
-      {# ---- OpenCode ---- #}
-      <div class="tab-panel" data-panel="opencode">
-        <article class="card">
-          <div class="card-head">
-            <div class="card-title">
-              <h2>OpenCode</h2>
-              <span class="chip oauth">OAuth 2.1</span>
-              <span class="chip bearer">Bearer</span>
-            </div>
-          </div>
-          <p>
-            OpenCode supports three flavours in <code>opencode.json</code>: pre-registered OAuth
-            (recommended), auto-registration via DCR, or a plain bearer token. Tokens land in
-            <code>~/.local/share/opencode/mcp-auth.json</code> and refresh on their own.
-          </p>
-
-          <p><strong>Recommended — OAuth 2.1 (pre-registered):</strong></p>
-          <ol class="steps">
-            <li><pre><code>beaconmcp auth create --name "OpenCode"</code></pre></li>
-            <li>Add to <code>opencode.json</code>:
-<pre><code>{
-  "mcp": {
-    "beaconmcp": {
-      "type": "remote",
-      "url": "{{ mcp_url }}",
-      "enabled": true,
-      "oauth": {
-        "clientId": "beaconmcp_...",
-        "clientSecret": "sk_..."
-      }
-    }
-  }
-}</code></pre></li>
-            <li>Run <code>opencode mcp auth beaconmcp</code>. Type your TOTP in the browser.</li>
-          </ol>
-
-          {% if dcr_enabled %}
-          <p style="margin-top:14px"><strong>Alternative — DCR (no credentials to paste):</strong></p>
-<pre><code>{
-  "mcp": {
-    "beaconmcp": {
-      "type": "remote",
-      "url": "https://&lt;your-host&gt;/mcp/c/&lt;slug&gt;",
-      "enabled": true,
-      "oauth": true
-    }
-  }
-}</code></pre>
-          <a class="cta" href="/app/connectors">Mint a connector URL
-            <svg width="13" height="13"><use href="#i-chev-r"/></svg>
-          </a>
-          {% endif %}
-
-          <p style="margin-top:14px"><strong>Alternative — Bearer:</strong></p>
-<pre><code>{
-  "mcp": {
-    "beaconmcp": {
-      "type": "remote",
-      "url": "{{ mcp_url }}",
-      "enabled": true,
-      "oauth": false,
-      "headers": {
-        "Authorization": "Bearer &lt;token&gt;"
-      }
-    }
-  }
-}</code></pre>
-        </article>
-      </div>
-
-      {# ---- VS Code ---- #}
-      <div class="tab-panel" data-panel="vscode">
-        <article class="card">
-          <div class="card-head">
-            <div class="card-title">
-              <h2>VS Code</h2>
-              <span class="chip oauth">OAuth 2.1</span>
-              <span class="chip bearer">Bearer</span>
-            </div>
-          </div>
-          <p>
-            VS Code routes MCP auth through its native Authentication Provider system (same as
-            GitHub / Microsoft Entra). It reads <code>WWW-Authenticate</code>, shows a toast to
-            Allow, catches the redirect on <code>vscode://</code> (or <code>vscode-insiders://</code>),
-            and stores tokens in the OS keychain.
-          </p>
-
-          <p><strong>Recommended — OAuth 2.1 (pre-registered):</strong></p>
-          <ol class="steps">
-            <li><pre><code>beaconmcp auth create --name "VS Code"</code></pre></li>
-            <li>Add to <code>.vscode/mcp.json</code> (or <code>settings.json → "mcp.servers"</code>):
-<pre><code>{
-  "inputs": [
-    { "type": "promptString", "id": "beaconmcp-client-id", "description": "client_id" },
-    { "type": "promptString", "id": "beaconmcp-client-secret", "description": "client_secret", "password": true }
-  ],
-  "servers": {
-    "beaconmcp": {
-      "type": "http",
-      "url": "{{ mcp_url }}",
-      "clientId": "${input:beaconmcp-client-id}",
-      "clientSecret": "${input:beaconmcp-client-secret}"
-    }
-  }
-}</code></pre></li>
-            <li>VS Code prompts you on first use — OS keychain stores the tokens after your TOTP.</li>
-          </ol>
-
-          {% if dcr_enabled %}
-          <p style="margin-top:14px"><strong>Alternative — DCR:</strong></p>
-<pre><code>{
-  "servers": {
-    "beaconmcp": {
-      "type": "http",
-      "url": "https://&lt;your-host&gt;/mcp/c/&lt;slug&gt;"
-    }
-  }
-}</code></pre>
-          <a class="cta" href="/app/connectors">Mint a connector URL
-            <svg width="13" height="13"><use href="#i-chev-r"/></svg>
-          </a>
-          {% endif %}
-
-          <p style="margin-top:14px"><strong>Alternative — Bearer:</strong></p>
-<pre><code>{
-  "servers": {
-    "beaconmcp": {
-      "type": "http",
-      "url": "{{ mcp_url }}",
-      "headers": {
-        "Authorization": "Bearer &lt;token&gt;"
-      }
-    }
-  }
-}</code></pre>
-          <p class="small muted">
-            Command Palette → <em>MCP: List Servers</em> to verify. Revoke access anytime from the
-            Accounts menu (profile icon, bottom left) — MCP sessions live next to your other
-            trusted logins.
-          </p>
-        </article>
-      </div>
-
-      {# ---- Cursor ---- #}
-      <div class="tab-panel" data-panel="cursor">
-        <article class="card">
-          <div class="card-head">
-            <div class="card-title">
-              <h2>Cursor</h2>
-              <span class="chip oauth">OAuth 2.1</span>
-              <span class="chip bearer">Bearer</span>
-            </div>
-          </div>
-          <p>
-            Cursor is a first-class OAuth 2.1 client since v1.0. It surfaces a blue
-            <em>Connect</em> button in <em>Settings → Tools &amp; MCP</em> and catches the redirect
-            via the <code>cursor://</code> scheme (or a loopback fallback). PKCE runs in-app.
-          </p>
-
-          <p><strong>Recommended — OAuth 2.1 (pre-registered):</strong></p>
-          <ol class="steps">
-            <li><pre><code>beaconmcp auth create --name "Cursor"</code></pre></li>
-            <li>Add to <code>~/.cursor/mcp.json</code> (global) or <code>.cursor/mcp.json</code> (per project):
-<pre><code>{
-  "mcpServers": {
-    "beaconmcp": {
-      "url": "{{ mcp_url }}",
-      "clientId": "${env:BEACONMCP_CLIENT_ID}",
-      "clientSecret": "${env:BEACONMCP_CLIENT_SECRET}"
-    }
-  }
-}</code></pre></li>
-            <li>Export the credentials in your shell (<code>BEACONMCP_CLIENT_ID</code> / <code>BEACONMCP_CLIENT_SECRET</code>). Reload Cursor; click <em>Connect</em>.</li>
-          </ol>
-
-          {% if dcr_enabled %}
-          <p style="margin-top:14px"><strong>Alternative — DCR:</strong></p>
-<pre><code>{
-  "mcpServers": {
-    "beaconmcp": {
-      "url": "https://&lt;your-host&gt;/mcp/c/&lt;slug&gt;"
-    }
-  }
-}</code></pre>
-          <a class="cta" href="/app/connectors">Mint a connector URL
-            <svg width="13" height="13"><use href="#i-chev-r"/></svg>
-          </a>
-          {% endif %}
-
-          <p style="margin-top:14px"><strong>Alternative — Bearer:</strong></p>
-<pre><code>{
-  "mcpServers": {
-    "beaconmcp": {
-      "url": "{{ mcp_url }}",
-      "headers": {
-        "Authorization": "Bearer ${env:BEACONMCP_TOKEN}"
-      }
-    }
-  }
-}</code></pre>
-          <p class="small muted">
-            Reload the Cursor window after editing; the server shows up under <em>Settings →
-            Cursor Settings → MCP Servers</em>. Cursor supports <code>${env:VAR}</code> expansion
-            so you can keep secrets out of the repo.
-          </p>
-        </article>
-      </div>
-
-      {# ---- Other ---- #}
-      <div class="tab-panel" data-panel="other">
-        <article class="card">
-          <div class="card-head">
-            <div class="card-title">
-              <h2>Other MCP-HTTP clients</h2>
-              <span class="chip bearer">Bearer</span>
-            </div>
-          </div>
-          <p>
-            Any client that can send <code>Authorization: Bearer …</code> on HTTP POST works. Mint
-            a token, point the client at <code>{{ mcp_url }}</code>, and attach the bearer on
-            every request. Named tokens live {{ named_ttl_label }} and
-            survive restarts — revoke them here any time.
-          </p>
-        </article>
-      </div>
-    </div>
-  </div>
-</div>
-
+            {{ revoke("/app/passkeys/remove", "credential_id", item.credential_id, item.label, item.credential_id[:12] ~ "…",
+                "Remove", "passkey", "This passkey will no longer work here. Keep another passkey or your authenticator.") }}
+          </li>
+        {% endfor %}
+      </ul>
+    {% elif not just_created %}
+      <p class="console-muted">No passkeys registered.</p>
+    {% endif %}
+  </section>
+  {% endif %}
+</main>
+{% if passkeys_enabled %}<script src="/app/static/webauthn.js?v={{ asset_v }}"></script>{% endif %}
 <script src="/app/static/tokens.js?v={{ asset_v }}"></script>
 {% endblock %}

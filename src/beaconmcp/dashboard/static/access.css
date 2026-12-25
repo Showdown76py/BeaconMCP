@@ -1,0 +1,147 @@
+.console-wrap.access { max-width: 70rem }
+.access :is(.console-section, .create, .notice, [id]) { scroll-margin-block: 1.5rem }
+.access .btn, .access input, .access select, .access summary { min-height: 2.75rem }
+.access .btn { flex-shrink: 0 }
+.access .summary { margin-left: .35rem; font-weight: 500; letter-spacing: 0; font-variant-numeric: tabular-nums }
+.access .console-section + .console-section { border-top: 1px solid var(--border); padding-top: 1.5rem; margin-top: 2rem }
+.access .console-section > p, .access .help p { max-width: 76ch }
+.access .console-header + .notice, .access .endpoint + .feedback + .notice { margin-top: 1rem }
+
+.access .endpoint {
+  margin-top: 1.625rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: .875rem;
+  justify-content: space-between;
+  align-items: center;
+  background: var(--bg-soft);
+  padding: .875rem 1rem;
+  border-radius: var(--radius);
+}
+.access .endpoint + .feedback + .console-muted { margin-top: .75rem }
+.access .endpoint code { display: block; margin-top: .25rem; font-size: 1rem; font-weight: 540 }
+.access .feedback {
+  color: var(--success);
+  margin: .625rem 0 0;
+  font-size: .875rem;
+  font-weight: 530;
+}
+.access .feedback:empty { display: none }
+.access .feedback[data-error] { color: var(--danger) }
+.access .issued {
+  margin-top: 1.5rem;
+  border-left: .2rem solid var(--success);
+  padding: .25rem 0 .25rem 1rem;
+}
+.access .issued > p { font-size: .90625rem; margin-top: .5rem }
+.access .issued-actions { display: flex; gap: .625rem; flex-wrap: wrap; margin-top: .875rem }
+.access .issued-actions .copy { border-color: var(--success); color: var(--success) }
+.access .token-value { padding: .75rem; background: var(--bg-soft); display: block; user-select: all }
+
+.access fieldset { margin: 0; padding: 0; min-width: 0; border: 0 }
+.access .switch { margin-top: .75rem }
+.access .switch > input { min-height: 1px }
+.access .switch > label {
+  display: inline-flex;
+  min-height: 2.75rem;
+  align-items: center;
+  font-size: .90625rem;
+  color: var(--fg-muted);
+  font-weight: 550;
+  margin-right: 1.375rem;
+  padding-inline: .125rem;
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+}
+.access .switch > label:hover { color: var(--fg) }
+.access .switch > input:checked + label { border-color: var(--accent); color: var(--accent) }
+.access .switch > input:focus-visible + label { outline: 3px solid var(--accent); outline-offset: 3px }
+.access #view-method:checked ~ .by-client,
+.access #view-client:checked ~ .by-method,
+.access #tab-bearer:not(:checked) ~ .bearer-steps,
+.access #tab-oauth:not(:checked) ~ .oauth-steps,
+.access #tab-dcr:not(:checked) ~ .dcr-steps { display: none }
+.access .guide, .access .by-method {
+  border-top: 1px solid var(--border);
+  padding-top: 1.25rem;
+  color: var(--fg-mid);
+}
+.access .by-method { display: grid; grid-template-columns: repeat(3, max-content max-content); align-items: center }
+.access .by-method input { min-height: 0; width: 1rem; height: 1rem; accent-color: var(--accent); margin: 0 .375rem 0 0; cursor: pointer }
+.access .by-method label { display: flex; align-items: center; min-height: 2.75rem; padding-right: 1.25rem; cursor: pointer }
+.access .by-method ol { grid-column: 1 / -1 }
+.access .guide { display: grid; align-items: start; gap: 1rem 2rem }
+.access .guide-picker { display: flex; gap: .5rem; flex-wrap: wrap }
+.access .guide-picker select { flex: 1 1 9rem; max-width: 16rem }
+.access .steps { max-width: 70ch }
+.access .steps h3 { color: var(--fg) }
+.access .steps p { margin-top: .625rem }
+.access ol { margin: .75rem 0 0; padding-left: 1.375rem; max-width: 76ch }
+.access ol li { padding-left: .375rem; font-size: .9375rem }
+.access ol li + li { margin-top: .5rem }
+.access ol li::marker { color: var(--fg-muted); font-weight: 600; font-variant-numeric: tabular-nums }
+.access .docs-link, .access .section-head > a { display: inline-flex; align-items: center; min-height: 2.75rem; font-size: .875rem }
+.access .docs-link { margin-top: .25rem }
+.access .section-head > a { margin-block: -.5rem }
+.access .config { padding: .75rem 1rem; border-radius: var(--radius); background: var(--bg-soft); min-width: 0 }
+.access .config strong { font-size: .875rem; color: var(--fg) }
+.access .config pre {
+  font-size: .84375rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 1rem 0 .375rem;
+  color: var(--fg);
+}
+.access .config code { font: inherit }
+.access .help { margin-top: .5rem; font-size: .90625rem }
+.access .help > p + p { margin-top: .625rem }
+
+.access .issue-form { margin-top: 1rem }
+.access .issue-fields { display: flex; flex-wrap: wrap; align-items: flex-end; gap: .75rem }
+.access .issue-fields label { display: grid; gap: .4rem; font-weight: 550; font-size: .875rem; color: var(--fg) }
+.access .issue-fields label:first-child { flex: 1 1 14rem; max-width: 21rem }
+.access .issue-fields input { font-weight: 400 }
+.access .issue-fields input[name="totp"] { font-family: var(--mono); width: 9rem; font-size: 1rem }
+.access .issue-fields input[name="totp"]:not(:placeholder-shown) { letter-spacing: .2em }
+.access .issue-form > p:first-of-type:not(:last-child) { margin-bottom: .875rem }
+.access .issue-form > p:last-child { margin-top: .625rem }
+.access .create[open] > summary { background: var(--bg); color: var(--fg); border-color: var(--border-strong) }
+.access .create[open] > summary:hover { background: var(--bg-soft) }
+.access .credentials { padding: 0; list-style: none }
+.access .credentials > li {
+  border-top: 1px solid var(--border);
+  padding-block: 1rem;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  gap: .5rem 1rem;
+}
+.access .credentials > li:last-child { padding-bottom: 0 }
+.access .credentials p { margin-top: .25rem; color: var(--fg-muted); font-size: .875rem; font-variant-numeric: tabular-nums }
+.access .revoke[open] { grid-column: 1 / -1 }
+.access .revoke form { background: var(--danger-soft); border-radius: var(--radius); padding: 1rem }
+.access .revoke form p { color: var(--fg-mid); margin-bottom: .75rem }
+.access .revoke:not([open]) > summary { color: var(--danger) }
+.access .revoke:not([open]) > summary:hover { background-color: var(--danger-soft) }
+.access summary.btn::-webkit-details-marker { display: none }
+.access details[open] > summary > span:first-child,
+.access details:not([open]) > summary > span:nth-child(2) { display: none }
+@media (min-width: 64rem) {
+  .access .guide:has(.config) { grid-template-columns: minmax(0, .95fr) minmax(0, 1.05fr); grid-template-rows: auto 1fr }
+  .access .config { grid-column: 2; grid-row: 1 / 3 }
+}
+@media (max-width: 64rem) {
+  .access .by-method { grid-template-columns: max-content minmax(0, 1fr) }
+}
+@media (max-width: 39rem) {
+  .access .endpoint code { font-size: .875rem }
+  .access .endpoint { gap: .625rem; padding-inline: .75rem }
+  .access .endpoint .copy { padding-inline: .5rem }
+  .access .endpoint .copy svg { display: none }
+  .access .guide-picker select { max-width: 100% }
+  .access .issue-fields label:first-child { flex-basis: 100%; max-width: none }
+  .access .issue-fields label { flex: 1 }
+  .access .issue-fields input[name="totp"] { width: 100% }
+  .access .issue-fields .btn { flex-grow: 1 }
+  .access .credentials > li { grid-template-columns: minmax(0, 1fr) }
+}

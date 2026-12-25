@@ -17,6 +17,7 @@ deterministically have one winner.
 
 from __future__ import annotations
 
+import hashlib
 import secrets
 import time
 from dataclasses import dataclass
@@ -39,6 +40,15 @@ class DynamicSlug:
     used_at: float | None
     resulting_client_id: str | None
 
+    @property
+    def cancel_id(self) -> str:
+        # only the initial response should contain the bootstrap secret
+        return hashlib.sha256(self.slug.encode()).hexdigest()
+
+
+class PendingLimitReached(Exception):
+    pass
+
 
 class SlugAlreadyConsumed(Exception):
     """Raised when a slug is re-used or expired at claim time."""
@@ -48,6 +58,7 @@ class DynamicSlugStore:
     """Thin wrapper around the ``oauth_dynamic_slugs`` table."""
 
     TTL_SECONDS = SLUG_TTL_SECONDS
+    MAX_PENDING = 50
 
     def __init__(self, database: "Database") -> None:
         self._db = database
@@ -66,13 +77,20 @@ class DynamicSlugStore:
             used_at=None,
             resulting_client_id=None,
         )
-        self._db.conn().execute(
+        result = self._db.conn().execute(
             "INSERT INTO oauth_dynamic_slugs "
             "(slug, label, owner_client_id, created_at, expires_at, "
             " used_at, resulting_client_id) "
-            "VALUES (?, ?, ?, ?, ?, NULL, NULL)",
-            (row.slug, row.label, row.owner_client_id, row.created_at, row.expires_at),
+            "SELECT ?, ?, ?, ?, ?, NULL, NULL "
+            "WHERE (SELECT count(*) FROM oauth_dynamic_slugs "
+            "WHERE owner_client_id = ? AND used_at IS NULL AND expires_at > ?) < ?",
+            (
+                row.slug, row.label, row.owner_client_id, row.created_at, row.expires_at,
+                owner_client_id, now, self.MAX_PENDING,
+            ),
         )
+        if result.rowcount != 1:
+            raise PendingLimitReached
         return row
 
     def list_for_owner(self, owner_client_id: str) -> list[DynamicSlug]:
@@ -84,6 +102,17 @@ class DynamicSlugStore:
             "ORDER BY created_at DESC "
             "LIMIT 50",
             (owner_client_id,),
+        )
+        return [DynamicSlug(**dict(r)) for r in cur.fetchall()]
+
+    def pending_for_owner(self, owner_client_id: str) -> list[DynamicSlug]:
+        cur = self._db.conn().execute(
+            "SELECT slug, label, owner_client_id, created_at, expires_at, "
+            "       used_at, resulting_client_id "
+            "FROM oauth_dynamic_slugs "
+            "WHERE owner_client_id = ? AND used_at IS NULL AND expires_at > ? "
+            "ORDER BY created_at DESC",
+            (owner_client_id, time.time()),
         )
         return [DynamicSlug(**dict(r)) for r in cur.fetchall()]
 

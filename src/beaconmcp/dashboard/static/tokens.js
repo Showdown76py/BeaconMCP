@@ -1,39 +1,111 @@
-// Copy feedback must reflect clipboard success, not simply the click.
-(function () {
-  for (const button of document.querySelectorAll("[data-copy]")) {
-    const label = button.querySelector("span");
-    const original = label?.textContent;
-    const row = button.closest(".endpoint-row, .token-value-wrap");
-    const message = document.createElement("p");
-    message.className = "copy-feedback";
-    message.setAttribute("role", "status");
-    message.hidden = true;
-    row?.after(message);
-    let timer;
+(() => {
+  "use strict";
 
+  for (const button of document.querySelectorAll("[data-copy-target]")) {
+    const target = document.getElementById(button.dataset.copyTarget);
+    const status = document.getElementById(button.dataset.copyTarget + "-status");
+    if (!target || !status) continue;
+    button.hidden = false;
+    let timer;
     button.addEventListener("click", async () => {
-      if (timer) clearTimeout(timer);
-      button.classList.remove("ok");
+      clearTimeout(timer);
       button.disabled = true;
+      status.textContent = "";
       try {
-        if (!navigator.clipboard?.writeText) throw new Error("Clipboard unavailable.");
-        await navigator.clipboard.writeText(button.getAttribute("data-copy") || "");
-        button.classList.add("ok");
-        if (label) label.textContent = "Copied";
-        message.textContent = "Copied to the clipboard.";
-        message.hidden = false;
-        timer = setTimeout(() => {
-          button.classList.remove("ok");
-          if (label) label.textContent = original;
-          message.hidden = true;
-        }, 1600);
-      } catch (_) {
-        if (label) label.textContent = original;
-        message.textContent = "Clipboard unavailable. Select the text and copy it manually.";
-        message.hidden = false;
+        if (!target.textContent) throw new Error();
+        await navigator.clipboard.writeText(target.textContent);
+        status.removeAttribute("data-error");
+        status.textContent = "Copied to clipboard.";
+        timer = setTimeout(() => { status.textContent = ""; }, 2500);
+      } catch {
+        status.dataset.error = "";
+        const reveal = target.closest("details")?.open === false ? "Reveal the value, then " : "";
+        status.textContent = "Clipboard unavailable. " + (reveal || "Please ") + "select and copy the text manually.";
       } finally {
         button.disabled = false;
       }
     });
   }
+
+  const create = document.getElementById("create-token");
+  for (const link of document.querySelectorAll('a[href="#create-token"]')) {
+    link.addEventListener("click", () => {
+      if (create?.tagName === "DETAILS") {
+        create.open = true;
+        create.querySelector('input[name="name"]')?.focus({ preventScroll: true });
+      }
+    });
+  }
+
+  for (const details of document.querySelectorAll(".access details")) {
+    details.addEventListener("keydown", event => {
+      if (event.key !== "Escape" || !details.open) return;
+      details.open = false;
+      details.querySelector("summary").focus();
+    });
+    details.addEventListener("toggle", () => {
+      if (details.open) return;
+      const code = details.querySelector('input[name="totp"]');
+      if (code) code.value = "";
+    });
+  }
+
+  const secret = document.getElementById("issued-value");
+  window.addEventListener("pagehide", () => {
+    if (secret) secret.textContent = "";
+    for (const input of document.querySelectorAll('input[name="totp"]')) input.value = "";
+  });
+  window.addEventListener("pageshow", event => {
+    if (event.persisted && secret) window.location.replace(document.querySelector(".issued a").href);
+  });
+
+  for (const form of document.querySelectorAll('.access form[method="post"]:not(#passkey-form)')) {
+    const button = form.querySelector('button[type="submit"]');
+    if (!button) continue;
+    form.addEventListener("submit", event => {
+      if (button.disabled) event.preventDefault();
+      else {
+        button.disabled = true;
+        window.addEventListener("pageshow", () => { button.disabled = false; }, { once: true });
+      }
+    });
+  }
+
+  const keys = window.BeaconPasskeys;
+  const form = document.getElementById("passkey-form");
+  if (!form || !keys?.supported()) return;
+  const button = form.querySelector("button");
+  const status = form.querySelector('[role="status"]');
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (button.disabled) return;
+    const label = form.elements.label.value.trim();
+    if (!label) {
+      status.dataset.error = "";
+      status.textContent = "Enter a passkey name.";
+      form.elements.label.focus();
+      return;
+    }
+    button.disabled = true;
+    status.removeAttribute("data-error");
+    status.textContent = "Follow the prompt on your device.";
+    try {
+      await keys.enroll("/app/api/passkeys/register", { label }, form.elements.csrf_token.value);
+      // fragment navigation leaves the list stale and reload could repeat a post
+      const refresh = document.createElement("form");
+      refresh.action = "/app/tokens#passkeys";
+      refresh.method = "get";
+      document.body.append(refresh);
+      refresh.submit();
+    } catch (error) {
+      status.dataset.error = "";
+      status.textContent = error.message === "unauthorized" || error.message === "bearer_expired"
+        ? "Session expired. Reload the page to sign in again."
+        : keys.describeError(error);
+      button.disabled = false;
+      button.focus();
+    }
+  });
+  document.getElementById("create-passkey").hidden = false;
+  document.getElementById("passkey-help").hidden = true;
 })();

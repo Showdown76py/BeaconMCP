@@ -1,0 +1,101 @@
+{% macro copy_button(target, label) %}
+  <button class="btn copy" type="button" data-copy-target="{{ target }}" hidden>
+    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+      <rect x="9" y="9" width="11" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v1"/>
+    </svg>
+    <span>Copy {{ label }}</span>
+  </button>
+{% endmacro %}
+
+{% macro endpoint(show_url=true) %}
+  {% if not mcp_url %}
+    <p class="notice error" role="alert">Check the dashboard public URL. Use a server origin such as
+      <code>https://lab.example</code>, without credentials, a path or a query string.</p>
+  {% else %}
+    {% if show_url %}
+      <div class="endpoint">
+        <div>
+          <div class="console-muted">MCP server URL</div>
+          <code id="server-url">{{ mcp_url }}</code>
+        </div>
+        {{ copy_button("server-url", "URL") }}
+      </div>
+      <p class="feedback" role="status" id="server-url-status"></p>
+    {% endif %}
+    {% if mcp_url.startswith("http:") %}
+      <p class="notice error">This server uses HTTP. Use HTTPS for remote clients to protect credentials in transit.</p>
+    {% endif %}
+  {% endif %}
+{% endmacro %}
+
+{% macro issued(value, label, title, next_url, instructions) %}
+  <section class="issued" aria-labelledby="issued-title">
+    <h2 tabindex="-1" id="issued-title" autofocus>{{ title }}</h2>
+    <p>{{ instructions }}</p>
+    <div class="issued-actions">
+      {{ copy_button("issued-value", label) }}
+      <a class="btn" href="{{ next_url }}">Done</a>
+    </div>
+    <p class="feedback" role="status" id="issued-value-status"></p>
+    <details class="disclosure">
+      <summary><span>Show {{ label }}</span><span>Hide {{ label }}</span></summary>
+      <code class="token-value" id="issued-value" translate="no">{{ value }}</code>
+    </details>
+  </section>
+{% endmacro %}
+
+{% macro issue(token=false) %}
+  {% set route = "/app/tokens" if token else "/app/connectors" %}
+  {% set blocked = (not sso_fresh if sso_user else locked) %}
+  <form method="post" action="{{ route if token else '/app/connectors/slug' }}" class="issue-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    {% if token %}<input type="hidden" name="client" value="{{ selected }}">{% endif %}
+    {% if sso_user %}
+      <p class="{{ 'notice' if blocked else 'console-muted' }}">
+        {% if blocked %}<strong>Recent verification required.</strong>{% endif %}
+        Confirmed by your SSO sign-in when your provider reports it within the last 10 minutes.
+        {% if blocked %}<a href="/app/sso?reauth=1&amp;next={{ route }}">Sign in again to continue</a>{% endif %}
+      </p>
+    {% elif locked %}
+      <p class="notice error">Too many attempts. Wait five minutes, then <a href="{{ route }}">try again</a>.</p>
+    {% endif %}
+    <div class="issue-fields">
+      <label>
+        {{ "Token name" if token else "Connector name" }}
+        <input type="text" name="{{ 'name' if token else 'label' }}" required maxlength="60"
+               autocomplete="off" placeholder="{{ 'Codex on laptop' if token else 'Work account' }}"
+               value="{{ form_name if token else form_label }}" {% if blocked %}disabled{% endif %}>
+      </label>
+      {% if not sso_user %}
+        <label>
+          2FA code
+          <input type="text" name="totp" required inputmode="numeric" pattern="[0-9]{6}"
+                 minlength="6" maxlength="6" autocomplete="one-time-code" aria-describedby="code-tip"
+                 placeholder="6 digits" {% if blocked %}disabled{% endif %}>
+        </label>
+      {% endif %}
+      <button class="btn btn-primary" type="submit" {% if blocked %}disabled{% endif %}>
+        {{ "Create token" if token else "Create link" }}
+      </button>
+    </div>
+    {% if not sso_user and not blocked %}
+      <p class="console-muted" id="code-tip">Use a fresh code from your authenticator. Each code works once.</p>
+    {% endif %}
+  </form>
+{% endmacro %}
+
+{% macro revoke(route, field, value, label, reference, action, kind, consequence) %}
+  <details class="revoke" name="revocation">
+    <summary class="btn">
+      <span>{{ action }}<span class="sr-only"> {{ label }} ({{ reference }})</span></span>
+      <span>Keep {{ kind }}</span>
+    </summary>
+    <form method="post" action="{{ route }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="{{ field }}" value="{{ value }}">
+      <strong>{{ action }} {{ label }}?</strong>
+      <p><code>{{ reference }}</code> · {{ consequence }}</p>
+      <button class="btn btn-danger" type="submit">{{ action }} {{ kind }}</button>
+    </form>
+  </details>
+{% endmacro %}

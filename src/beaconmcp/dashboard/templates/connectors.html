@@ -1,143 +1,97 @@
 {% extends "base.html" %}
-{% block title %}OAuth connectors · BeaconMCP{% endblock %}
-{% block body_class %}tokens-page console-page{% endblock %}
+{% from "access_forms.html" import endpoint, issue, issued, revoke with context %}
+{% block title %}Connectors · BeaconMCP{% endblock %}
+{% block body_class %}console-page{% endblock %}
+{% block head %}<link rel="stylesheet" href="/app/static/access.css?v={{ asset_v }}">{% endblock %}
 {% block body %}
-{% set console_view = "access" %}
+{% set console_view = "connectors" %}
 {% include "console_nav.html" %}
-<svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-  <symbol id="i-chev-l" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></symbol>
-  <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v1"/></symbol>
-  <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
-  <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></symbol>
-</svg>
-
-<div class="tk-wrap">
-  <div class="tk-top">
-    <div class="name">BeaconMCP</div>
-    <div class="sp"></div>
-    <a href="/app/tokens" class="back">
-      <svg width="13" height="13"><use href="#i-chev-l"/></svg>
-      Back to API access
-    </a>
-  </div>
-
-  <h1>OAuth connectors</h1>
-  <p class="tk-lede">
-    Signed in as <strong>{{ client_name }}</strong>. Clients that use OAuth Dynamic Client
-    Registration (RFC 7591) — ChatGPT, OpenCode, and similar — can't accept a pre-provisioned
-    <code>client_id</code> or a bearer header. Mint a single-use bootstrap URL here, paste it
-    into the client, and complete the 2FA prompt in-app. Each URL is single-use and expires after
-    {{ slug_ttl_minutes }} min.
-  </p>
-
-  {% if just_created %}
-  <div class="alert alert-success">
-    <strong>
-      <svg width="12" height="12"><use href="#i-check"/></svg>
-      Connector URL ready — single-use, dies in {{ slug_ttl_minutes }} min
-    </strong>
-    <div class="token-value-wrap">
-      <code class="token-value">{{ just_created.url }}</code>
-      <button type="button" class="btn-copy" data-copy="{{ just_created.url }}">
-        <svg width="12" height="12"><use href="#i-copy"/></svg>
-        <span>Copy</span>
-      </button>
+<main class="console-wrap access" id="console-view" tabindex="-1">
+  <header class="console-header">
+    <div>
+      <h1>Connectors</h1>
+      <p>Register OAuth clients that use the permissions of <strong>{{ client_name }}</strong>.</p>
     </div>
-  </div>
+    <a class="btn" href="/app/tokens#setup">Client guides</a>
+  </header>
+
+  {{ endpoint(sso_user and sso_label) }}
+  {% if sso_user and sso_label and mcp_url %}
+    <p class="console-muted">For automatic registration with SSO, enter the server URL directly in your client.
+      To reserve a registration for this account, create a private link instead.</p>
   {% endif %}
 
-  <article class="card">
-    <div class="card-head">
-      <div class="card-title"><h2>New connector</h2></div>
-    </div>
+  <section class="console-section link-setup">
+    <h2>One-time registration link</h2>
+    <p>Paste the complete link into one trusted client within {{ slug_lifetime }}.
+      Choose OAuth with dynamic registration, then review the request on BeaconMCP.</p>
     {% if form_error %}
-      <div class="banner banner-error">{{ form_error }}</div>
+      <p class="notice error" role="alert" tabindex="-1" autofocus>{{ form_error }}</p>
     {% endif %}
-    <form method="POST" action="/app/connectors/slug" class="tokens-form">
-      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-      <label>
-        <span>Label (shown in your list of active connectors)</span>
-        <input type="text" name="label" required maxlength="60"
-               placeholder="ChatGPT iPhone, OpenCode laptop…"
-               value="{{ form_label or '' }}"
-               {% if locked %}disabled{% endif %}>
-      </label>
-{% if sso_user %}
-                <p class="muted">Confirmed by your SSO sign-in. Older than 10 minutes?
-                  <a href="/app/sso?reauth=1&amp;next=/app/connectors">Sign in again</a> first.</p>
-                {% else %}
-                <label>
-        <span>2FA code</span>
-        <input type="text" name="totp" inputmode="numeric"
-               pattern="\d{6}" maxlength="6"
-               autocomplete="one-time-code" required
-               placeholder="000000" {% if locked %}disabled{% endif %}>
-      </label>
-                {% endif %}
-      <button type="submit" {% if locked %}disabled{% endif %}>Mint URL</button>
-    </form>
-  </article>
+    {% if just_created %}
+      {{ issued(just_created.url, "link", "Link ready for " ~ just_created.label, "/app/connectors",
+          "Save this private link now. It expires at " ~ just_created.expires ~ " and will not be shown again.") }}
+    {% elif pending_slugs|length >= pending_limit %}
+      {% if not form_error %}
+        <p class="notice">You have reached the limit of {{ pending_limit }} pending links.
+          Cancel an unused link or wait for it to expire.</p>
+      {% endif %}
+    {% elif mcp_url %}
+      {{ issue() }}
+    {% endif %}
+  </section>
 
-  <article class="card">
-    <div class="card-head">
-      <div class="card-title"><h2>Pending URLs</h2></div>
+  <section class="console-section" aria-labelledby="pending">
+    <div class="section-head">
+      <h2 id="pending">Pending links <span class="summary">{{ pending_slugs|length }}</span></h2>
+      <a href="/app/connectors">Refresh lists</a>
     </div>
     {% if pending_slugs %}
-    <ul class="tokens-list">
-      {% for s in pending_slugs %}
-      <li>
-        <div>
-          <div class="token-row-head">
-            <strong>{{ s.label }}</strong>
-          </div>
-          <div class="token-row-meta">{{ s.slug[:10] }}… · expires in {{ s.expires_in_minutes }} min</div>
-        </div>
-        <form method="POST" action="/app/connectors/slug/delete" class="token-revoke-form">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <input type="hidden" name="slug" value="{{ s.slug }}">
-          <button type="submit" class="btn-danger">
-            <svg width="12" height="12"><use href="#i-trash"/></svg>
-            Cancel
-          </button>
-        </form>
-      </li>
-      {% endfor %}
-    </ul>
+      <ul class="credentials">
+        {% for item in pending_slugs %}
+          <li>
+            <div>
+              <strong>{{ item.label }}</strong>
+              <p>Ref <code>{{ item.pending_id[:10] }}</code> · Expires {{ item.expires }}</p>
+            </div>
+            {{ revoke("/app/connectors/slug/delete", "pending_id", item.pending_id, item.label, item.pending_id[:10],
+                "Cancel", "link", "An unused link will stop working. If the client already registered, revoke it below.") }}
+          </li>
+        {% endfor %}
+      </ul>
     {% else %}
-    <p class="muted">No pending URLs.</p>
+      <p class="console-muted">No links awaiting registration.</p>
     {% endif %}
-  </article>
+  </section>
 
-  <article class="card">
-    <div class="card-head">
-      <div class="card-title"><h2>Active connectors</h2></div>
-    </div>
+  <section class="console-section" aria-labelledby="registered">
+    <h2 id="registered">Registered clients <span class="summary">{{ derived_clients|length }}</span></h2>
     {% if derived_clients %}
-    <ul class="tokens-list">
-      {% for c in derived_clients %}
-      <li>
-        <div>
-          <div class="token-row-head">
-            <strong>{{ c.name }}</strong>
-          </div>
-          <div class="token-row-meta">{{ c.client_id }} · registered {{ c.created_at_human }}</div>
-        </div>
-        <form method="POST" action="/app/connectors/revoke" class="token-revoke-form">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <input type="hidden" name="client_id" value="{{ c.client_id }}">
-          <button type="submit" class="btn-danger">
-            <svg width="12" height="12"><use href="#i-trash"/></svg>
-            Revoke
-          </button>
-        </form>
-      </li>
-      {% endfor %}
-    </ul>
+      <p class="console-muted">Registration alone does not grant access. Check your client’s tool list after approval.</p>
+      <ul class="credentials">
+        {% for item in derived_clients %}
+          <li>
+            <div>
+              <strong>{{ item.name }}</strong>
+              <p><code>{{ item.client_id }}</code> · Registered {{ item.created_at_human }}</p>
+            </div>
+            {{ revoke("/app/connectors/revoke", "client_id", item.client_id, item.name, item.client_id,
+                "Revoke", "client", "This client loses access and its tokens stop working. Reconnecting requires a new registration.") }}
+          </li>
+        {% endfor %}
+      </ul>
     {% else %}
-    <p class="muted">No active OAuth connectors.</p>
+      <p class="console-muted">No registered clients. Refresh after registration to check for a new client.</p>
     {% endif %}
-  </article>
-</div>
+  </section>
 
+  <details class="help">
+    <summary>Trouble registering?</summary>
+    <p>Use a reachable HTTPS address and the full link, including the path. A client must support
+      dynamic registration, S256 PKCE and an allowed callback URL.</p>
+    <p>If setup stops, refresh the lists. Cancel any unused link or revoke an unwanted registration
+      before starting again. Authorize only requests you recognize.</p>
+  </details>
+</main>
 <script src="/app/static/tokens.js?v={{ asset_v }}"></script>
 {% endblock %}

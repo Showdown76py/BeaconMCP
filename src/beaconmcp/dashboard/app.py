@@ -61,9 +61,10 @@ from .conversations import (
     ConversationStore,
 )
 from .db import Database
-from .dyn_reg import DynamicSlugStore, SLUG_TTL_SECONDS
-from .passkeys import PasskeyError, PasskeyService, is_secure_context
+from .dyn_reg import DynamicSlugStore, PendingLimitReached
+from .passkeys import MAX_PASSKEYS_PER_CLIENT, PasskeyError, PasskeyService, is_secure_context
 from .session import SESSION_TTL_SECONDS, Session, SessionStore
+from .setup_guides import GUIDES, config_example, lifetime, public_endpoint
 from .usage import UsageMeter, UsageStore
 
 
@@ -363,10 +364,7 @@ def _sso_step_up_error(session: Session) -> str | None:
         now - SSO_STEP_UP_WINDOW < session.auth_time <= now + CLOCK_LEEWAY
     ):
         return None
-    return (
-        "Confirm it's you: sign in again with SSO (your last sign-in is older "
-        "than 10 minutes), then retry."
-    )
+    return "To confirm your identity, sign in again with SSO and retry."
 
 
 async def _check_totp(
@@ -939,7 +937,9 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             return RedirectResponse("/app/login", status_code=302)
         if not _bearer_live(deps, session):
             return RedirectResponse("/app/refresh?next=/app/tokens", status_code=302)
-        return _render_tokens_page(request, session, deps)
+        return _render_tokens_page(
+            request, session, deps, guide=request.query_params.get("client"),
+        )
 
     async def tokens_create(request: Request) -> Response:
         session = _load_session(request, deps)
@@ -951,6 +951,8 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             return JSONResponse({"error": "csrf"}, status_code=403)
 
         form = await request.form()
+        guide = form.get("client")
+        guide = guide if isinstance(guide, str) else None
         name_raw = form.get("name", "")
         name = (name_raw if isinstance(name_raw, str) else "").strip()
         totp_raw = form.get("totp", "")
@@ -958,20 +960,20 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
 
         if not name:
             return _render_tokens_page(
-                request, session, deps,
+                request, session, deps, guide=guide,
                 form_error="Name is required.",
                 form_name=name,
             )
         if len(name) > 60:
             return _render_tokens_page(
-                request, session, deps,
+                request, session, deps, guide=guide,
                 form_error="Name cannot exceed 60 characters.",
                 form_name=name,
             )
         step_up, _ = await _step_up_error(deps, session, totp, request)
         if step_up is not None:
             return _render_tokens_page(
-                request, session, deps, form_error=step_up, form_name=name,
+                request, session, deps, guide=guide, form_error=step_up, form_name=name,
             )
 
         try:
@@ -983,7 +985,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             # we don't take on a circular import just for this check.
             if type(exc).__name__ == "TokenCapExceeded":
                 return _render_tokens_page(
-                    request, session, deps,
+                    request, session, deps, guide=guide,
                     form_error=(
                         "Limit reached: 3 active tokens maximum. "
                         "Revoke one before creating a new one."
@@ -993,7 +995,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             raise
 
         return _render_tokens_page(
-            request, session, deps,
+            request, session, deps, guide=guide,
             just_created={"name": name, "token": token, "ttl": ttl},
         )
 
@@ -1012,16 +1014,13 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
     ) -> Response:
         store = deps.dyn_reg
         assert store is not None  # checked by caller
-        now = time.time()
-        slugs = store.list_for_owner(session.client_id)
         pending = [
             {
-                "slug": s.slug,
-                "label": s.label,
-                "expires_in_minutes": max(0, round((s.expires_at - now) / 60)),
+                "pending_id": row.cancel_id,
+                "label": row.label,
+                "expires": _human_time(row.expires_at),
             }
-            for s in slugs
-            if s.used_at is None and s.expires_at > now
+            for row in store.pending_for_owner(session.client_id)
         ]
         derived = deps.client_store.list_derived(session.client_id)  # type: ignore[attr-defined]
         derived_rows = [
@@ -1043,7 +1042,10 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             ),
             pending_slugs=pending,
             derived_clients=derived_rows,
-            slug_ttl_minutes=max(1, SLUG_TTL_SECONDS // 60),
+            slug_lifetime=lifetime(store.TTL_SECONDS),
+            pending_limit=store.MAX_PENDING,
+            mcp_url=_client_endpoint(request, deps),
+            sso_fresh=_sso_step_up_error(session) is None,
             form_error=form_error,
             form_label=form_label,
             just_created=just_created,
@@ -1092,6 +1094,9 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                 form_error="Label cannot exceed 60 characters.",
                 form_label=label,
             )
+        endpoint = _client_endpoint(request, deps)
+        if not endpoint:
+            return _render_connectors_page(request, session, form_label=label)
         step_up, _ = await _step_up_error(deps, session, totp_code, request)
         if step_up is not None:
             return _render_connectors_page(
@@ -1101,14 +1106,20 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         store = deps.dyn_reg
         assert store is not None
         store.prune_expired()
-        row = store.mint(owner_client_id=session.client_id, label=label)
-
-        scheme = forwarded_scheme(request, deps.trusted_proxies)
-        host_hdr = forwarded_host(request, deps.trusted_proxies)
-        url = f"{scheme}://{host_hdr}/mcp/c/{row.slug}"
+        try:
+            row = store.mint(owner_client_id=session.client_id, label=label)
+        except PendingLimitReached:
+            return _render_connectors_page(
+                request, session, form_label=label,
+                form_error="Too many pending links. Cancel an unused link or wait for it to expire.",
+            )
         return _render_connectors_page(
             request, session,
-            just_created={"url": url},
+            just_created={
+                "url": f"{endpoint}/c/{row.slug}",
+                "label": label,
+                "expires": _human_time(row.expires_at),
+            },
         )
 
     async def connectors_slug_delete(request: Request) -> Response:
@@ -1126,8 +1137,16 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         form = await request.form()
         slug_raw = form.get("slug", "")
         slug = (slug_raw if isinstance(slug_raw, str) else "").strip()
-        if slug and deps.dyn_reg is not None:
-            deps.dyn_reg.delete_unused(slug, session.client_id)
+        pending_id = form.get("pending_id")
+        store = deps.dyn_reg
+        assert store is not None
+        if pending_id:
+            slug = next((
+                item.slug for item in store.pending_for_owner(session.client_id)
+                if item.cancel_id == pending_id
+            ), "")
+        if slug:
+            store.delete_unused(slug, session.client_id)
         return RedirectResponse("/app/connectors", status_code=303)
 
     async def connectors_revoke(request: Request) -> Response:
@@ -2116,74 +2135,61 @@ def _require_active_session(
     return session
 
 
+def _client_endpoint(request: Request, deps: DashboardDeps) -> str | None:
+    origin = deps.mcp_public_url
+    if not origin:
+        scheme = forwarded_scheme(request, deps.trusted_proxies)
+        host = forwarded_host(request, deps.trusted_proxies)
+        origin = f"{scheme}://{host}"
+    return public_endpoint(origin)
+
+
 def _render_tokens_page(
     request: Request,
     session: Session,
     deps: DashboardDeps,
     *,
+    guide: str | None = None,
     form_error: str | None = None,
     form_name: str = "",
     just_created: dict[str, Any] | None = None,
 ) -> Response:
     """Render the /app/tokens page (list + create form)."""
     tokens_raw = deps.token_store.list_named(session.client_id)  # type: ignore[attr-defined]
-    now = time.time()
-    def _expires_label(expires_at: float) -> str:
-        if math.isinf(expires_at):
-            return "never expires (revoke-only)"
-        secs = max(0, expires_at - now)
-        if secs >= 48 * 3600:
-            return f"expires in {round(secs / 86400)} days"
-        return f"expires in {max(0, round(secs / 3600, 1))} h"
-
     tokens = [
         {
             "name": t.name,
             "prefix": t.token[:12],
-            "created_at": t.created_at,
-            "expires_at": t.expires_at,
-            "expires_in_hours": (
-                None if math.isinf(t.expires_at)
-                else max(0, round((t.expires_at - now) / 3600, 1))
+            "created": _human_time(t.created_at),
+            "expires_label": (
+                "Until revoked" if math.isinf(t.expires_at) else _human_time(t.expires_at)
             ),
-            "expires_label": _expires_label(t.expires_at),
         }
         for t in tokens_raw
     ]
     count = len(tokens)
     cap = getattr(deps.token_store, "NAMED_TOKEN_CAP", 3)
-    # Named-token lifetime for the page copy. A TTL of 0 means
-    # "never expires" -- the token lives until revoked.
-    named_ttl_seconds = getattr(
-        deps.token_store, "named_token_ttl", 24 * 3600,
-    )
-    if named_ttl_seconds == 0:
-        named_ttl_label = "until revoked (no expiry)"
-    else:
-        days = max(1, round(named_ttl_seconds / 86400))
-        named_ttl_label = f"{days} day{'s' if days != 1 else ''}"
-
+    named_ttl_label = lifetime(getattr(deps.token_store, "named_token_ttl", 24 * 3600))
     client_name = (
         deps.client_store.get_name(session.client_id)  # type: ignore[attr-defined]
         or session.client_id
     )
 
-    # Build the MCP URL the user should paste into external clients.
-    # We prefer the public URL if configured (that's what Gemini/ChatGPT
-    # need to reach us) and otherwise reconstruct from the request.
-    if deps.mcp_public_url:
-        mcp_url = deps.mcp_public_url.rstrip("/") + "/mcp"
-    else:
-        scheme = forwarded_scheme(request, deps.trusted_proxies)
-        host = forwarded_host(request, deps.trusted_proxies)
-        mcp_url = f"{scheme}://{host}/mcp"
-
+    mcp_url = _client_endpoint(request, deps)
+    selected = guide if guide and guide in GUIDES else "codex"
+    preset = GUIDES[selected]
+    sso_user = _is_sso_user(deps, session.client_id)
+    passkeys_enabled = _passkeys_ready(deps) and not sso_user
     return _render(
         "tokens.html",
         request,
         deps,
         client_id=session.client_id,
         client_name=client_name,
+        guides=GUIDES,
+        selected=selected,
+        guide=preset,
+        example=config_example(selected, mcp_url) if preset.config and mcp_url else None,
         tokens=tokens,
         count=count,
         cap=cap,
@@ -2196,10 +2202,10 @@ def _render_tokens_page(
         locked=deps.totp_locked(session.client_id, _source_ip(request, deps)),
         chat_enabled=deps.engine is not None,
         dcr_enabled=deps.dyn_reg is not None,
-        sso_user=_is_sso_user(deps, session.client_id),
-        passkeys_enabled=(
-            _passkeys_ready(deps) and not _is_sso_user(deps, session.client_id)
-        ),
+        sso_user=sso_user,
+        sso_fresh=_sso_step_up_error(session) is None,
+        passkey_limit=MAX_PASSKEYS_PER_CLIENT,
+        passkeys_enabled=passkeys_enabled,
         passkeys=(
             [
                 {
@@ -2212,7 +2218,7 @@ def _render_tokens_page(
                 }
                 for p in deps.passkeys.store.list_for_client(session.client_id)
             ]
-            if _passkeys_ready(deps) else []
+            if passkeys_enabled else []
         ),
     )
 
@@ -2287,9 +2293,7 @@ def _sse(event: str, data: Any) -> bytes:
 
 
 def _human_time(ts: float) -> str:
-    """Render a Unix timestamp as a short human-readable date."""
-    import datetime as _dt
-    return _dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(ts))
 
 
 def _format_quota_message(block: Any) -> str:
