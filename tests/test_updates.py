@@ -2160,3 +2160,36 @@ def test_a_failed_restart_request_is_not_left_pending(checkout, upstream, monkey
     assert result.ok and not result.restart_scheduled
     assert updates.last_update_status(checkout)["outcome"] == "restart_not_scheduled"
     assert updates._watchdog_in_flight(checkout) is None
+
+
+def test_drift_does_not_consider_commented_local_assignments_set(checkout, upstream, monkeypatch):
+    monkeypatch.delenv("NEW_API_KEY", raising=False)
+    (checkout / ".env").write_text("# NEW_API_KEY=placeholder\n")
+    _advance(upstream, "optional variable", {".env.example": "# NEW_API_KEY=\n"})
+    info = updates.check_for_update(install=_install(checkout))
+    assert info.drift.new_env_vars == ["NEW_API_KEY"]
+
+
+def test_yaml_drift_handles_recursive_and_reused_anchors():
+    paths = updates._yaml_paths("loop: &loop [*loop]\na: &defaults {enabled: true}\nb: *defaults\n")
+    assert paths == {"loop", "a", "a.enabled", "b", "b.enabled"}
+
+
+@pytest.mark.parametrize("stage", ["install", "startup"])
+def test_failed_command_output_never_crosses_the_update_api(checkout, upstream, monkeypatch, stub_side_effects, stage):
+    _advance(upstream, "target")
+
+    def fail(cmd, *args, **kwargs):
+        if ("check-startup" in cmd) == (stage == "startup"):
+            return 1, (
+                "https://user:fixture-secret@repository.invalid\n"
+                "Unexpected field value 'fixture-secret'\n"
+                "config error: BEACONMCP_NEW_KEY is required"
+            )
+        return 0, "ok"
+
+    monkeypatch.setattr(updates, "_run", fail)
+    result = updates.apply_update(install=_install(checkout))
+    assert not result.ok and result.rolled_back
+    assert "fixture-secret" not in repr(result.to_json())
+    assert "BEACONMCP_NEW_KEY" in result.message

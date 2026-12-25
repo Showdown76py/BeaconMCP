@@ -287,17 +287,12 @@ def _checkout_matches(root: Path, expected: str) -> bool:
 _ENV_ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?([A-Z][A-Z0-9_]*)\s*=")
 
 
-def _env_names(text: str) -> list[str]:
-    """Variable names assigned in a dotenv-style file (comments included).
-
-    Comments count on purpose: ``.env.example`` documents optional settings
-    as ``# GEMINI_API_KEY=`` and those are exactly the ones an operator
-    wants to hear about after an update.
-    """
+def _env_names(text: str, *, include_comments: bool = True) -> list[str]:
+    """The example file documents optional settings in comments."""
     names: list[str] = []
     for raw in text.splitlines():
         line = raw.lstrip()
-        if line.startswith("#"):
+        if include_comments and line.startswith("#"):
             line = line.lstrip("#").lstrip()
         match = _ENV_ASSIGNMENT.match(line)
         if match:
@@ -307,6 +302,8 @@ def _env_names(text: str) -> list[str]:
 
 def _yaml_paths(text: str) -> set[str]:
     """Dotted key paths in a YAML document, list items collapsed away."""
+    if len(text) > 1024 * 1024:
+        return set()
     try:
         import yaml
 
@@ -315,21 +312,32 @@ def _yaml_paths(text: str) -> set[str]:
         return set()
 
     paths: set[str] = set()
+    ancestors: set[int] = set()
+    remaining = 20_000
 
     def walk(node: Any, prefix: str) -> None:
+        nonlocal remaining
+        remaining -= 1
+        if remaining < 0 or len(ancestors) > 64 or len(prefix) > 1024:
+            raise ValueError("configuration example too large")
+        # aliases can be reused at another path or refer to their own parent
+        if not isinstance(node, (dict, list)) or id(node) in ancestors:
+            return
+        ancestors.add(id(node))
         if isinstance(node, dict):
             for key, value in node.items():
                 path = f"{prefix}.{key}" if prefix else str(key)
                 paths.add(path)
                 walk(value, path)
-        elif isinstance(node, list):
-            # Sequence entries are instances (nodes, hosts, devices), not
-            # settings -- their *shape* is what matters, so recurse without
-            # adding an index to the path.
+        else:
             for item in node:
                 walk(item, prefix)
+        ancestors.remove(id(node))
 
-    walk(data, "")
+    try:
+        walk(data, "")
+    except ValueError:
+        return set()
     return paths
 
 
@@ -374,7 +382,7 @@ def config_drift(root: Path, ref: str, config_path: Path | None = None) -> Confi
     code, new_env, _ = _git(root, "show", f"{ref}:.env.example")
     if code == 0:
         local_env = _read_local(root, ".env") or ""
-        known = set(_env_names(local_env)) | set(os.environ)
+        known = set(_env_names(local_env, include_comments=False)) | set(os.environ)
         for name in _env_names(new_env):
             if name not in known and name not in drift.new_env_vars:
                 drift.new_env_vars.append(name)
@@ -842,9 +850,9 @@ def _check_uncached(
         return info
     info.last_update = last_update_status(root)
 
-    code, head, err = _git(root, "rev-parse", "--short", "HEAD")
+    code, head, _ = _git(root, "rev-parse", "--short", "HEAD")
     if code != 0:
-        info.error = f"could not read the local revision ({err or 'git failed'})"
+        info.error = "could not read the local revision"
         return info
     info.current_ref = head
     target, error = _resolve_target(root, settings.channel)
@@ -973,7 +981,7 @@ def _run(
     """Run a command, returning ``(returncode, combined output)``."""
     try:
         proc = subprocess.run(
-            cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout,
+            cmd, cwd=str(cwd), capture_output=True, text=True, errors="replace", timeout=timeout,
             env=env,
         )
     except subprocess.TimeoutExpired:
@@ -984,10 +992,18 @@ def _run(
     return proc.returncode, output.strip()
 
 
-def _tail(text: str, limit: int = 1500) -> str:
-    """Keep the end of a command's output -- that's where errors are."""
-    text = text.strip()
-    return text if len(text) <= limit else "…" + text[-limit:]
+def _failure_detail(text: str) -> str:
+    # config tracebacks and private package indexes can include secrets
+    missing = re.search(r"\b([A-Z][A-Z_0-9]{2,100}) is required\b", text)
+    if missing:
+        return f"{missing[1]} is required"
+    for reason in (
+        "No matching distribution", "ModuleNotFoundError", "ImportError",
+        "Permission denied", "No space left on device", "timed out",
+    ):
+        if reason in text:
+            return reason
+    return "command failed, inspect the service environment locally"
 
 
 def _pip_install_command(install: Installation, root: Path) -> list[str]:
@@ -1428,7 +1444,7 @@ def _apply_update_locked(
         return result
     if settings.require_signed:
         ok, detail = _verify_signature(root, target)
-        result.steps.append(UpdateStep("verify-signature", ok, _tail(detail, 600)))
+        result.steps.append(UpdateStep("verify-signature", ok, detail))
         if not ok:
             result.message = (
                 f"Refusing to update: {target.name} is not signed by a key this "
@@ -1454,7 +1470,7 @@ def _apply_update_locked(
     if code != 0:
         if not _checkout_matches(root, from_ref):
             return checkout_changed("during the fast-forward")
-        detail = _tail(err or out)
+        detail = _failure_detail(err or out)
         result.message = f"Could not fast-forward to {target.name}: {detail}. Nothing was changed."
         result.steps.append(UpdateStep("git-update", False, detail))
         return result
@@ -1476,7 +1492,7 @@ def _apply_update_locked(
         result.steps.append(
             UpdateStep(
                 "rollback", rolled,
-                f"restored {result.from_ref}" if rolled else _tail(err or out),
+                f"restored {result.from_ref}" if rolled else _failure_detail(err or out),
             )
         )
         deps_ok = True
@@ -1492,7 +1508,7 @@ def _apply_update_locked(
             deps_ok = pip_code == 0
             result.steps.append(UpdateStep(
                 "rollback-pip-install", deps_ok,
-                "previous dependencies restored" if deps_ok else _tail(pip_out),
+                "previous dependencies restored" if deps_ok else _failure_detail(pip_out),
             ))
         result.ok = False
         if not rolled:
@@ -1513,8 +1529,9 @@ def _apply_update_locked(
         _pip_install_command(install, root), root, _PIP_TIMEOUT, env=_pip_install_env(root),
     )
     if code != 0:
-        result.steps.append(UpdateStep("pip-install", False, _tail(out)))
-        return _rollback(f"Dependency install failed: {_tail(out, 400)}.")
+        detail = _failure_detail(out)
+        result.steps.append(UpdateStep("pip-install", False, detail))
+        return _rollback(f"Dependency install failed: {detail}.")
     if not _checkout_matches(root, to_sha):
         return checkout_changed("during dependency installation")
     pinned = (root / CONSTRAINTS_FILE).is_file()
@@ -1531,10 +1548,9 @@ def _apply_update_locked(
         _startup_check_command(install, config_path), root, _STARTUP_CHECK_TIMEOUT,
     )
     if code != 0:
-        result.steps.append(UpdateStep("check-startup", False, _tail(out)))
-        return _rollback(
-            f"The new revision does not start with your configuration: {_tail(out, 600)}"
-        )
+        detail = _failure_detail(out)
+        result.steps.append(UpdateStep("check-startup", False, detail))
+        return _rollback(f"The new revision does not start with your configuration: {detail}")
     result.steps.append(UpdateStep("check-startup", True, "config loads and the server builds"))
 
     result.drift = config_drift(root, to_sha, config_path)
