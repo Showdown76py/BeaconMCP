@@ -37,11 +37,11 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from .config import UpdatesConfig
+from .config import UPDATE_CHANNELS, UpdatesConfig
 
 _REPO_URL = "https://github.com/Showdown76py/BeaconMCP"
 
@@ -102,8 +102,28 @@ def configure(settings: UpdatesConfig | None = None, *, health_url: str | None =
     Called once by ``beaconmcp serve``; the dashboard and the MCP tools then
     share them without threading them through every call.
     """
-    _runtime.settings = settings or UpdatesConfig()
-    _runtime.health_url = health_url
+    global _runtime
+    with _check_lock:
+        _runtime = _Runtime(settings=replace(settings or UpdatesConfig()), health_url=health_url)
+        invalidate_cache()
+
+
+def valid_revision(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", value) is not None
+
+
+def policy_snapshot(settings: UpdatesConfig | None = None) -> UpdatesConfig:
+    return replace(settings or _runtime.settings)
+
+
+def _policy_error(settings: UpdatesConfig, *, applying: bool = False) -> str | None:
+    if not settings.enabled:
+        return "updates are disabled by features.updates.enabled"
+    if settings.channel not in UPDATE_CHANNELS:
+        return "unsupported features.updates.channel"
+    if applying and not settings.allow_self_update:
+        return "self-update is disabled by features.updates.allow_self_update"
+    return None
 
 
 def current_version() -> str:
@@ -410,6 +430,7 @@ class UpdateInfo:
     #: True/False once the target's signature was checked, None when not
     #: required.
     signature_ok: bool | None = None
+    require_signed: bool = False
     #: How the previous self-update ended, from the watchdog's status file.
     last_update: dict[str, Any] | None = None
 
@@ -419,6 +440,7 @@ class UpdateInfo:
             "channel": self.channel,
             "release_tag": self.release_tag,
             "signature_ok": self.signature_ok,
+            "require_signed": self.require_signed,
             "last_update": self.last_update,
             "available": self.available,
             "error": self.error,
@@ -505,6 +527,8 @@ def _self_update_blockers(install: Installation, root: Path | None) -> list[str]
 
 _cache_lock = threading.Lock()
 _cached: UpdateInfo | None = None
+_cache_key: tuple[Any, ...] | None = None
+_cache_generation = 0
 
 #: Serializes the git work. Two entry points can reach this concurrently --
 #: the dashboard button and the MCP tool -- and two ``git pull`` /
@@ -532,21 +556,36 @@ def check_for_update(
     :attr:`UpdateInfo.error`, never raised.
 
     ``install`` overrides autodetection; passing one also bypasses the
-    cache, since the cache is keyed on "this server" and nothing else.
+    cache. Checks for another channel, signature policy or configuration
+    cannot reuse an earlier answer.
     ``settings`` defaults to what :func:`configure` recorded.
     """
-    global _cached
+    global _cached, _cache_key
+    settings = policy_snapshot(settings)
+    reason = _policy_error(settings)
+    if not reason and _apply_lock.locked():
+        reason = "an update is already running on this server"
+    if reason:
+        return UpdateInfo(
+            checked_at=time.time(), error=reason, blockers=[reason],
+            channel=settings.channel, require_signed=settings.require_signed,
+        )
 
     if install is not None:
         return _check_uncached(config_path=config_path, install=install, settings=settings)
 
+    key = (
+        config_path, settings.enabled, settings.allow_self_update,
+        settings.channel, settings.require_signed,
+    )
+
     def _fresh() -> UpdateInfo | None:
         with _cache_lock:
-            cached = _cached
+            cached = _cached if _cache_key == key else None
         if cached is None:
             return None
         ttl = FAILED_CHECK_TTL_SECONDS if cached.error else CHECK_TTL_SECONDS
-        return cached if time.time() - cached.checked_at < ttl else None
+        return cached if 0 <= time.time() - cached.checked_at < ttl else None
 
     if not force:
         hit = _fresh()
@@ -560,9 +599,13 @@ def check_for_update(
             hit = _fresh()
             if hit is not None:
                 return hit
+        with _cache_lock:
+            generation = _cache_generation
         info = _check_uncached(config_path=config_path, settings=settings)
         with _cache_lock:
-            _cached = info
+            if generation == _cache_generation:
+                _cached = info
+                _cache_key = key
     return info
 
 
@@ -573,9 +616,11 @@ def cached_update() -> UpdateInfo | None:
 
 
 def invalidate_cache() -> None:
-    global _cached
+    global _cached, _cache_key, _cache_generation
     with _cache_lock:
         _cached = None
+        _cache_key = None
+        _cache_generation += 1
 
 
 @dataclass
@@ -721,6 +766,7 @@ def _check_uncached(
         install_kind=install.kind,
         instructions=manual_instructions(install),
         channel=settings.channel,
+        require_signed=settings.require_signed,
     )
 
     root = install.root
@@ -778,6 +824,8 @@ def _check_uncached(
 
     info.drift = config_drift(root, target.sha, config_path)
     info.blockers = _self_update_blockers(install, root)
+    if reason := _policy_error(settings, applying=True):
+        info.blockers.append(reason)
     in_flight = _watchdog_in_flight(root)
     if in_flight:
         info.blockers.append(_in_flight_message(in_flight))
@@ -823,6 +871,8 @@ class UpdateResult:
     restart_in_seconds: int = 0
     message: str = ""
     drift: ConfigDrift = field(default_factory=ConfigDrift)
+    code: str | None = None
+    restart_mode: str | None = None
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -835,6 +885,8 @@ class UpdateResult:
             "restart_in_seconds": self.restart_in_seconds,
             "message": self.message,
             "config": self.drift.to_json(),
+            "code": self.code,
+            "restart_mode": self.restart_mode,
         }
 
 
@@ -1169,8 +1221,20 @@ def apply_update(
     ``/health``. An unattended update that bricks the server is worse than
     no update.
     """
+    settings = policy_snapshot(settings)
+    if reason := _policy_error(settings, applying=True):
+        return UpdateResult(
+            ok=False, message=reason, code="policy_blocked",
+            steps=[UpdateStep("preflight", False, reason)],
+        )
+    if expected_sha is not None and not valid_revision(expected_sha):
+        reason = "Recheck the update and approve its full commit SHA."
+        return UpdateResult(
+            ok=False, message=reason, code="expected_sha_required",
+            steps=[UpdateStep("compare-preview", False, reason)],
+        )
     if not _apply_lock.acquire(blocking=False):
-        busy = UpdateResult(ok=False)
+        busy = UpdateResult(ok=False, code="busy")
         busy.message = (
             "An update is already running on this server. Wait for it to "
             "finish before starting another one."
@@ -1183,10 +1247,11 @@ def apply_update(
             restart_delay=restart_delay,
             config_path=config_path,
             install=install,
-            settings=settings or _runtime.settings,
+            settings=settings,
             expected_sha=expected_sha,
         )
     finally:
+        invalidate_cache()
         _apply_lock.release()
 
 
@@ -1229,6 +1294,7 @@ def _apply_update_locked(
         return result
     result.steps.append(UpdateStep("fetch", True, f"{target.name} is {target.sha[:12]}"))
     if expected_sha is not None and expected_sha != target.sha:
+        result.code = "target_changed"
         result.message = "Update target changed. Recheck and approve the new revision. Nothing was changed."
         result.steps.append(UpdateStep("compare-preview", False, result.message))
         return result
@@ -1360,6 +1426,7 @@ def _apply_update_locked(
         mode = _schedule_restart(install.service, restart_delay, watchdog)
         scheduled = mode is not None
         watched = mode == "watched"
+        result.restart_mode = mode
         result.restart_scheduled = scheduled
         result.restart_in_seconds = restart_delay if scheduled else 0
         if scheduled:

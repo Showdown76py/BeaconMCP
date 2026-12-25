@@ -480,7 +480,6 @@ def _local_health_url(host: str, port: int) -> str:
 
 
 def _cmd_serve(args):
-    from . import updates
     from .server import config, mcp
 
     _configure_audit_log(config.server.audit_log)
@@ -488,10 +487,6 @@ def _cmd_serve(args):
     cli_port = getattr(args, "port", None)
     host = cli_host or os.environ.get("BEACONMCP_HOST") or config.server.host
     port_raw = cli_port or os.environ.get("BEACONMCP_PORT") or config.server.port
-    # Lets a self-update hand its post-restart watchdog the URL to poll.
-    updates.configure(
-        config.features.updates, health_url=_local_health_url(host, int(port_raw)),
-    )
     _run_http(mcp, host, int(port_raw))
 
 
@@ -675,6 +670,9 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         forwarded_scheme,
     )
     from .server import config, transport_security
+    from . import updates
+
+    updates.configure(config.features.updates, health_url=_local_health_url(host, port))
     # The same list the SDK enforces for CORS, including its built-in default
     # when beaconmcp.yaml leaves server.allowed_origins empty: OAuth
     # redirects to claude.ai must keep working out of the box.

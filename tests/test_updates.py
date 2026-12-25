@@ -1579,6 +1579,10 @@ def test_self_update_tool_requires_confirmation(monkeypatch):
     assert called == [], "must not touch the checkout without confirm=True"
 
     out = mcp.tools["beaconmcp_self_update"](confirm=True)
+    assert out["reason"] == "expected_sha_required"
+    assert not out["applied"] and not called
+
+    out = mcp.tools["beaconmcp_self_update"](confirm=True, expected_sha="a" * 40)
     assert called == [1]
     assert out["applied"] is True
 
@@ -1749,3 +1753,112 @@ def test_watchdog_named_identity_accepts_reversed_order(tmp_path, checkout, upst
     )
     assert proc.returncode == 0
     assert status["outcome"] == "healthy"
+
+
+def test_update_cache_tracks_policy_and_configuration(monkeypatch, tmp_path):
+    observed = []
+
+    def status(**kwargs):
+        config = kwargs.get("settings") or updates._runtime.settings
+        observed.append((config.channel, config.require_signed, kwargs.get("config_path")))
+        return updates.UpdateInfo(checked_at=time.time(), channel=config.channel)
+
+    monkeypatch.setattr(updates, "_check_uncached", status)
+    updates.invalidate_cache()
+    first = tmp_path / "first.yaml"
+    second = tmp_path / "second.yaml"
+    try:
+        assert updates.check_for_update(config_path=first).channel == "branch"
+        assert updates.check_for_update(config_path=first, settings=RELEASE).channel == "release"
+        updates.check_for_update(config_path=first, settings=SIGNED_RELEASE)
+        updates.check_for_update(config_path=second, settings=SIGNED_RELEASE)
+        updates.check_for_update(config_path=second, settings=SIGNED_RELEASE)
+        assert observed == [
+            ("branch", False, first), ("release", False, first),
+            ("release", True, first), ("release", True, second),
+        ]
+        updates.configure(UpdatesConfig(enabled=False))
+        assert updates.cached_update() is None
+    finally:
+        updates.invalidate_cache()
+
+
+@pytest.mark.parametrize("settings", [UpdatesConfig(enabled=False), UpdatesConfig(channel="invalid")])
+def test_disabled_or_invalid_policy_never_contacts_an_origin(checkout, monkeypatch, settings):
+    def forbidden(*args, **kwargs):
+        pytest.fail("disabled policy reached remote resolution")
+
+    monkeypatch.setattr(updates, "_resolve_target", forbidden)
+    status = updates.check_for_update(install=_install(checkout), settings=settings)
+    assert status.error and not status.can_self_update
+    result = updates.apply_update(install=_install(checkout), settings=settings)
+    assert not result.ok and result.steps[0].name == "preflight"
+
+
+def test_read_only_policy_stays_read_only_in_the_engine(checkout, upstream, stub_side_effects):
+    _advance(upstream, "new")
+    before = _head(checkout)
+    settings = UpdatesConfig(allow_self_update=False)
+    status = updates.check_for_update(install=_install(checkout), settings=settings)
+    assert status.available and not status.can_self_update
+    result = updates.apply_update(install=_install(checkout), settings=settings)
+    assert not result.ok and _head(checkout) == before
+    assert not stub_side_effects[0]
+
+
+def test_maintenance_calls_forward_the_registered_channel_and_signature_policy(monkeypatch):
+    from beaconmcp.maintenance import register_maintenance_tools
+
+    mcp = _RecordingMCP()
+    register_maintenance_tools(mcp, SIGNED_RELEASE)
+    checked, applied = [], []
+    expected = "a" * 40
+
+    def preview(**kwargs):
+        checked.append(kwargs)
+        return updates.UpdateInfo(checked_at=time.time(), latest_sha=expected)
+
+    def apply(**kwargs):
+        applied.append(kwargs)
+        return updates.UpdateResult(ok=True)
+
+    monkeypatch.setattr(updates, "check_for_update", preview)
+    monkeypatch.setattr(updates, "apply_update", apply)
+    mcp.tools["beaconmcp_check_update"](force=True)
+    mcp.tools["beaconmcp_self_update"]()
+    mcp.tools["beaconmcp_self_update"](confirm=True, restart=False, expected_sha=expected)
+    assert len(checked) == 2 and len(applied) == 1
+    assert all(call.get("settings") == SIGNED_RELEASE for call in checked + applied)
+    assert applied[0]["expected_sha"] == expected and not applied[0]["restart"]
+
+
+def test_runtime_http_build_sets_the_update_policy(tmp_path, monkeypatch):
+    from test_mcp_http_stack import _build_stack
+
+    _build_stack(tmp_path, monkeypatch)
+    from beaconmcp.server import config
+
+    monkeypatch.setattr(config.features, "updates", SIGNED_RELEASE)
+    _build_stack(tmp_path, monkeypatch)
+    assert updates._runtime.settings == SIGNED_RELEASE
+    assert updates._runtime.health_url == "http://127.0.0.1:8420/health"
+
+
+def test_unspecified_maintenance_settings_follow_the_configured_runtime():
+    from beaconmcp.maintenance import register_maintenance_tools
+
+    updates.configure(UpdatesConfig(enabled=False))
+    mcp = _RecordingMCP()
+    register_maintenance_tools(mcp)
+    assert not mcp.tools
+
+
+def test_update_check_started_before_invalidation_cannot_repopulate_the_cache(monkeypatch):
+    def stale(**kwargs):
+        updates.invalidate_cache()
+        return updates.UpdateInfo(checked_at=time.time(), available=True)
+
+    monkeypatch.setattr(updates, "_check_uncached", stale)
+    updates.invalidate_cache()
+    assert updates.check_for_update().available
+    assert updates.cached_update() is None

@@ -22,7 +22,7 @@ def register_maintenance_tools(
     ``settings.enabled`` gates the whole module (no network egress at all);
     ``settings.allow_self_update`` keeps the check but refuses to apply.
     """
-    settings = settings or UpdatesConfig()
+    settings = updates.policy_snapshot(settings)
     if not settings.enabled:
         return
 
@@ -47,7 +47,7 @@ def register_maintenance_tools(
         this returns the cached answer when it is still fresh. Pass
         ``force=True`` to fetch and check again before approving an update.
         """
-        info = updates.check_for_update(force=force, config_path=config_path)
+        info = updates.check_for_update(force=force, config_path=config_path, settings=settings)
         payload = info.to_json()
         payload["self_update_allowed"] = settings.allow_self_update
         if info.can_self_update and not settings.allow_self_update:
@@ -81,8 +81,8 @@ def register_maintenance_tools(
         back to the previous revision if ``/health`` does not answer.
 
         Call ``beaconmcp_check_update`` first and show the user what is
-        about to change — including any new config variables. Pass its
-        ``latest_sha`` as ``expected_sha`` to bind approval to that revision. When the
+        about to change, including any new config variables. The full
+        ``latest_sha`` is required as ``expected_sha`` to apply the reviewed revision. When the
         client supports elicitation, the user confirms in a dialog that this
         call opens: call it directly, without asking in chat first. Other
         clients need ``confirm=True``, passed once the user agreed in chat.
@@ -101,24 +101,27 @@ def register_maintenance_tools(
         reaches you before the process dies. After that, expect the server
         to be briefly unreachable.
         """
-        if confirm is not True:
-            info = updates.check_for_update(config_path=config_path)
+        if confirm is not True or not updates.valid_revision(expected_sha):
+            info = updates.check_for_update(config_path=config_path, settings=settings)
             return {
                 "ok": False,
                 "applied": False,
-                "reason": "confirmation_required",
+                "reason": "confirmation_required" if confirm is not True else "expected_sha_required",
                 "message": (
-                    "This will pull new code, reinstall dependencies and "
-                    "restart the server. Review the pending changes, then "
-                    "call again with confirm=True."
+                    "Review the pending revision before approving it. Supply the entire "
+                    "latest_sha as expected_sha and confirm the update."
                 ),
                 "pending": info.to_json(),
             }
 
         client_id = current_client_id()
-        audit.emit("maintenance.self_update.start", client_id=client_id)
+        audit.emit(
+            "maintenance.self_update.start", client_id=client_id,
+            expected_sha=expected_sha, channel=settings.channel, restart=restart,
+        )
         result = updates.apply_update(
             restart=restart, config_path=config_path, expected_sha=expected_sha,
+            settings=settings,
         )
         audit.emit(
             "maintenance.self_update.finish",
@@ -128,9 +131,6 @@ def register_maintenance_tools(
             to_ref=result.to_ref,
             rolled_back=result.rolled_back,
         )
-        # The next check must not serve a stale "update available".
-        updates.invalidate_cache()
-
         payload = result.to_json()
         payload["applied"] = result.ok
         return payload

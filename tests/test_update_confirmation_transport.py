@@ -29,6 +29,7 @@ UPDATE = "beaconmcp_self_update"
 CHECK = "beaconmcp_check_update"
 LEGACY = "2025-11-25"
 MODERN = "2026-07-28"
+REVIEWED_SHA = "a" * 40
 
 
 class Outbound:
@@ -137,7 +138,10 @@ def _payload(result):
     return data.get("result", data)
 
 
-@pytest.mark.parametrize("arguments,applies", [({}, False), ({"confirm": False}, False), ({"confirm": True}, True)])
+@pytest.mark.parametrize("arguments,applies", [
+    ({}, False), ({"confirm": False}, False),
+    ({"confirm": True, "expected_sha": REVIEWED_SHA}, True),
+])
 async def test_no_backchannel_self_update_contract(fixtures, arguments, applies):
     mcp, channel = _server(), Outbound()
     result = await _call(mcp, channel, arguments)
@@ -178,8 +182,9 @@ async def test_deliverable_dialog_takes_precedence_over_declared_yes(fixtures, a
 
 async def test_deliverable_dialog_approval_still_works(fixtures):
     channel = Outbound(available=True)
-    result = await _call(_server(), channel, {})
+    result = await _call(_server(), channel, {"expected_sha": REVIEWED_SHA})
     assert result["applied"] and len(fixtures["applied"]) == 1
+    assert fixtures["applied"][0]["expected_sha"] == REVIEWED_SHA
     assert channel.requests == ["elicitation/create"]
     assert fixtures["audit"][0] == "tool.confirm.ok"
 
@@ -237,8 +242,9 @@ async def test_actual_sdk_dispatch_context_distinguishes_closed_transport(
     assert channel.can_send_request is False
     mcp = _server()
     if applies:
-        result = await _call(mcp, channel, {"confirm": True})
+        result = await _call(mcp, channel, {"confirm": True, "expected_sha": REVIEWED_SHA})
         assert result["applied"] and len(fixtures["applied"]) == 1
+        assert fixtures["applied"][0]["expected_sha"] == REVIEWED_SHA
     else:
         with pytest.raises(ToolError, match="could not show it"):
             await _call(mcp, channel, {"confirm": True})
@@ -280,10 +286,12 @@ async def test_modern_input_required_remains_authoritative(fixtures, action, val
         return types.ElicitResult(action=action, content={"confirm": value} if action == "accept" else None)
 
     async with Client(_server(), mode=MODERN, elicitation_callback=cb) as client:
-        result = await client.call_tool(UPDATE, {"confirm": True})
+        result = await client.call_tool(UPDATE, {"confirm": True, "expected_sha": REVIEWED_SHA})
     allowed = action == "accept" and value is True
     assert not result.is_error if allowed else result.is_error
     assert len(asked) == 1 and bool(fixtures["applied"]) is allowed
+    if allowed:
+        assert fixtures["applied"][0]["expected_sha"] == REVIEWED_SHA
     assert "tool.confirm.declared" not in fixtures["audit"]
 
 
@@ -314,3 +322,24 @@ async def test_update_disabled_still_not_registered(fixtures, enabled, allow):
         listed = await client.list_tools()
     assert UPDATE not in {tool.name for tool in listed.tools}
     assert fixtures["applied"] == []
+
+
+@pytest.mark.parametrize("expected", [None, "", "a" * 12, "invalid", "a" * 41])
+@pytest.mark.parametrize("interactive", [False, True])
+async def test_confirmed_update_requires_the_full_reviewed_revision(fixtures, expected, interactive):
+    arguments = {"confirm": True}
+    if expected is not None:
+        arguments["expected_sha"] = expected
+    channel = Outbound(available=interactive)
+    result = await _call(_server(), channel, arguments)
+    assert result["reason"] == "expected_sha_required"
+    assert not result["applied"] and not fixtures["applied"]
+    assert "maintenance.self_update.start" not in fixtures["audit"]
+    assert channel.requests == (["elicitation/create"] if interactive else [])
+
+
+@pytest.mark.parametrize("length", [40, 64])
+async def test_declared_confirmation_applies_the_approved_revision(fixtures, length):
+    sha = "1" * length
+    result = await _call(_server(), Outbound(), {"confirm": True, "expected_sha": sha})
+    assert result["applied"] and fixtures["applied"][0]["expected_sha"] == sha
