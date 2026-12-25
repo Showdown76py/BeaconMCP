@@ -77,7 +77,7 @@ Pusher = Callable[[str, int, Path, str, bool], Awaitable[dict[str, Any]]]
 @dataclass
 class UploadLink:
     link_id: str
-    token: str
+    token: str = field(repr=False)
     node: str
     vmid: int
     dest: str
@@ -447,20 +447,21 @@ class DownloadLink:
         return out
 
 
-_ACCESS_PATH_RE = re.compile(r"/transfers/(upload|download)/[^\s?\"]+")
+_ACCESS_PATH_RE = re.compile(r'(/(?:transfers/(?:upload|download)|mcp/c|oauth/register/c|as)/)[^\s?"]+')
+_ACCESS_QUERY_RE = re.compile(r'\?[^\s"]*')
 
 
 class RedactLinkTokens(logging.Filter):
-    """Rewrite ``/transfers/<verb>/<token>`` to ``.../<redacted>`` in log records.
-
-    uvicorn's access log prints the request path. A HEAD or a 405 leaves the
-    token valid, so it must not reach journald.
-    """
+    """Keep transfer tokens, registration slugs and OAuth queries out of access logs."""
 
     @staticmethod
     def _clean(value: Any) -> Any:
         if isinstance(value, str):
-            return _ACCESS_PATH_RE.sub(r"/transfers/\1/<redacted>", value)
+            if value.startswith("/"):
+                value = value.partition("?")[0]
+            else:
+                value = _ACCESS_QUERY_RE.sub("?<redacted>", value)
+            return _ACCESS_PATH_RE.sub(r"\1<redacted>", value)
         return value
 
     def filter(self, record: logging.LogRecord) -> bool:
