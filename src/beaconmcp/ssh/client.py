@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import stat
 import threading
 import time
 import uuid
@@ -9,10 +10,11 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from contextvars import Context
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from weakref import WeakValueDictionary
 
+import anyio
 import asyncssh
 
 from ..config import Config, SSHHost
@@ -39,6 +41,7 @@ class SFTPTooLarge(Exception):
 #: Read size for a capped SFTP copy. asyncssh splits a read this big into
 #: parallel requests, so the transfer stays close to ``sftp.get`` speed.
 _SFTP_CHUNK = 256 * 1024
+_SFTP_PUT_CHUNK = 2 * 1024 * 1024
 
 
 class SSHHostResolutionError(Exception):
@@ -89,6 +92,8 @@ _SSH_SESSION_TTL = 3600  # drop completed sessions older than this
 _SSH_SESSION_LIMIT = 128
 _SSH_STREAM_LIMIT = 256 * 1024
 _SSH_RUN_TIMEOUT = 600
+_SSH_CLEANUP_TIMEOUT = 10
+_LOCAL_FILE_FLAGS = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
 
 
 def _prune_ssh_sessions(*, reserve: bool = False) -> None:
@@ -555,17 +560,49 @@ class SSHClient:
         task.add_done_callback(_settle)
         return exec_id
 
-    async def sftp_put(self, host: str, local_path: str, remote_path: str) -> None:
-        """Stream a local file to ``remote_path`` on ``host`` via SFTP.
+    @asynccontextmanager
+    async def staging_file(self, host: str) -> AsyncIterator[str]:
+        directory = f"/tmp/beaconmcp-{uuid.uuid4().hex}"
+        path = f"{directory}/payload"
+        owned = False
+        try:
+            async with self._use_connection(host) as conn, conn.start_sftp_client() as sftp:
+                await sftp.mkdir(directory, asyncssh.SFTPAttrs(permissions=0o700))
+                owned = True
+            yield path
+        finally:
+            if owned:
+                with anyio.move_on_after(_SSH_CLEANUP_TIMEOUT, shield=True):
+                    await self.sftp_remove(host, path, remove_parent=True)
 
-        Used by ``proxmox_upload_file`` for large transfers (asyncssh streams
-        in chunks, so RAM usage stays bounded regardless of file size).
-        """
+    async def sftp_put(
+        self, host: str, local_path: str, remote_path: str, *, expected: os.stat_result | None = None,
+    ) -> None:
+        """Send only the bytes of the inspected file, even if it grows."""
         async with self._use_connection(host) as conn, conn.start_sftp_client() as sftp:
-            await sftp.put(local_path, remote_path)
+            fd = os.open(local_path, os.O_RDONLY | _LOCAL_FILE_FLAGS)
+            with os.fdopen(fd, "rb") as src:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or (expected is not None and (
+                    not os.path.samestat(info, expected) or info.st_size != expected.st_size
+                    or info.st_mtime_ns != expected.st_mtime_ns
+                )):
+                    raise OSError("Staged file changed before upload.")
+                remaining = info.st_size
+                session_owner()
+                async with sftp.open(remote_path, "wb", attrs=asyncssh.SFTPAttrs(permissions=0o600)) as dst:
+                    while remaining:
+                        chunk = await anyio.to_thread.run_sync(src.read, min(remaining, _SFTP_PUT_CHUNK))
+                        if not chunk or await dst.write(chunk) != len(chunk):
+                            raise OSError("Incomplete SFTP upload.")
+                        remaining -= len(chunk)
+                after = os.fstat(fd)
+                if after.st_size != info.st_size or after.st_mtime_ns != info.st_mtime_ns:
+                    raise OSError("Staged file changed during upload.")
 
     async def sftp_get(
         self, host: str, remote_path: str, local_path: str, max_bytes: int | None = None,
+        *, expected: os.stat_result | None = None,
     ) -> None:
         """Stream ``remote_path`` from ``host`` into ``local_path`` via SFTP.
 
@@ -576,24 +613,41 @@ class SSHClient:
         ``/dev/zero``), so the cap has to hold during the read. The partial
         file is left for the caller, which already owns its cleanup.
         """
+        if max_bytes is not None and max_bytes < 0:
+            raise ValueError("SFTP byte limit must be non-negative.")
         async with self._use_connection(host) as conn, conn.start_sftp_client() as sftp:
             if max_bytes is None:
                 await sftp.get(remote_path, local_path)
                 return
             total = 0
             async with sftp.open(remote_path, "rb") as src:
-                with open(local_path, "wb") as dst:
-                    while chunk := await src.read(_SFTP_CHUNK):
+                flags = os.O_WRONLY | _LOCAL_FILE_FLAGS
+                if expected is None:
+                    flags |= os.O_CREAT
+                fd = os.open(local_path, flags, 0o600)
+                with os.fdopen(fd, "wb") as dst:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or (
+                        expected is not None and not os.path.samestat(info, expected)
+                    ):
+                        raise OSError("Staged file changed before download.")
+                    dst.truncate(0)
+                    while chunk := await src.read(min(_SFTP_CHUNK, max_bytes - total + 1)):
                         total += len(chunk)
                         if total > max_bytes:
                             raise SFTPTooLarge(remote_path, max_bytes)
-                        dst.write(chunk)
+                        await anyio.to_thread.run_sync(dst.write, chunk)
 
-    async def sftp_remove(self, host: str, remote_path: str) -> None:
+    async def sftp_remove(self, host: str, remote_path: str, *, remove_parent: bool = False) -> None:
         """Best-effort SFTP unlink, used to clean up staging files on a node."""
         try:
             async with self._use_connection(host) as conn, conn.start_sftp_client() as sftp:
-                await sftp.remove(remote_path)
+                try:
+                    await sftp.remove(remote_path)
+                except asyncssh.SFTPNoSuchFile:
+                    pass
+                if remove_parent:
+                    await sftp.rmdir(str(PurePosixPath(remote_path).parent))
         except Exception:
             pass
 

@@ -165,6 +165,40 @@ async def test_loopback_command_drains_both_streams_and_reuses_the_connection(tm
             await conn.wait_closed()
 
 
+async def test_loopback_sftp_round_trip_only_removes_its_private_node_copy(tmp_path) -> None:
+    cfg = _load(tmp_path, _ssh())
+    node = tmp_path / "node"
+    (node / "tmp").mkdir(parents=True)
+    original = node / "tmp" / "existing"
+    original.write_bytes(b"untouched")
+    local = tmp_path / "fixture"
+    payload = bytes(range(256)) * 3000
+    local.write_bytes(payload)
+    copy = tmp_path / "copy"
+
+    async with asyncssh.listen(
+        "127.0.0.1", 0, server_host_keys=[asyncssh.generate_private_key("ssh-ed25519")],
+        server_factory=_Server, sftp_factory=lambda chan: asyncssh.SFTPServer(chan, chroot=str(node)),
+    ) as server:
+        spec = cfg.get_ssh_host("h")
+        spec.host, spec.port = "127.0.0.1", server.sockets[0].getsockname()[1]
+        client = SSHClient(cfg)
+        conn = await client._get_connection("h")
+        try:
+            async with client.staging_file("h") as remote:
+                await client.sftp_put("h", str(local), remote, expected=local.lstat())
+                actual = node / remote.lstrip("/")
+                assert actual.parent.stat().st_mode & 0o777 == 0o700
+                assert actual.read_bytes() == payload
+                await client.sftp_get("h", remote, str(copy), max_bytes=len(payload))
+            assert list((node / "tmp").iterdir()) == [original]
+            assert original.read_bytes() == b"untouched"
+            assert copy.read_bytes() == payload and copy.stat().st_mode & 0o777 == 0o600
+        finally:
+            conn.close()
+            await conn.wait_closed()
+
+
 async def test_tofu_records_then_pins_then_refuses_a_changed_key(tmp_path) -> None:
     cfg = _load(tmp_path, _ssh())
     key1 = asyncssh.generate_private_key("ssh-ed25519")

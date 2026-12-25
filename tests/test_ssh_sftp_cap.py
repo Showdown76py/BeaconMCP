@@ -83,7 +83,7 @@ async def test_an_endless_source_stops_one_chunk_past_the_cap(tmp_path: Path) ->
     with pytest.raises(SFTPTooLarge) as err:
         await _client(sftp).sftp_get("h", "/dev/zero", str(dest), max_bytes=cap)
     assert err.value.limit == cap and err.value.path == "/dev/zero"
-    assert sftp.file.bytes_read <= cap + ssh_client._SFTP_CHUNK
+    assert sftp.file.bytes_read == cap + 1
     assert dest.stat().st_size <= cap  # nothing past the cap reaches the disk
     assert sftp.file.closed and sftp.gets == []
 
@@ -116,3 +116,95 @@ async def test_without_a_cap_the_plain_parallel_get_is_kept(tmp_path: Path) -> N
     await _client(sftp).sftp_get("h", "/f", str(dest))
     assert sftp.gets == [("/f", str(dest))] and sftp.opened == []
     assert dest.read_bytes() == b"abc"
+
+
+async def test_capped_get_does_not_follow_a_replaced_local_file(tmp_path):
+    dest = tmp_path / "out.part"
+    original = tmp_path / "original"
+    original.write_bytes(b"unchanged")
+    dest.symlink_to(original)
+    with pytest.raises(OSError):
+        await _client(FakeSFTP(b"new")).sftp_get("h", "/f", str(dest), max_bytes=8)
+    assert original.read_bytes() == b"unchanged"
+
+
+class FixtureUpload:
+    def __init__(self):
+        self.payload = bytearray()
+        self.modes = []
+        self.on_write = lambda: None
+
+    @asynccontextmanager
+    async def open(self, path, mode, **kwargs):
+        self.modes.append(mode)
+        yield self
+
+    async def write(self, chunk):
+        self.payload.extend(chunk)
+        self.on_write()
+        return len(chunk)
+
+
+async def test_upload_checks_the_file_identity_before_opening_the_destination(tmp_path):
+    path = tmp_path / "src"
+    path.write_bytes(b"old")
+    expected = path.lstat()
+    replacement = tmp_path / "new"
+    replacement.write_bytes(b"new")
+    replacement.replace(path)
+    remote = FixtureUpload()
+    with pytest.raises(OSError):
+        await _client(remote).sftp_put("h", str(path), "/f", expected=expected)
+    assert not remote.modes
+
+
+async def test_growing_upload_never_sends_new_bytes(tmp_path):
+    src = tmp_path / "src"
+    initial = b"x" * (ssh_client._SFTP_PUT_CHUNK + 1)
+    src.write_bytes(initial)
+    remote = FixtureUpload()
+
+    def grow():
+        with src.open("ab") as file:
+            file.write(b"more")
+
+    remote.on_write = grow
+    with pytest.raises(OSError):
+        await _client(remote).sftp_put("h", str(src), "/f", expected=src.lstat())
+    assert remote.payload == initial
+
+
+async def test_failed_node_reservation_does_not_cleanup_someone_elses_path():
+    class Collision:
+        async def mkdir(self, path, attrs):
+            raise FileExistsError
+
+        async def remove(self, path):
+            pytest.fail("the existing file is not ours")
+
+        async def rmdir(self, path):
+            pytest.fail("the existing directory is not ours")
+
+    with pytest.raises(FileExistsError):
+        async with _client(Collision()).staging_file("h"):
+            pytest.fail("the directory reservation failed")
+
+
+async def test_stalled_remote_cleanup_has_a_deadline(monkeypatch):
+    import asyncio
+
+    monkeypatch.setattr(ssh_client, "_SSH_CLEANUP_TIMEOUT", 0.01, raising=False)
+    removed = []
+
+    class Stalled:
+        async def mkdir(self, path, attrs):
+            assert attrs.permissions == 0o700
+
+        async def remove(self, path):
+            removed.append(path)
+            await asyncio.sleep(10)
+
+    async with asyncio.timeout(0.5):
+        async with _client(Stalled()).staging_file("h") as path:
+            assert path.startswith("/tmp/beaconmcp-")
+    assert removed == [path]
