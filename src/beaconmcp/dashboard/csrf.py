@@ -8,6 +8,7 @@ client must echo its value via the ``X-CSRF-Token`` header (or the
 from __future__ import annotations
 
 import hmac
+import re
 import secrets
 
 from starlette.requests import Request
@@ -22,7 +23,8 @@ def issue_token() -> str:
 
 
 def cookie_token(request: Request) -> str | None:
-    return request.cookies.get(CSRF_COOKIE)
+    token = request.cookies.get(CSRF_COOKIE)
+    return token if token and re.fullmatch(r"[a-zA-Z0-9_-]{43}", token) else None
 
 
 async def verify(request: Request) -> bool:
@@ -48,6 +50,6 @@ async def verify(request: Request) -> bool:
             value = form.get(CSRF_FORM_FIELD)
             submitted = value if isinstance(value, str) else None
 
-    if not submitted:
+    if not submitted or not submitted.isascii():
         return False
     return hmac.compare_digest(cookie, submitted)

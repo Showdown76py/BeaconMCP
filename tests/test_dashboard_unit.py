@@ -783,3 +783,33 @@ def test_short_ciphertext_decryption_returns_none(store):
         (b"xx", s.session_id),
     )
     assert store.get_client_secret(s.session_id) is None
+
+
+def test_stale_session_cannot_renew_or_read_a_secret(store, monkeypatch):
+    session = store.create(
+        client_id="fixture", client_secret="fixture-secret",
+        mcp_bearer="starting", bearer_ttl_seconds=60, user_agent=None,
+    )
+    monkeypatch.setattr(time, "time", lambda: session.expires_at)
+    assert store.get_client_secret(session.session_id) is None
+    assert not store.update_bearer(
+        session.session_id, mcp_bearer="expired", bearer_ttl_seconds=60,
+    )
+    assert store.list_for_client(session.client_id) == []
+    assert store.cleanup_expired() == 1
+
+
+def test_concurrent_refresh_does_not_overwrite_a_newer_bearer(store):
+    session = store.create(
+        client_id="fixture", client_secret="fixture-secret",
+        mcp_bearer="starting", bearer_ttl_seconds=60, user_agent=None,
+    )
+    assert store.update_bearer(
+        session.session_id, mcp_bearer="first", bearer_ttl_seconds=60,
+        expected_bearer="starting",
+    )
+    assert not store.update_bearer(
+        session.session_id, mcp_bearer="second", bearer_ttl_seconds=60,
+        expected_bearer="starting",
+    )
+    assert store.load(session.session_id).mcp_bearer == "first"

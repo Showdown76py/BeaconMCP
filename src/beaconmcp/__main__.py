@@ -1552,10 +1552,6 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         hook = sso_hooks.get("dashboard")
         if user is None or hook is None:
             return _fail("not_allowed", "not_allowed")
-        audit.emit(
-            "dashboard.login.ok", client_id=user, via="oidc",
-            sub=str(claims.get("sub")), ip=ip,
-        )
         # signed by the IdP like the rest of the id_token; the only thing the
         # dashboard step-up trusts
         auth_time = claims.get("auth_time")
@@ -1565,6 +1561,11 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             and not isinstance(auth_time, bool) else None,
             pending.payload.get("replaces", ""),
         )
+        if response.status_code < 400:
+            audit.emit(
+                "dashboard.login.ok", client_id=user, via="oidc",
+                sub=str(claims.get("sub")), ip=ip,
+            )
         response.delete_cookie(OIDC_COOKIE, path=OIDC_COOKIE_PATH)
         return response
 

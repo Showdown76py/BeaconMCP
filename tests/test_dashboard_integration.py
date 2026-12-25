@@ -589,3 +589,88 @@ def test_dashboard_rejects_another_clients_valid_bearer(client, deps):
     assert response.status_code == 302
     assert response.headers["location"].startswith("/app/refresh")
     assert deps.token_store.validate(other_token) == "another-owner"
+
+
+def test_malformed_csrf_is_a_forbidden_request(client):
+    _csrf(client)
+    response = client.post("/app/login", data=_login_form("é"))
+    assert response.status_code == 403
+    assert response.json() == {"error": "csrf"}
+
+
+def test_refresh_retires_the_previous_bearer(client, deps):
+    client.post("/app/login", data=_login_form(_csrf(client)))
+    session = deps.session_store.list_for_client("beaconmcp_test")[0]
+    response = client.post("/app/refresh", data={
+        "csrf_token": client.cookies.get(CSRF_COOKIE), "totp": "123456",
+    })
+    assert response.status_code == 303
+    assert deps.token_store.validate(session.mcp_bearer) is None
+    current = deps.session_store.load(session.session_id)
+    assert deps.token_store.validate(current.mcp_bearer) == session.client_id
+
+
+def test_logout_during_refresh_cannot_leave_a_new_bearer(client, deps, monkeypatch):
+    client.post("/app/login", data=_login_form(_csrf(client)))
+    session = deps.session_store.list_for_client("beaconmcp_test")[0]
+    issue = deps.token_store.issue
+    minted = []
+
+    def after_logout(client_id):
+        previous = deps.session_store.delete(session.session_id)
+        deps.token_store.revoke(previous)
+        bearer, ttl = issue(client_id)
+        minted.append(bearer)
+        return bearer, ttl
+
+    monkeypatch.setattr(deps.token_store, "issue", after_logout)
+    response = client.post("/app/refresh", data={
+        "csrf_token": client.cookies.get(CSRF_COOKIE), "totp": "123456",
+    })
+    assert minted and deps.token_store.validate(minted[0]) is None
+    assert response.status_code == 302 and response.headers["location"] == "/app/login"
+    assert deps.session_store.load(session.session_id) is None
+
+
+def test_logout_does_not_revoke_another_clients_token(client, deps):
+    client.post("/app/login", data=_login_form(_csrf(client)))
+    session = deps.session_store.list_for_client("beaconmcp_test")[0]
+    other_token, ttl = deps.token_store.issue("another-owner")
+    deps.session_store.update_bearer(
+        session.session_id, mcp_bearer=other_token, bearer_ttl_seconds=ttl,
+    )
+    response = client.post("/app/logout", data={"csrf_token": client.cookies.get(CSRF_COOKIE)})
+    assert response.status_code == 303
+    assert deps.session_store.load(session.session_id) is None
+    assert deps.token_store.validate(other_token) == "another-owner"
+
+
+def test_session_save_failure_revokes_unattached_bearers(client, deps, monkeypatch):
+    import sqlite3
+
+    def unavailable(**kwargs):
+        raise sqlite3.OperationalError("fixture storage failure")
+
+    monkeypatch.setattr(deps.session_store, "create", unavailable)
+    response = client.post("/app/login", data=_login_form(_csrf(client)))
+    assert response.status_code == 503
+    assert response.headers["cache-control"] == "no-store"
+    assert not deps.token_store._tokens
+    assert not client.cookies.get("beaconmcp_session")
+
+
+def test_second_builtin_login_replaces_the_browsers_old_session(client, deps):
+    client.post("/app/login", data=_login_form(_csrf(client)))
+    session = deps.session_store.list_for_client("beaconmcp_test")[0]
+    response = client.post("/app/login", data=_login_form(client.cookies.get(CSRF_COOKIE)))
+    assert response.status_code == 303
+    assert deps.session_store.load(session.session_id) is None
+    assert deps.token_store.validate(session.mcp_bearer) is None
+    assert len(deps.session_store.list_for_client("beaconmcp_test")) == 1
+
+
+def test_malformed_csrf_cookie_is_replaced_on_login_page(client):
+    response = client.get("/app/login", headers={"cookie": f"{CSRF_COOKIE}=malformed"})
+    issued = response.cookies.get(CSRF_COOKIE)
+    assert issued and issued != "malformed"
+    assert client.post("/app/login", data=_login_form(issued)).status_code == 303

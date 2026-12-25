@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -271,17 +272,26 @@ def _apply_security_headers(response: Response) -> None:
     )
 
 
+def _revoke_session_bearer(deps: DashboardDeps, client_id: str, bearer: str | None) -> None:
+    if bearer and deps.token_store.validate(bearer) == client_id:  # type: ignore[attr-defined]
+        deps.token_store.revoke(bearer)  # type: ignore[attr-defined]
+
+
+def _retire_session(deps: DashboardDeps, session_id: str) -> None:
+    retired = deps.session_store.retire(session_id)
+    if retired:
+        _revoke_session_bearer(deps, *retired)
+
+
 def _load_session(request: Request, deps: DashboardDeps) -> Session | None:
     session_id = request.cookies.get(SESSION_COOKIE)
     if not session_id:
         return None
-    session = deps.session_store.load(session_id)
+    session = deps.session_store.load(session_id, include_expired=True)
     if session:
         exists = getattr(deps.client_store, "exists", None)
-        if callable(exists) and not exists(session.client_id):
-            bearer = deps.session_store.delete(session.session_id)
-            if bearer:
-                deps.token_store.revoke(bearer)
+        if session.is_expired() or (callable(exists) and not exists(session.client_id)):
+            _retire_session(deps, session_id)
             return None
         client = deps.client_store.get(session.client_id)  # type: ignore[attr-defined]
         sso_session = bool(client and client.sso_subject)
@@ -294,9 +304,7 @@ def _load_session(request: Request, deps: DashboardDeps) -> Session | None:
         # auth_mode sso: a session opened with a client secret before the
         # switch would keep its totp powers (refresh, step-up). sso turned
         # off: an sso user's session has no way to renew. drop either
-        bearer = deps.session_store.delete(session.session_id)
-        if bearer:
-            deps.token_store.revoke(bearer)  # type: ignore[attr-defined]
+        _retire_session(deps, session_id)
         return None
     if session:
         deps.session_store.touch(session.session_id)
@@ -530,22 +538,31 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         next_url: str,
         as_json: bool | None = None,
         auth_time: float | None = None,
-    ) -> tuple[Session, int, Response]:
+        replaces: str | None = None,
+    ) -> Response:
         """Mint the MCP bearer + session row and attach the cookies.
 
         Shared by the TOTP login and the passkey login so the two paths
         cannot drift on cookie flags or bearer lifetime.
         """
+        previous = replaces or request.cookies.get(SESSION_COOKIE)
+        if previous:
+            _retire_session(deps, previous)
         bearer, ttl = deps.token_store.issue(client_id)  # type: ignore[attr-defined]
         ua = request.headers.get("user-agent", "")[:200]
-        session = deps.session_store.create(
-            client_id=client_id,
-            client_secret=client_secret,
-            mcp_bearer=bearer,
-            bearer_ttl_seconds=ttl,
-            user_agent=ua,
-            auth_time=auth_time,
-        )
+        try:
+            session = deps.session_store.create(
+                client_id=client_id,
+                client_secret=client_secret,
+                mcp_bearer=bearer,
+                bearer_ttl_seconds=ttl,
+                user_agent=ua,
+                auth_time=auth_time,
+            )
+        except sqlite3.Error:
+            deps.token_store.revoke(bearer)  # type: ignore[attr-defined]
+            audit.emit("dashboard.login.fail", client_id=client_id, reason="session_unavailable")
+            return _json({"ok": False, "error": "Session storage unavailable."}, status=503)
         secure = _is_secure(request, deps.trusted_proxies)
         new_csrf = csrf.issue_token()
         if as_json if as_json is not None else _wants_json(request):
@@ -561,7 +578,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         )
         _set_csrf_cookie(response, secure, new_csrf)
         _apply_security_headers(response)
-        return session, ttl, response
+        return response
 
     async def login_post(request: Request) -> Response:
         if not await csrf.verify(request):
@@ -660,13 +677,14 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             )
 
         deps.totp_record_success(client_id, _source_ip(request, deps))
-        audit.emit("dashboard.login.ok", client_id=client_id)
-        _, _, response = _start_session(
+        response = _start_session(
             request,
             client_id=client_id,
             client_secret=client_secret,
             next_url=next_url,
         )
+        if response.status_code < 400:
+            audit.emit("dashboard.login.ok", client_id=client_id)
         return response
 
     async def sso_start(request: Request) -> Response:
@@ -698,15 +716,10 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         ``replaces``: session id of the browser that started the sign-in."""
         if not next_url.startswith("/app/"):
             next_url = _default_landing()
-        if replaces:
-            bearer = deps.session_store.delete(replaces)
-            if bearer:
-                deps.token_store.revoke(bearer)  # type: ignore[attr-defined]
-        _, _, response = _start_session(
+        return _start_session(
             request, client_id=client_id, client_secret="",
-            next_url=next_url, as_json=False, auth_time=auth_time,
+            next_url=next_url, as_json=False, auth_time=auth_time, replaces=replaces,
         )
-        return response
 
     if deps.sso_hooks is not None and deps.sso_label:
         deps.sso_hooks["dashboard"] = _sso_finish
@@ -803,16 +816,25 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         secret = deps.session_store.get_client_secret(session.session_id)
         if not secret or not deps.client_store.verify(session.client_id, secret):  # type: ignore[attr-defined]
             # Stored credentials no longer valid (admin revoked client, key rotated).
-            deps.session_store.delete(session.session_id)
+            _retire_session(deps, session.session_id)
             response = RedirectResponse("/app/login", status_code=302)
             _clear_session_cookies(response)
             _apply_security_headers(response)
             return response
 
         bearer, ttl = deps.token_store.issue(session.client_id)  # type: ignore[attr-defined]
-        deps.session_store.update_bearer(
-            session.session_id, mcp_bearer=bearer, bearer_ttl_seconds=ttl
-        )
+        try:
+            renewed = deps.session_store.update_bearer(
+                session.session_id, mcp_bearer=bearer, bearer_ttl_seconds=ttl,
+                expected_bearer=session.mcp_bearer,
+            )
+        except sqlite3.Error:
+            deps.token_store.revoke(bearer)  # type: ignore[attr-defined]
+            return _json({"error": "Session storage unavailable."}, status=503)
+        if not renewed:
+            deps.token_store.revoke(bearer)  # type: ignore[attr-defined]
+            return RedirectResponse("/app/login", status_code=302)
+        _revoke_session_bearer(deps, session.client_id, session.mcp_bearer)
 
         response = RedirectResponse(next_url, status_code=303)
         _apply_security_headers(response)
@@ -823,9 +845,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             return JSONResponse({"error": "csrf"}, status_code=403)
         session_id = request.cookies.get(SESSION_COOKIE)
         if session_id:
-            bearer = deps.session_store.delete(session_id)
-            if bearer:
-                deps.token_store.revoke(bearer)  # type: ignore[attr-defined]
+            _retire_session(deps, session_id)
         response = RedirectResponse("/app/login", status_code=303)
         _clear_session_cookies(response)
         _apply_security_headers(response)
@@ -1338,14 +1358,15 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         # A passkey sign-in is a clean second factor: clear any TOTP
         # lockout the same way a correct code would.
         deps.totp_record_success(client_id, _source_ip(request, deps))
-        audit.emit("dashboard.login.ok", client_id=client_id, via="passkey")
-        _, _, response = _start_session(
+        response = _start_session(
             request,
             client_id=client_id,
             client_secret=client_secret,
             next_url=next_url,
             as_json=True,
         )
+        if response.status_code < 400:
+            audit.emit("dashboard.login.ok", client_id=client_id, via="passkey")
         return response
 
     # --- Update notifications --------------------------------------------

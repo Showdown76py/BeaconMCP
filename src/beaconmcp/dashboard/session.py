@@ -1,9 +1,8 @@
 """Server-side session store for the dashboard.
 
-A session record holds the encrypted client_secret and the current MCP
-bearer issued via ``client_credentials`` + TOTP. The cookie carries only
-the opaque session_id; everything else lives in SQLite encrypted at rest
-with AES-256-GCM, keyed by the env var ``BEACONMCP_SESSION_KEY``.
+The cookie carries only an opaque session id. SQLite stores the current
+MCP bearer in a private file. The client secret uses AES-256-GCM with
+``BEACONMCP_SESSION_KEY``.
 """
 
 from __future__ import annotations
@@ -21,6 +20,7 @@ from .db import Database
 
 
 SESSION_TTL_SECONDS = 90 * 24 * 3600  # 90 days
+_UNSET = object()
 
 
 def load_session_key(configured: str | None = None) -> bytes:
@@ -62,12 +62,12 @@ class Session:
     auth_time: Optional[float] = None
 
     def is_expired(self, now: float | None = None) -> bool:
-        return (now or time.time()) >= self.expires_at
+        return (time.time() if now is None else now) >= self.expires_at
 
     def bearer_valid(self, now: float | None = None) -> bool:
         if not self.mcp_bearer or not self.mcp_bearer_expires_at:
             return False
-        return (now or time.time()) < self.mcp_bearer_expires_at
+        return (time.time() if now is None else now) < self.mcp_bearer_expires_at
 
 
 class SessionStore:
@@ -145,7 +145,7 @@ class SessionStore:
             auth_time=auth_time,
         )
 
-    def load(self, session_id: str) -> Session | None:
+    def load(self, session_id: str, *, include_expired: bool = False) -> Session | None:
         if not session_id:
             return None
         row = self._db.conn().execute(
@@ -168,15 +168,15 @@ class SessionStore:
             expires_at=row["expires_at"],
             auth_time=row["auth_time"],
         )
-        if session.is_expired():
+        if not include_expired and session.is_expired():
             self.delete(session_id)
             return None
         return session
 
     def get_client_secret(self, session_id: str) -> str | None:
         row = self._db.conn().execute(
-            "SELECT client_secret_enc FROM sessions WHERE session_id = ?",
-            (session_id,),
+            "SELECT client_secret_enc FROM sessions WHERE session_id = ? AND expires_at > ?",
+            (session_id, time.time()),
         ).fetchone()
         if row is None:
             return None
@@ -188,16 +188,21 @@ class SessionStore:
             return None
 
     def update_bearer(
-        self, session_id: str, *, mcp_bearer: str, bearer_ttl_seconds: int
-    ) -> None:
-        self._db.conn().execute(
+        self, session_id: str, *, mcp_bearer: str, bearer_ttl_seconds: int,
+        expected_bearer: object = _UNSET,
+    ) -> bool:
+        now = time.time()
+        changed = self._db.conn().execute(
             """
             UPDATE sessions
                SET mcp_bearer = ?, mcp_bearer_expires_at = ?, last_seen_at = ?
-             WHERE session_id = ?
+             WHERE session_id = ? AND expires_at > ?
+               AND (? OR mcp_bearer IS ?)
             """,
-            (mcp_bearer, time.time() + bearer_ttl_seconds, time.time(), session_id),
+            (mcp_bearer, now + bearer_ttl_seconds, now, session_id, now,
+             expected_bearer is _UNSET, None if expected_bearer is _UNSET else expected_bearer),
         )
+        return changed.rowcount == 1
 
     def touch(self, session_id: str) -> None:
         self._db.conn().execute(
@@ -205,43 +210,43 @@ class SessionStore:
             (time.time(), session_id),
         )
 
+    def retire(self, session_id: str) -> tuple[str, str | None] | None:
+        # read and delete under one writer lock so a concurrent refresh cannot be lost
+        with self._db.conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT client_id, mcp_bearer FROM sessions WHERE session_id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                return None
+            conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
+            return row["client_id"], row["mcp_bearer"]
+
     def delete(self, session_id: str) -> str | None:
-        """Delete a session. Returns the bearer that was attached, if any."""
-        row = self._db.conn().execute(
-            "SELECT mcp_bearer FROM sessions WHERE session_id = ?",
-            (session_id,),
-        ).fetchone()
-        if row is None:
-            return None
-        self._db.conn().execute(
-            "DELETE FROM sessions WHERE session_id = ?", (session_id,)
-        )
-        return row["mcp_bearer"]
+        retired = self.retire(session_id)
+        return retired[1] if retired else None
 
     def delete_all_for_client(self, client_id: str) -> list[str]:
         """Delete every session for a client_id. Returns the revoked bearers."""
-        bearers = [
-            row["mcp_bearer"]
-            for row in self._db.conn().execute(
+        with self._db.conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rows = conn.execute(
                 "SELECT mcp_bearer FROM sessions WHERE client_id = ?",
                 (client_id,),
             ).fetchall()
-            if row["mcp_bearer"]
-        ]
-        self._db.conn().execute(
-            "DELETE FROM sessions WHERE client_id = ?", (client_id,)
-        )
-        return bearers
+            conn.execute("DELETE FROM sessions WHERE client_id = ?", (client_id,))
+            return [row["mcp_bearer"] for row in rows if row["mcp_bearer"]]
 
     def list_for_client(self, client_id: str) -> list[Session]:
         rows = self._db.conn().execute(
             """
             SELECT session_id, client_id, mcp_bearer, mcp_bearer_expires_at,
                    created_at, last_seen_at, expires_at, auth_time
-              FROM sessions WHERE client_id = ?
+              FROM sessions WHERE client_id = ? AND expires_at > ?
               ORDER BY last_seen_at DESC
             """,
-            (client_id,),
+            (client_id, time.time()),
         ).fetchall()
         return [
             Session(
@@ -259,6 +264,6 @@ class SessionStore:
 
     def cleanup_expired(self) -> int:
         cur = self._db.conn().execute(
-            "DELETE FROM sessions WHERE expires_at < ?", (time.time(),)
+            "DELETE FROM sessions WHERE expires_at <= ?", (time.time(),)
         )
         return cur.rowcount or 0
