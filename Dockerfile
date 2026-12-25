@@ -21,6 +21,7 @@ FROM python:3.13-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    HOME=/state \
     PIP_NO_CACHE_DIR=1 \
     BEACONMCP_CONFIG=/config/beaconmcp.yaml \
     BEACONMCP_DASHBOARD_DB=/state/dashboard.db \
@@ -33,7 +34,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 
 RUN groupadd --system --gid 10001 beaconmcp \
- && useradd  --system --uid 10001 --gid beaconmcp --home /app --shell /usr/sbin/nologin beaconmcp
+ && useradd --system --uid 10001 --gid beaconmcp --home /state --shell /usr/sbin/nologin beaconmcp
 
 COPY --from=builder /dist/*.whl /tmp/
 # constraints.txt pins every dependency to the set CI tested.

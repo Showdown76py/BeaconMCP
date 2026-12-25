@@ -69,6 +69,7 @@ def test_compose_keeps_atomic_registry_and_databases_together():
     config = next(v for v in service["volumes"] if v["target"] == "/config/beaconmcp.yaml")
     assert config["read_only"] and not config["bind"]["create_host_path"]
     dockerfile = (ROOT / "Dockerfile").read_text()
+    assert "HOME=/state" in dockerfile and "--home /state" in dockerfile
     for setting, filename in [
         ("CLIENTS_FILE", "clients.json"),
         ("TOKENS_DB", "tokens.db"),
