@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+cd /opt/beaconmcp
+umask 077
+
+# the wizard edits root-owned config, clients and databases belong to the service
+if [ "$(id -u)" = 0 ] && [ "${1:-}" != init ]; then
+    exec /usr/sbin/runuser -u beaconmcp -- .venv/bin/python -I -m beaconmcp "$@"
+fi
+exec .venv/bin/python -I -m beaconmcp "$@"

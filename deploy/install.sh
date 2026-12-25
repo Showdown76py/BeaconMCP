@@ -1,110 +1,85 @@
 #!/bin/bash
-# BeaconMCP - quick install on a Linux host (tested on Debian/Ubuntu)
-# Usage: bash deploy/install.sh
+set -euo pipefail
 
-set -e
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+umask 077
+root=/opt/beaconmcp
+state=/var/lib/beaconmcp
+unit=/etc/systemd/system/beaconmcp.service
+wrapper=/usr/local/bin/beaconmcp
 
-INSTALL_DIR="/opt/beaconmcp"
-REPO="https://github.com/Showdown76py/BeaconMCP.git"
-VENV_DIR="$INSTALL_DIR/.venv"
+fail() {
+    echo "$*" >&2
+    exit 1
+}
 
-echo "=== BeaconMCP - Installation ==="
+[ "$(id -u)" = 0 ] || fail "Run the installer as root."
+cd "$root" || fail "Place a reviewed checkout in $root first."
+[ "$(pwd -P)" = "$root" ] && [ -d .git ] && [ ! -L .git ] ||
+    fail "Expected a regular checkout at $root."
+for path in .env beaconmcp.yaml clients.json tokens.db dashboard.db audit.log .venv "$state" "$unit" "$wrapper"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        fail "Found $path. This installer is for new hosts. Follow docs/updates.md for an existing installation."
+    fi
+done
+if getent passwd beaconmcp >/dev/null || getent group beaconmcp >/dev/null; then
+    fail "The beaconmcp account or group already exists. Review the existing installation first."
+fi
 
-# 1. System dependencies
-echo "[*] Checking system dependencies..."
+# root will execute the build backend from this tree
+unsafe=$(find . -xdev \( ! -user root -o -perm /022 -o -type l \) -print -quit)
+[ -z "$unsafe" ] || fail "Use a root-owned checkout without links or group/world-writable entries."
+private=$(find . -path ./.git -prune -o \( -type d ! -perm -005 -o -type f ! -perm -004 \) -print -quit)
+[ -z "$private" ] || fail "The service needs a readable checkout. Use umask 022 when cloning."
+changes=$(git status --porcelain --ignored)
+[ -z "$changes" ] || fail "Use a clean checkout, including ignored files."
+revision=$(git rev-parse --verify HEAD)
+echo "Installing reviewed revision $revision"
+
 apt-get update -qq
-apt-get install -y python3 python3-pip python3-venv git
+apt-get install -y --no-install-recommends python3 python3-venv ca-certificates ipmitool util-linux
+python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' ||
+    fail "Python 3.11 or newer is required."
 
-# Versioned venv package (e.g. python3.11-venv on Debian 12)
-PY_VER=$(python3 -c 'import sys; print(f"python{sys.version_info.major}.{sys.version_info.minor}")')
-apt-get install -y "${PY_VER}-venv" 2>/dev/null || true
+# only public code and dependencies need to be readable by the service account
+(
+    umask 022
+    python3 -m venv .venv
+    PIP_CONSTRAINT="$root/constraints.txt" PIP_BUILD_CONSTRAINT="$root/constraints.txt" \
+        .venv/bin/python -m pip install -e '.[wizard]' -c constraints.txt
+    .venv/bin/python -m pip check
+)
 
-# 2. Clone or update
-if [ -d "$INSTALL_DIR/.git" ]; then
-    echo "[*] Updating BeaconMCP..."
-    cd "$INSTALL_DIR" && git pull
-else
-    echo "[*] Cloning BeaconMCP..."
-    git clone "$REPO" "$INSTALL_DIR"
-    cd "$INSTALL_DIR"
-fi
+useradd --system --user-group --home-dir "$state" --no-create-home --shell /usr/sbin/nologin beaconmcp
+install -d -o beaconmcp -g beaconmcp -m 0700 "$state"
+install -g beaconmcp -m 0640 .env.example .env
+session_key=$(python3 -c 'import base64, secrets; print(base64.b64encode(secrets.token_bytes(32)).decode())')
+{
+    echo
+    echo "BEACONMCP_SESSION_KEY=$session_key"
+    echo "BEACONMCP_DASHBOARD_DB=$state/dashboard.db"
+    echo "BEACONMCP_AUDIT_LOG=$state/audit.log"
+} >> .env
+unset session_key
 
-# 3. Python virtual environment
-if [ ! -x "$VENV_DIR/bin/pip" ]; then
-    echo "[*] (Re)creating the Python virtualenv..."
-    rm -rf "$VENV_DIR"
-    python3 -m venv "$VENV_DIR"
-fi
-
-# 4. Install Python dependencies
-echo "[*] Installing Python dependencies..."
-"$VENV_DIR/bin/pip" install --upgrade pip --quiet
-# constraints.txt pins every dependency to the set CI tested. -c does not reach
-# pip's isolated build environment (hatchling pin): pip >= 25.3 reads
-# PIP_BUILD_CONSTRAINT, older pips PIP_CONSTRAINT.
-PIP_CONSTRAINT="$PWD/constraints.txt" PIP_BUILD_CONSTRAINT="$PWD/constraints.txt" \
-    "$VENV_DIR/bin/pip" install -e . -c constraints.txt --quiet
-
-# 5. .env file
-if [ ! -f "$INSTALL_DIR/.env" ]; then
-    echo "[*] Creating .env..."
-    cp .env.example .env
-    echo "  .env created. Fill it with your Proxmox credentials and BMC secrets."
-else
-    echo "[*] Existing .env preserved."
-fi
-# The .env holds every secret the server has: Proxmox API tokens, BMC admin
-# passwords, SSH passwords, the dashboard session key. `cp` and the shell
-# create it with the default umask (0644), which leaves it readable by every
-# local user. Make it owner-only, on fresh and pre-existing installs alike.
-chmod 600 "$INSTALL_DIR/.env"
-
-# 5.b beaconmcp.yaml config file
-if [ ! -f "$INSTALL_DIR/beaconmcp.yaml" ]; then
-    echo "[*] Creating beaconmcp.yaml..."
-    cp beaconmcp.yaml.example beaconmcp.yaml
-    echo "  beaconmcp.yaml created. Edit it to describe your topology."
-else
-    echo "[*] Existing beaconmcp.yaml preserved."
-fi
-
-# 5.c BEACONMCP_SESSION_KEY for the dashboard (encrypts client_secret at rest)
-if ! grep -q "^BEACONMCP_SESSION_KEY=" "$INSTALL_DIR/.env"; then
-    SESSION_KEY=$(openssl rand -base64 32)
-    echo "" >> "$INSTALL_DIR/.env"
-    echo "# Auto-generated by install.sh -- DO NOT regenerate or all dashboard sessions invalidate." >> "$INSTALL_DIR/.env"
-    echo "BEACONMCP_SESSION_KEY=$SESSION_KEY" >> "$INSTALL_DIR/.env"
-    echo "[*] BEACONMCP_SESSION_KEY generated in .env."
-fi
-
-if ! grep -q "^GEMINI_API_KEY=" "$INSTALL_DIR/.env"; then
-    echo "[!] GEMINI_API_KEY missing from .env -- the dashboard chat will be disabled."
-    echo "    Add GEMINI_API_KEY=... to /opt/beaconmcp/.env to enable it."
-fi
-
-# 6. beaconmcp wrapper in /usr/local/bin
-echo "[*] Installing the 'beaconmcp' wrapper into /usr/local/bin..."
-cat > /usr/local/bin/beaconmcp <<EOF
-#!/bin/bash
-exec $VENV_DIR/bin/python -m beaconmcp "\$@"
-EOF
-chmod +x /usr/local/bin/beaconmcp
-
-# 7. systemd service
-echo "[*] Installing systemd service..."
-cp deploy/beaconmcp.service /etc/systemd/system/
+# keep the template's comments while isolating code from writable state
+install -g beaconmcp -m 0640 /dev/null beaconmcp.yaml
+sed -e 's|^  host: .*|  host: 127.0.0.1|' \
+    -e "s|^  clients_file: .*|  clients_file: $state/clients.json|" \
+    -e '/^  updates:/,/^[^ ]/ s/^    enabled: true/    enabled: false/' \
+    -e 's/^    allow_self_update: true/    allow_self_update: false/' \
+    beaconmcp.yaml.example > beaconmcp.yaml
+runuser -u beaconmcp -- .venv/bin/python -I -m beaconmcp --help >/dev/null
+install -m 0755 deploy/beaconmcp "$wrapper"
+install -m 0644 deploy/beaconmcp.service "$unit"
 systemctl daemon-reload
-systemctl enable beaconmcp
 
-echo ""
-echo "=== Installation complete ==="
-echo ""
-echo "Next steps:"
-echo "  1. Edit /opt/beaconmcp/beaconmcp.yaml to describe your infrastructure."
-echo "  2. Edit /opt/beaconmcp/.env with the secrets it references."
-echo "  3. Validate the config: beaconmcp validate-config"
-echo "  4. Create a client:      beaconmcp auth create --name 'Assistant Web'"
-echo "  5. Start the service:    systemctl start beaconmcp"
-echo "  6. Confirm it is up:     curl http://localhost:8420/health"
-echo "  7. Put it behind a reverse proxy (HTTPS) pointing at localhost:8420."
-echo ""
+cat <<'INSTRUCTIONS'
+Installed without enabling or starting the service.
+Edit /opt/beaconmcp/beaconmcp.yaml and /opt/beaconmcp/.env as root.
+Use the beaconmcp account's home under /var/lib/beaconmcp for SSH keys.
+Run beaconmcp validate-config and beaconmcp check-startup as root.
+Create a client with beaconmcp auth create --name 'Assistant Web'.
+After review, enable the unit with systemctl enable --now beaconmcp.
+INSTRUCTIONS

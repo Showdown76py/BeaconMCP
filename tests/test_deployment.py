@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import base64
 import json
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -108,3 +112,103 @@ def test_ci_runs_browser_controllers_and_checks_assets_and_container_state():
             assert len(sha) == 40 and int(sha, 16)
             if owner == "actions/checkout":
                 assert not step["with"]["persist-credentials"]
+
+
+def test_service_runs_unprivileged_with_its_own_state():
+    service = (ROOT / "deploy/beaconmcp.service").read_text().splitlines()
+    for setting in (
+        "User=beaconmcp", "Group=beaconmcp", "StateDirectory=beaconmcp",
+        "StateDirectoryMode=0700", "UMask=0077", "NoNewPrivileges=true",
+        "PrivateTmp=true", "ProtectSystem=strict", "ProtectHome=true",
+        "CapabilityBoundingSet=", "Environment=HOME=/var/lib/beaconmcp",
+    ):
+        assert setting in service
+
+
+def test_installer_does_not_upgrade_or_replace_an_existing_install():
+    script = (ROOT / "deploy/install.sh").read_text()
+    assert "rm -rf" not in script
+    assert "git pull" not in script
+    assert "git clone" not in script
+    assert not any(line.startswith(("systemctl enable", "systemctl start")) for line in script.splitlines())
+    assert "umask 077" in script
+
+
+def test_installer_with_stubbed_host_tools(tmp_path):
+    root = tmp_path / "checkout"
+    root.mkdir()
+    (root / ".git").mkdir()
+    for name in (".env.example", "beaconmcp.yaml.example"):
+        shutil.copy(ROOT / name, root)
+    shutil.copytree(ROOT / "deploy", root / "deploy")
+    commands = tmp_path / "commands"
+    commands.mkdir()
+    calls = tmp_path / "calls"
+
+    def stub(command, script):
+        executable = commands / command
+        executable.write_text(f'#!/bin/sh\necho "{command} $*" >> "$CALLS"\n{script}\n')
+        executable.chmod(0o700)
+
+    stub("id", "echo 0")
+    stub("getent", "exit 2")
+    stub("git", 'if [ "$1" = rev-parse ]; then echo fixture; fi')
+    for name in ("apt-get", "useradd", "systemctl", "runuser", "find"):
+        stub(name, "exit 0")
+    for name in ("cat", "sed"):
+        (commands / name).symlink_to(shutil.which(name))
+    stub("python3", """
+if [ "$1 $2" = "-m venv" ]; then
+    "$PYTHON" -c 'from pathlib import Path
+path = Path(".venv/bin/python")
+path.parent.mkdir(parents=True)
+path.write_text("#!/bin/sh\\nexit 0\\n")
+path.chmod(0o700)'
+else
+    exec "$PYTHON" "$@"
+fi""")
+    stub("install", """
+exec "$PYTHON" -c 'from pathlib import Path
+import sys
+args = sys.argv[1:]
+path = Path(args[-1])
+if "-d" in args:
+    path.mkdir()
+else:
+    path.write_bytes(Path(args[-2]).read_bytes())
+path.chmod(int(args[args.index("-m") + 1], 8))' "$@"
+""")
+    script = (root / "deploy/install.sh").read_text().replace(
+        "PATH=/usr/sbin:/usr/bin:/sbin:/bin", f"PATH='{commands}'",
+    )
+    targets = {"root": root, "state": tmp_path / "state", "unit": tmp_path / "unit", "wrapper": tmp_path / "cli"}
+    for key, path in targets.items():
+        original = next(line for line in script.splitlines() if line.startswith(key + "="))
+        script = script.replace(original, f"{key}='{path}'")
+
+    def install():
+        return subprocess.run(
+            ["/bin/bash", "-c", script], cwd=root,
+            env={"PATH": str(commands), "CALLS": str(calls), "PYTHON": sys.executable},
+            text=True, capture_output=True, timeout=30,
+        )
+
+    result = install()
+    assert result.returncode == 0, result.stderr
+    config = yaml.safe_load((root / "beaconmcp.yaml").read_text())
+    assert config["server"]["host"] == "127.0.0.1"
+    assert config["server"]["clients_file"] == str(targets["state"] / "clients.json")
+    assert not config["features"]["updates"]["allow_self_update"]
+    assert not config["features"]["updates"]["enabled"]
+    env_path = root / ".env"
+    assert (env_path.stat().st_mode & 0o777) == 0o640
+    original = env_path.read_bytes()
+    key, = [line.partition(b"=")[2] for line in original.splitlines() if line.startswith(b"BEACONMCP_SESSION_KEY=")]
+    assert len(base64.b64decode(key, validate=True)) == 32
+    assert key.decode() not in result.stdout + result.stderr
+    assert targets["unit"].read_bytes() == (ROOT / "deploy/beaconmcp.service").read_bytes()
+    assert targets["wrapper"].read_bytes() == (ROOT / "deploy/beaconmcp").read_bytes()
+    assert install().returncode != 0
+    assert env_path.read_bytes() == original
+    assert calls.read_text().count("apt-get update") == 1
+    assert [line for line in calls.read_text().splitlines() if line.startswith("systemctl ")] == ["systemctl daemon-reload"]
