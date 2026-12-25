@@ -10,25 +10,17 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, TypeVar
 
-from proxmoxer import ProxmoxAPI
+from proxmoxer import ProxmoxAPI, ResourceException
+from requests import Response
 from requests.adapters import HTTPAdapter
-from requests.exceptions import ConnectionError, ConnectTimeout, Timeout
+from requests.exceptions import ConnectionError, ConnectTimeout, SSLError, Timeout, TooManyRedirects
 from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 
 from ..config import Config
 
 _logger = logging.getLogger("beaconmcp.proxmox")
 
-# Every Proxmox endpoint this server builds is an f-string with caller-supplied
-# values spliced in as path segments (`.../snapshot/{snapname}/rollback`,
-# `.../storage/{storage}/content`, ...). A value containing `/` or `..` would
-# silently re-target the request at a different API endpoint than the tool
-# advertises. Constrain each segment to the character set Proxmox itself
-# allows for node names, storage ids, snapshot names and guest types.
-#
-# Deliberately excludes `/`, `..`, `.` and a leading `_` -- the latter because
-# `api_call` walks the path with getattr() and proxmoxer's __getattr__ refuses
-# (or, worse, resolves) dunder/private attribute names.
+# validate each dynamic segment before interpolating it into an api path
 _SAFE_PATH_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]*$")
 
 
@@ -65,31 +57,16 @@ class UnsafePathSegmentError(ValueError):
 
 
 def _split_api_path(path: str, *, task_node: str | None = None) -> list[str]:
-    """Split an API path into segments, rejecting anything traversal-shaped.
-
-    Raises :class:`UnsafePathSegmentError` with the offending segment so the
-    caller can surface an actionable message instead of issuing a request
-    against an endpoint nobody asked for.
-    """
-    parts = [p for p in path.strip("/").split("/")]
+    parts = path.strip("/").split("/")
     for index, part in enumerate(parts):
         if (task_node and index == 3 and parts[:3] == ["nodes", task_node, "tasks"]
                 and parts[4:] == ["status"] and valid_upid(task_node, part)):
             continue
         if not valid_segment(part):
-            raise UnsafePathSegmentError(
-                f"illegal Proxmox API path segment {part!r} in {path!r}: "
-                "segments must match [A-Za-z0-9][A-Za-z0-9._@+-]* "
-                "(no slashes, no '..')"
-            )
+            raise UnsafePathSegmentError(f"illegal Proxmox API path segment at position {index + 1}")
     return parts
 
-# Transient-error retry: Proxmox API over the wire frequently hiccups on
-# momentary network blips (TCP reset during cluster sync, TLS renegotiation
-# behind a reverse proxy, etc). One quick retry with a short backoff covers
-# the overwhelming majority without turning sustained outages into slow
-# failures. Keep the numbers small and obvious -- callers already get a
-# descriptive error dict back if retries don't help.
+
 _RETRY_ATTEMPTS = 2
 _RETRY_BACKOFF_SECONDS = 0.5
 
@@ -118,18 +95,27 @@ class _CABundleAdapter(HTTPAdapter):
         super().init_poolmanager(*args, **kwargs)
 
 
-def _trust_ca_bundle(conn: ProxmoxAPI, ca_path: str) -> None:
-    """Make ``conn`` verify the API certificate against ``ca_path``.
+def _reject_redirect(response: Response, **kwargs: Any) -> None:
+    # requests can repeat a write on a 307 or 308
+    if 300 <= response.status_code < 400:
+        response.close()
+        raise TooManyRedirects("Proxmox API redirects are disabled.")
 
-    proxmoxer already hands the path to requests as ``verify``; this only
-    swaps in an SSL context that accepts the Proxmox CA (see
-    :class:`_CABundleAdapter`).
-    """
-    session = getattr(conn, "_store", {}).get("session")
-    if session is None:  # pragma: no cover - proxmoxer internals changed
-        _logger.warning("could not install the Proxmox CA adapter; using requests defaults")
-        return
-    session.mount("https://", _CABundleAdapter(ca_path))
+
+def _api_error(exc: ResourceException) -> str:
+    # proxmoxer may include raw response bodies and submitted values in errors
+    code = exc.status_code
+    if code == 401:
+        return "HTTP 401. Check the Proxmox API token."
+    if code == 403:
+        return "HTTP 403. Check the Proxmox token's permissions."
+    if code in (404, 500) and "does not exist" in str(exc.content).lower():
+        return f"HTTP {code}. The requested resource does not exist."
+    if code == 400 and isinstance(exc.errors, dict):
+        unsupported = [key for key in ("count", "decode") if key in exc.errors]
+        if unsupported:
+            return f"HTTP 400. Check the parameters: {', '.join(unsupported)}."
+    return f"HTTP {code}. Check the node's task history and API logs."
 
 
 def _never_sent(exc: Exception) -> bool:
@@ -178,8 +164,10 @@ class ProxmoxClient:
             token_value=pve_node.token_secret,
             verify_ssl=self._config.verify_ssl,
         )
+        session = conn._store["session"]
+        session.hooks["response"].append(_reject_redirect)
         if isinstance(self._config.verify_ssl, str):
-            _trust_ca_bundle(conn, self._config.verify_ssl)
+            session.mount("https://", _CABundleAdapter(self._config.verify_ssl))
         cache[node_name] = conn
         return conn
 
@@ -196,52 +184,45 @@ class ProxmoxClient:
             _logger.warning("rejected Proxmox API call on %s: %s", node_name, e)
             return {"error": str(e)}
 
-        last_exc: Exception | None = None
         for attempt in range(_RETRY_ATTEMPTS):
             try:
                 conn = self._get_connection(node_name)
-                obj = conn
-                for part in parts:
-                    obj = getattr(obj, part)
-                return getattr(obj, method)(**kwargs)
+                # string notation handles ids like "get" that shadow client methods
+                result = getattr(conn("/".join(parts)), method)(**kwargs)
+                if isinstance(result, dict) and isinstance(result.get("errors"), bytes):
+                    return {"error": f"Node '{node_name}' returned an invalid JSON response."}
+                return result
             except NodeNotFoundError:
                 raise
-            except (ConnectionError, Timeout) as e:
-                last_exc = e
-                # A GET is safe to send twice. Anything else is retried only
-                # when the request provably never reached the node: a read
-                # timeout on vm_clone or snapshot_create may mean the task is
-                # already running, and a second POST would start it again.
-                if method != "get" and not _never_sent(e):
-                    self._cache().pop(node_name, None)
-                    what = "did not answer in time" if isinstance(e, Timeout) else (
+            except ResourceException as exc:
+                return {"error": f"Proxmox API error on '{node_name}': {_api_error(exc)}"}
+            except TooManyRedirects:
+                return {"error": f"Node '{node_name}' redirected the API call. Configure its direct HTTPS endpoint."}
+            except (ConnectionError, Timeout) as exc:
+                cached = self._cache().pop(node_name, None)
+                if cached is not None:
+                    cached._store["session"].close()
+                if isinstance(exc, SSLError):
+                    return {"error": f"TLS failed on '{node_name}'. Check the CA bundle and server name."}
+                # a read timeout can mean the task is already running
+                if method != "get" and not _never_sent(exc):
+                    what = "did not answer in time" if isinstance(exc, Timeout) else (
                         "dropped the connection mid-request"
                     )
                     return {
-                        "error": f"Node '{node_name}' {what}: {e}. "
-                        "The request may still have been applied; check "
+                        "error": f"Node '{node_name}' {what}. "
+                        "The request may still have been applied. Check "
                         "proxmox_get_tasks before retrying."
                     }
-                # Drop this thread's cached connection so the retry rebuilds
-                # TLS state rather than re-using a half-broken socket. Other
-                # threads keep their own healthy sessions.
-                self._cache().pop(node_name, None)
                 if attempt + 1 < _RETRY_ATTEMPTS:
                     _logger.warning(
-                        "transient error on %s %s (attempt %d/%d): %s",
-                        node_name, path, attempt + 1, _RETRY_ATTEMPTS, e,
+                        "transient %s on %s (attempt %d/%d)",
+                        type(exc).__name__, node_name, attempt + 1, _RETRY_ATTEMPTS,
                     )
                     time.sleep(_RETRY_BACKOFF_SECONDS)
-                    continue
-                return {
-                    "error": f"Node '{node_name}' is unreachable: {e}. "
-                    "Try ssh_run to access the host directly, "
-                    "or bmc_health_status if the server may be physically down."
-                }
-            except Exception as e:
-                return {"error": f"Proxmox API error on '{node_name}': {e}"}
-        # Defensive fallback -- loop should always return above.
-        return {"error": f"Node '{node_name}' is unreachable: {last_exc}"}
+            except Exception as exc:
+                return {"error": f"Proxmox API error on '{node_name}' ({type(exc).__name__})."}
+        return {"error": f"Node '{node_name}' is unreachable. Check the endpoint and network."}
 
     def get(self, node_name: str, path: str, **kwargs: Any) -> Any:
         return self.api_call(node_name, "get", path, **kwargs)
@@ -267,5 +248,5 @@ class NodeNotFoundError(Exception):
         super().__init__(
             f"Node '{node}' is not configured. "
             f"Available nodes: {', '.join(available)}. "
-            f"Check your .env file."
+            "Check proxmox.nodes in the server configuration."
         )

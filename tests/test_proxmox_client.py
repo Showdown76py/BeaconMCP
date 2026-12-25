@@ -13,6 +13,7 @@ import threading
 from pathlib import Path
 
 import pytest
+import requests
 from requests.exceptions import ConnectionError as RequestsConnectionError
 
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
@@ -57,8 +58,12 @@ def fake_proxmox_api(monkeypatch: pytest.MonkeyPatch) -> list[object]:
         def __init__(self, host: str, **kwargs: object) -> None:
             self.host = host
             self.kwargs = kwargs
+            self._store = {"session": requests.Session()}
             with build_lock:
                 built.append(self)
+
+        def __call__(self, path):
+            return getattr(self, path)
 
     monkeypatch.setattr(client_mod, "ProxmoxAPI", _DummyAPI)
     return built
@@ -196,7 +201,7 @@ class _Endpoint:
 
 def _client_with(monkeypatch: pytest.MonkeyPatch, endpoint: _Endpoint) -> ProxmoxClient:
     c = ProxmoxClient(_FakeConfig(["pve1"]))
-    monkeypatch.setattr(c, "_get_connection", lambda name: type("C", (), {"nodes": endpoint})())
+    monkeypatch.setattr(c, "_get_connection", lambda name: lambda path: endpoint)
     monkeypatch.setattr(client_mod, "_RETRY_BACKOFF_SECONDS", 0)
     return c
 
@@ -232,3 +237,95 @@ def test_a_dropped_write_is_not_called_a_timeout(monkeypatch: pytest.MonkeyPatch
     result = _client_with(monkeypatch, ep).post("pve1", "nodes")
     assert ep.calls == 1
     assert "dropped the connection mid-request" in result["error"]
+
+
+def _synthetic_http(monkeypatch, status=200, content=b'{"data":[]}', location=None, reason="OK"):
+    sent = []
+
+    def send(self, request, **kwargs):
+        sent.append((request.method, request.url))
+        reply = requests.Response()
+        reply._content_consumed = True
+        reply._content = content
+        reply.url = request.url
+        reply.status_code = status
+        reply.reason = reason
+        if location and len(sent) == 1:
+            reply.headers["Location"] = location
+        return reply
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    return sent
+
+
+@pytest.mark.parametrize("code", [301, 302, 307, 308])
+def test_redirect_is_never_followed_after_submitting_an_action(monkeypatch, code):
+    calls = _synthetic_http(monkeypatch, status=code, location="https://node.example.invalid/other")
+    result = ProxmoxClient(_FakeConfig(["pve1"])).post("pve1", "nodes/pve1/qemu/101/status/start")
+    assert len(calls) == 1
+    assert "redirect" in result["error"].lower()
+
+
+def test_resource_named_like_http_verb_is_an_ordinary_path_segment(monkeypatch):
+    calls = _synthetic_http(monkeypatch)
+    result = ProxmoxClient(_FakeConfig(["pve1"])).get("pve1", "nodes/pve1/storage/get/status")
+    assert result == []
+    assert calls == [("GET", "https://pve1.example.com:8006/api2/json/nodes/pve1/storage/get/status")]
+
+
+def test_malformed_success_response_never_returns_raw_bytes(monkeypatch):
+    _synthetic_http(monkeypatch, content=b"synthetic-upstream-content")
+    result = ProxmoxClient(_FakeConfig(["pve1"])).get("pve1", "nodes")
+    assert "error" in result
+    assert "synthetic-upstream-content" not in str(result)
+
+
+def test_api_errors_omit_upstream_values_but_keep_compatibility_keys(monkeypatch):
+    calls = _synthetic_http(
+        monkeypatch, status=400,
+        content=b'{"errors":{"count":"unknown key","other":"synthetic-content"}}',
+        reason="synthetic-detail",
+    )
+    result = ProxmoxClient(_FakeConfig(["pve1"])).get("pve1", "nodes/pve1/qemu/101/agent/file-read")
+    assert len(calls) == 1
+    assert "400" in result["error"] and "count" in result["error"]
+    assert "synthetic" not in str(result)
+
+
+def test_absent_guest_signal_survives_error_filtering(monkeypatch):
+    _synthetic_http(monkeypatch, status=500, reason="Configuration file 'nodes/pve1/qemu/100.conf' does not exist")
+    result = ProxmoxClient(_FakeConfig(["pve1"])).get("pve1", "nodes/pve1/qemu/100/status/current")
+    assert "does not exist" in result["error"]
+
+
+def test_transport_errors_omit_request_details_and_release_evicted_sessions(monkeypatch, caplog):
+    closed = []
+    calls = []
+
+    def send(self, request, **kwargs):
+        calls.append(request)
+        raise requests.exceptions.ConnectionError("synthetic-content")
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", send)
+    monkeypatch.setattr(requests.Session, "close", lambda session: closed.append(session))
+    monkeypatch.setattr(client_mod, "_RETRY_BACKOFF_SECONDS", 0)
+    client = ProxmoxClient(_FakeConfig(["pve1"]))
+    result = client.get("pve1", "nodes")
+    assert len(calls) == len(closed) == 2
+    assert closed[0] is not closed[1]
+    assert "synthetic-content" not in str(result) + caplog.text
+
+
+def test_tls_errors_do_not_retry_or_claim_the_node_is_down(monkeypatch):
+    ep = _Endpoint(requests.exceptions.SSLError("synthetic-content"))
+    result = _client_with(monkeypatch, ep).get("pve1", "nodes")
+    assert ep.calls == 1
+    assert "TLS" in result["error"]
+    assert "synthetic-content" not in result["error"]
+
+
+@pytest.mark.parametrize("code", [401, 403, 500])
+def test_upstream_error_data_is_not_part_of_the_tool_result(monkeypatch, code):
+    _synthetic_http(monkeypatch, status=code, content=b"synthetic-content", reason="synthetic-detail")
+    result = ProxmoxClient(_FakeConfig(["pve1"])).get("pve1", "nodes")
+    assert str(code) in result["error"] and "synthetic" not in str(result)
