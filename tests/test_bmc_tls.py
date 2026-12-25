@@ -77,16 +77,18 @@ def controller(tmp_path, monkeypatch):
                 return self.reply(
                     b'<?xml version="1.0"?><RIBCL><GET_HOST_POWER HOST_POWER="ON"/></RIBCL>'
                 )
-            if (
-                b"GET_PRODUCT_NAME" in xml
-                and b"GET_SERVER_NAME" in xml
-                and b"GET_FW_VERSION" in xml
-            ):
-                return self.reply(
-                    b'<?xml version="1.0"?><RIBCL><GET_PRODUCT_NAME PRODUCT_NAME="synthetic"/></RIBCL>'
-                    b'<?xml version="1.0"?><RIBCL><SERVER_NAME VALUE="rack-a"/></RIBCL>'
-                    b'<?xml version="1.0"?><RIBCL><GET_FW_VERSION FIRMWARE_VERSION="1.2"/></RIBCL>'
-                )
+            answers = {
+                b"GET_PRODUCT_NAME": b'<GET_PRODUCT_NAME PRODUCT_NAME="synthetic"/>',
+                b"GET_SERVER_NAME": b'<SERVER_NAME VALUE="rack-a"/>',
+                b"GET_FW_VERSION": b'<GET_FW_VERSION FIRMWARE_VERSION="1.2"/>',
+            }
+            fields = [
+                b'<?xml version="1.0"?><RIBCL>' + value + b"</RIBCL>"
+                for tag, value in answers.items()
+                if tag in xml
+            ]
+            if fields:
+                return self.reply(b"".join(fields))
             return self.send_error(400)
 
         def do_GET(self):
@@ -154,6 +156,17 @@ async def test_real_hpilo_tunnel_rejects_wrong_certificate_name(controller):
     assert result.get("code") == "tls"
     assert "other.example.invalid" not in str(result)
     assert requests == []
+
+
+async def test_real_hpilo_unverified_legacy_mode(controller):
+    address, requests = controller
+    device = BMCDevice(
+        "rack", "hp_ilo", "legacy.example.invalid", "reader", "dummy", verify_tls=False
+    )
+    backend = HPILOBackend(device, MagicMock())
+    backend._resolve_endpoint = AsyncMock(return_value=address)
+    assert (await backend.power_status()) == {"power_status": "ON"}
+    assert requests == ["/ribcl"]
 
 
 async def test_real_ssh_hop_verifies_controller_and_closes_each_session(

@@ -647,3 +647,44 @@ async def test_operation_deadline_releases_pending_transport(serve, monkeypatch)
     assert result["code"] == "timeout"
     assert started.is_set() and cancelled.is_set()
     assert len(requests) == 1 and clients[0].is_closed
+
+
+async def test_missing_identity_or_unavailable_system_prevents_power_request():
+    for payload in ({"error": "unavailable"}, {"Actions": system()["Actions"]}):
+        client = map_requests(route(payload))
+        assert "error" in await client.power_on()
+        assert called(client) == [SYSTEMS, SYSTEM]
+
+
+@pytest.mark.parametrize("entries", [None, {"Members": "not a list"}])
+async def test_event_log_resource_failure_is_not_an_empty_history(entries):
+    data = {**route(), LOGS: collection(LOGS + "/SEL")}
+    if entries is not None:
+        data[LOGS + "/SEL/Entries"] = entries
+    result = await map_requests(data).event_log()
+    assert "error" in result and "logs" not in result
+
+
+async def test_bad_sensor_reading_does_not_invent_zero(serve):
+    def reply(request):
+        responses = {
+            **route({**system(), "Status": None}),
+            CHASSIS + "/Thermal": {
+                "Fans": [{"Name": "fan", "Reading": "unavailable"}],
+                "Temperatures": [{"Name": "CPU", "ReadingCelsius": 35.5}],
+            },
+            CHASSIS + "/Power": {"PowerSupplies": []},
+        }
+        return httpx.Response(200, json=responses[request.url.path])
+
+    serve(reply)
+    result = await backend().health()
+    assert result["partial"] and result["overall_health"] is None
+    assert result["fans"][0]["reading"] is None
+    assert result["temperatures"][0]["reading_celsius"] == 35.5
+
+
+async def test_invalid_system_links_are_not_interpreted_as_empty():
+    client = map_requests(route({**system(), "Links": "bad"}))
+    assert "error" in await client.health()
+    assert called(client) == [SYSTEMS, SYSTEM]

@@ -254,3 +254,37 @@ async def test_ilo_stops_active_read_on_deadline(tunnel, monkeypatch):
     assert_closed(conn, listener)
     with pytest.raises(TimeoutError):
         captured[0].wrap_socket(MagicMock(), server_hostname="127.0.0.1")
+
+
+async def test_lost_jump_host_stops_the_operation():
+    device = backend()
+    device._config.get_ssh_host.return_value = None
+    with pytest.raises(BMCTunnelError, match="missing"):
+        await device.power_status()
+
+
+async def test_no_forwarded_port_closes_partial_tunnel(tunnel):
+    _, conn, listener = tunnel
+    listener.get_port.return_value = 0
+    with pytest.raises(BMCTunnelError):
+        await backend().power_status()
+    assert_closed(conn, listener)
+
+
+async def test_ilo_power_acknowledgement_and_unknown_outcome():
+    device = backend(jump=False)
+    device._call = AsyncMock(side_effect=[None, TimeoutError()])
+    first = await device.power_on()
+    assert first["state"] == "requested"
+    device._call.assert_awaited_once_with("set_host_power", host_power=True)
+    failed = await device.power_reset()
+    assert failed["code"] == "timeout" and failed["state"] == "unknown"
+
+
+async def test_ilo_empty_log_and_healthy_device():
+    device = backend(jump=False)
+    payload = {"health_at_a_glance": {"fans": {"status": "Ok"}}}
+    device._call = AsyncMock(side_effect=[{}, payload, ["test", "server", None]])
+    assert await device.event_log() == {"events": [], "total": 0}
+    assert await device.health() == payload
+    assert (await device.server_info())["code"] == "invalid_response"
