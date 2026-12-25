@@ -22,6 +22,7 @@ from .. import transfers
 from ..ssh.client import SFTPTooLarge
 from ..utils import session_owner
 from .client import ProxmoxClient
+from .monitoring import storage_inventory
 
 
 @dataclass
@@ -1459,39 +1460,8 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         Use to check disk space, storage health, or find available storage.
         Omit 'node' to list storage from all configured nodes.
         """
-        target_nodes = [node] if node else client.configured_nodes
-        by_node: dict[str, list[dict[str, Any]]] = {}
-
-        for n in target_nodes:
-            entries: list[dict[str, Any]] = []
-            data = client.get(n, f"nodes/{n}/storage")
-            if isinstance(data, dict) and "error" in data:
-                entries.append({"error": data["error"]})
-                by_node[n] = entries
-                continue
-            if not isinstance(data, list):
-                by_node[n] = entries
-                continue
-            for s in data:
-                storage_name = s.get("storage")
-                if not storage_name:
-                    continue
-                status = client.get(n, f"nodes/{n}/storage/{storage_name}/status")
-                used = status.get("used", 0) if isinstance(status, dict) and "error" not in status else 0
-                total = status.get("total", 0) if isinstance(status, dict) and "error" not in status else 0
-
-                entries.append({
-                    "name": storage_name,
-                    "type": s.get("type"),
-                    "content": s.get("content"),
-                    "enabled": s.get("enabled", 1) == 1,
-                    "used_gb": round(used / 1073741824, 1),
-                    "total_gb": round(total / 1073741824, 1),
-                    "usage_pct": round(used / total * 100, 1) if total > 0 else 0,
-                })
-            by_node[n] = entries
-
-        return {"storage": by_node}
+        nodes = [node] if node else client.configured_nodes
+        return {"storage": storage_inventory(client, nodes)}
 
     @mcp.tool()
     def proxmox_network_config(node: str) -> dict[str, Any]:
@@ -1499,8 +1469,10 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         data = client.get(node, f"nodes/{node}/network")
         if isinstance(data, dict) and "error" in data:
             return data
-        if not isinstance(data, list):
-            return {"node": node, "interfaces": [], "raw": str(data)}
+        if not isinstance(data, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("iface"), str) for row in data
+        ):
+            return {"node": node, "error": "Invalid network interface inventory."}
 
         interfaces = []
         for iface in data:
@@ -1511,7 +1483,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 "netmask": iface.get("netmask"),
                 "gateway": iface.get("gateway"),
                 "bridge_ports": iface.get("bridge_ports"),
-                "active": iface.get("active", False),
+                "active": iface.get("active"),
                 "method": iface.get("method"),
                 "cidr": iface.get("cidr"),
             })

@@ -39,6 +39,10 @@ _UPID = re.compile(
 )
 
 
+def valid_segment(value: Any) -> bool:
+    return isinstance(value, str) and _SAFE_PATH_SEGMENT.fullmatch(value) is not None
+
+
 def valid_upid(node: str, upid: Any) -> bool:
     match = _UPID.fullmatch(upid) if isinstance(upid, str) and len(upid) <= 512 else None
     return match is not None and match[1] == node
@@ -72,7 +76,7 @@ def _split_api_path(path: str, *, task_node: str | None = None) -> list[str]:
         if (task_node and index == 3 and parts[:3] == ["nodes", task_node, "tasks"]
                 and parts[4:] == ["status"] and valid_upid(task_node, part)):
             continue
-        if not _SAFE_PATH_SEGMENT.fullmatch(part):
+        if not valid_segment(part):
             raise UnsafePathSegmentError(
                 f"illegal Proxmox API path segment {part!r} in {path!r}: "
                 "segments must match [A-Za-z0-9][A-Za-z0-9._@+-]* "

@@ -1,12 +1,220 @@
 from __future__ import annotations
 
+import math
+import re
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
 from ..utils import filter_fields
-from .client import ProxmoxClient
+from .client import ProxmoxClient, parallel_map, valid_segment
 from .tasks import list_tasks, task_entries, task_status
+
+
+_MB = 1024**2
+_GB = 1024**3
+
+
+def metric(value: Any, divisor: float = 1, digits: int = 1) -> float | None:
+    if type(value) not in (int, float) or value < 0:
+        return None
+    try:
+        scaled = value / divisor
+    except OverflowError:
+        return None
+    return round(scaled, digits) if math.isfinite(scaled) else None
+
+
+def _rows(rows: list[dict[str, Any]], fields: list[str] | None) -> list[dict[str, Any]]:
+    return [row if "error" in row else filter_fields(row, fields) for row in rows]
+
+
+def node_summaries(client: ProxmoxClient, *, include_peers: bool = False) -> list[dict[str, Any]]:
+    nodes = client.configured_nodes
+    results = {}
+    peers = {}
+    for source, data in zip(nodes, parallel_map(lambda n: client.get(n, "nodes"), nodes)):
+        if isinstance(data, dict) and "error" in data:
+            results[source] = {"name": source, "status": "unreachable", "error": data["error"]}
+            continue
+        for row in data if isinstance(data, list) else []:
+            if not isinstance(row, dict) or not valid_segment(row.get("node")):
+                continue
+            name = row["node"]
+            if name != source and (not include_peers or name in nodes):
+                continue
+            target = results if name == source else peers
+            target[name] = {
+                "name": name,
+                "status": row.get("status") or "unknown",
+                "cpu": metric(row.get("cpu"), 0.01),
+                "mem_used_gb": metric(row.get("mem"), _GB),
+                "mem_total_gb": metric(row.get("maxmem"), _GB),
+                "uptime_h": metric(row.get("uptime"), 3600),
+            }
+        if source not in results:
+            results[source] = {
+                "name": source,
+                "status": "unknown",
+                "error": "The configured node is missing from its own inventory.",
+            }
+    return [*results.values(), *peers.values()]
+
+
+def node_status(client: ProxmoxClient, node: str) -> dict[str, Any]:
+    data = client.get(node, f"nodes/{node}/status")
+    if not isinstance(data, dict) or not data:
+        return {"error": "Invalid Proxmox node status."}
+    if "error" in data:
+        return data
+    cpu = data.get("cpuinfo")
+    result = {
+        "node": node,
+        "cpu_cores": cpu.get("cores") if isinstance(cpu, dict) else None,
+        "cpu_model": cpu.get("model") if isinstance(cpu, dict) else None,
+        "cpu_pct": metric(data.get("cpu"), 0.01),
+        "uptime_h": metric(data.get("uptime"), 3600),
+        "kernel_version": data.get("kversion"),
+        "pve_version": data.get("pveversion"),
+    }
+    for key, prefix in (("memory", "mem"), ("swap", "swap"), ("rootfs", "rootfs")):
+        values = data.get(key)
+        for reading in ("used", "total"):
+            value = values.get(reading) if isinstance(values, dict) else None
+            result[f"{prefix}_{reading}_gb"] = metric(value, _GB)
+    return result
+
+
+def guest_id(value: Any) -> int | None:
+    if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{2,8}", value):
+        return int(value)
+    return value if type(value) is int and 100 <= value <= 999_999_999 else None
+
+
+def guest_status(client: ProxmoxClient, node: str, vmid: int) -> dict[str, Any]:
+    if guest_id(vmid) is None:
+        return {"error": "Use a Proxmox VMID between 100 and 999999999."}
+    for kind in ("qemu", "lxc"):
+        data = client.get(node, f"nodes/{node}/{kind}/{vmid}/status/current")
+        if isinstance(data, dict) and "error" in data:
+            if "does not exist" in str(data["error"]).lower():
+                continue
+            return data
+        if (
+            not isinstance(data, dict)
+            or not isinstance(data.get("status"), str)
+            or not data["status"]
+            or guest_id(data.get("vmid", vmid)) != vmid
+            or data.get("node", node) != node
+            or data.get("type", kind) != kind
+        ):
+            return {"error": f"Could not verify {kind} {vmid} on node '{node}'."}
+        return {**data, "type": kind}
+    return {"error": f"VM/CT {vmid} not found on node '{node}'. Check the VMID and node name."}
+
+
+def _guest_metrics(vm: dict[str, Any], kind: str) -> dict[str, Any]:
+    return {
+        "name": vm["name"] if isinstance(vm.get("name"), str) else "",
+        "status": vm.get("status"),
+        "type": kind,
+        "cpu_pct": metric(vm.get("cpu"), 0.01),
+        "mem_used_mb": metric(vm.get("mem"), _MB, 0),
+        "mem_max_mb": metric(vm.get("maxmem"), _MB, 0),
+        "uptime_h": metric(vm.get("uptime"), 3600),
+    }
+
+
+def guest_inventory(client: ProxmoxClient, nodes: list[str]) -> dict[str, list[dict[str, Any]]]:
+    queries = [(node, kind) for node in nodes for kind in ("qemu", "lxc")]
+
+    def read(query: tuple[str, str]) -> Any:
+        node, kind = query
+        return client.get(node, f"nodes/{node}/{kind}")
+
+    by_node: dict[str, list[dict[str, Any]]] = {n: [] for n in nodes}
+    for (node, kind), data in zip(queries, parallel_map(read, queries)):
+        entries = by_node[node]
+        if not isinstance(data, list):
+            error = data.get("error") if isinstance(data, dict) else None
+            entries.append({"type": kind, "error": error or "Invalid guest inventory."})
+            continue
+        for vm in data:
+            vmid = guest_id(vm.get("vmid")) if isinstance(vm, dict) else None
+            if (
+                vmid is None or "error" in vm
+                or vm.get("node", node) != node or vm.get("type", kind) != kind
+            ):
+                entries.append({"type": kind, "error": "Invalid guest in inventory."})
+                continue
+            disk = vm.get("disk")
+            entries.append({
+                "vmid": vmid,
+                **_guest_metrics(vm, kind),
+                # qemu reports 0 when disk usage is unavailable
+                "disk_used_gb": None if kind == "qemu" and disk == 0 else metric(disk, _GB),
+            })
+    for entries in by_node.values():
+        entries.sort(key=lambda v: v.get("vmid", 0))
+    return by_node
+
+
+def _flag(value: Any) -> bool | None:
+    if value in (0, "0"):
+        return False
+    if value in (1, "1"):
+        return True
+    return None
+
+
+def storage_inventory(client: ProxmoxClient, nodes: list[str]) -> dict[str, list[dict[str, Any]]]:
+    by_node: dict[str, list[dict[str, Any]]] = {n: [] for n in nodes}
+    pending = []
+    for node, data in zip(nodes, parallel_map(lambda n: client.get(n, f"nodes/{n}/storage"), nodes)):
+        if not isinstance(data, list):
+            error = data.get("error") if isinstance(data, dict) else None
+            by_node[node].append({"error": error or "Invalid storage inventory."})
+            continue
+        for pool in data:
+            if not isinstance(pool, dict) or not valid_segment(pool.get("storage")):
+                by_node[node].append({"error": "Invalid storage identifier."})
+                continue
+            entry = {
+                "name": pool["storage"],
+                "type": pool.get("type"),
+                "content": pool.get("content"),
+                "enabled": _flag(pool.get("enabled")),
+                "active": _flag(pool.get("active")),
+            }
+            by_node[node].append(entry)
+            if entry["enabled"] is False or entry["active"] is False:
+                _storage_metrics(entry, {})
+            elif pool.get("used") is not None and pool.get("total") is not None:
+                _storage_metrics(entry, pool)
+            else:
+                pending.append((node, entry))
+
+    def status(pair: tuple[str, dict[str, Any]]) -> Any:
+        n, entry = pair
+        return client.get(n, f"nodes/{n}/storage/{entry['name']}/status")
+
+    # keep the optional pool requests in one bounded batch across all nodes
+    for (_, entry), reply in zip(pending, parallel_map(status, pending)):
+        if not isinstance(reply, dict):
+            reply = {"error": "Invalid storage status."}
+        if "error" in reply:
+            entry["error"] = reply["error"]
+        _storage_metrics(entry, reply)
+    return by_node
+
+
+def _storage_metrics(entry: dict[str, Any], data: dict[str, Any]) -> None:
+    used, total = data.get("used"), data.get("total")
+    entry["used_gb"] = metric(used, _GB)
+    entry["total_gb"] = metric(total, _GB)
+    entry["usage_pct"] = None
+    if entry["used_gb"] is not None and entry["total_gb"] is not None and total > 0:
+        entry["usage_pct"] = metric(used / total, 0.01)
 
 
 def register_monitoring_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
@@ -23,40 +231,7 @@ def register_monitoring_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         If a node appears offline, use bmc_health_status to check if it's a hardware issue,
         or ssh_run to try reaching it directly.
         """
-        # Query every configured node. In a joined cluster each member returns the
-        # same view (deduped by name); with standalone hosts each returns only
-        # itself, so we need to poll them all. Nodes we can't reach via their API
-        # are reported as "unreachable" so the caller knows which creds are stale.
-        results: dict[str, dict[str, Any]] = {}
-        unreachable: list[dict[str, Any]] = []
-
-        for node_name in client.configured_nodes:
-            data = client.get(node_name, "nodes")
-            if isinstance(data, dict) and "error" in data:
-                unreachable.append({"name": node_name, "status": "unreachable", "error": data["error"]})
-                continue
-            if isinstance(data, list):
-                for node in data:
-                    name = node.get("node")
-                    if not name or name in results:
-                        continue
-                    results[name] = {
-                        "name": name,
-                        "status": node.get("status", "unknown"),
-                        "cpu": round(node.get("cpu", 0) * 100, 1),
-                        "mem_used_gb": round(node.get("mem", 0) / 1073741824, 1),
-                        "mem_total_gb": round(node.get("maxmem", 0) / 1073741824, 1),
-                        "uptime_h": round(node.get("uptime", 0) / 3600, 1),
-                    }
-                continue
-            unreachable.append({"name": node_name, "status": "unknown", "raw": str(data)})
-
-        # Surface any configured-but-unreachable node that didn't appear in the
-        # cluster view (e.g., single-node setup where pve2 is down).
-        for entry in unreachable:
-            results.setdefault(entry["name"], entry)
-
-        return {"nodes": filter_fields(list(results.values()), fields)}
+        return {"nodes": _rows(node_summaries(client, include_peers=True), fields)}
 
     @mcp.tool()
     def proxmox_node_status(node: str, fields: list[str] | None = None) -> dict[str, Any]:
@@ -68,25 +243,8 @@ def register_monitoring_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         swap_used_gb, swap_total_gb, rootfs_used_gb, rootfs_total_gb, uptime_h,
         kernel_version, pve_version}.
         """
-        data = client.get(node, f"nodes/{node}/status")
-        if isinstance(data, dict) and "error" in data:
-            return data
-        result = {
-            "node": node,
-            "cpu_cores": data.get("cpuinfo", {}).get("cores"),
-            "cpu_model": data.get("cpuinfo", {}).get("model"),
-            "cpu_pct": round(data.get("cpu", 0) * 100, 1),
-            "mem_used_gb": round(data.get("memory", {}).get("used", 0) / 1073741824, 1),
-            "mem_total_gb": round(data.get("memory", {}).get("total", 0) / 1073741824, 1),
-            "swap_used_gb": round(data.get("swap", {}).get("used", 0) / 1073741824, 1),
-            "swap_total_gb": round(data.get("swap", {}).get("total", 0) / 1073741824, 1),
-            "rootfs_used_gb": round(data.get("rootfs", {}).get("used", 0) / 1073741824, 1),
-            "rootfs_total_gb": round(data.get("rootfs", {}).get("total", 0) / 1073741824, 1),
-            "uptime_h": round(data.get("uptime", 0) / 3600, 1),
-            "kernel_version": data.get("kversion"),
-            "pve_version": data.get("pveversion"),
-        }
-        return filter_fields(result, fields)
+        result = node_status(client, node)
+        return result if "error" in result else filter_fields(result, fields)
 
     @mcp.tool()
     def proxmox_list_vms(node: str = "", fields: list[str] | None = None) -> dict[str, Any]:
@@ -99,36 +257,9 @@ def register_monitoring_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         mem_used_mb, mem_max_mb, disk_used_gb, uptime_h}]}, "total": N}.
         Per-node errors appear as {"error": "..."} entries in that node's list.
         """
-        target_nodes = [node] if node else client.configured_nodes
-        by_node: dict[str, list[dict[str, Any]]] = {}
-        total = 0
-
-        for n in target_nodes:
-            entries: list[dict[str, Any]] = []
-            for vm_type in ("qemu", "lxc"):
-                data = client.get(n, f"nodes/{n}/{vm_type}")
-                if isinstance(data, dict) and "error" in data:
-                    entries.append({"type": vm_type, "error": data["error"]})
-                    continue
-                if not isinstance(data, list):
-                    continue
-                for vm in data:
-                    entries.append({
-                        "vmid": vm.get("vmid"),
-                        "name": vm.get("name", ""),
-                        "status": vm.get("status"),
-                        "type": vm_type,
-                        "cpu_pct": round(vm.get("cpu", 0) * 100, 1),
-                        "mem_used_mb": round(vm.get("mem", 0) / 1048576, 0),
-                        "mem_max_mb": round(vm.get("maxmem", 0) / 1048576, 0),
-                        "disk_used_gb": round(vm.get("disk", 0) / 1073741824, 1),
-                        "uptime_h": round(vm.get("uptime", 0) / 3600, 1),
-                    })
-            entries.sort(key=lambda v: v.get("vmid", 0))
-            by_node[n] = filter_fields(entries, fields)
-            total += sum(1 for e in entries if "vmid" in e)
-
-        return {"vms": by_node, "total": total}
+        by_node = guest_inventory(client, [node] if node else client.configured_nodes)
+        total = sum("vmid" in row for entries in by_node.values() for row in entries)
+        return {"vms": {n: _rows(rows, fields) for n, rows in by_node.items()}, "total": total}
 
     @mcp.tool()
     def proxmox_vm_status(node: str, vmid: int, fields: list[str] | None = None) -> dict[str, Any]:
@@ -143,42 +274,35 @@ def register_monitoring_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         mem_max_mb, disk_read_mb, disk_write_mb, net_in_mb, net_out_mb, uptime_h,
         pid, config_summary: {cores, mem_mb, description}}.
         """
-        # Try qemu first, then lxc
-        for vm_type in ("qemu", "lxc"):
-            data = client.get(node, f"nodes/{node}/{vm_type}/{vmid}/status/current")
-            if isinstance(data, dict) and "error" in data:
-                if "does not exist" in str(data.get("error", "")).lower():
-                    continue
-                # Real error (network, auth)
-                return data
-            if isinstance(data, dict) and data.get("status"):
-                config_data = client.get(node, f"nodes/{node}/{vm_type}/{vmid}/config")
-                result: dict[str, Any] = {
-                    "node": node,
-                    "vmid": vmid,
-                    "type": vm_type,
-                    "name": data.get("name", ""),
-                    "status": data.get("status"),
-                    "cpu_pct": round(data.get("cpu", 0) * 100, 1),
-                    "cpus": data.get("cpus"),
-                    "mem_used_mb": round(data.get("mem", 0) / 1048576, 0),
-                    "mem_max_mb": round(data.get("maxmem", 0) / 1048576, 0),
-                    "disk_read_mb": round(data.get("diskread", 0) / 1048576, 1),
-                    "disk_write_mb": round(data.get("diskwrite", 0) / 1048576, 1),
-                    "net_in_mb": round(data.get("netin", 0) / 1048576, 1),
-                    "net_out_mb": round(data.get("netout", 0) / 1048576, 1),
-                    "uptime_h": round(data.get("uptime", 0) / 3600, 1),
-                    "pid": data.get("pid"),
+        data = guest_status(client, node, vmid)
+        if "error" in data:
+            return data
+        result = {
+            "node": node,
+            "vmid": vmid,
+            **_guest_metrics(data, data["type"]),
+            "cpus": data.get("cpus"),
+            "disk_read_mb": metric(data.get("diskread"), _MB),
+            "disk_write_mb": metric(data.get("diskwrite"), _MB),
+            "net_in_mb": metric(data.get("netin"), _MB),
+            "net_out_mb": metric(data.get("netout"), _MB),
+            "pid": data.get("pid"),
+        }
+        if not fields or {"config_summary", "config_error"}.intersection(fields):
+            config = client.get(node, f"nodes/{node}/{data['type']}/{vmid}/config")
+            if not isinstance(config, dict):
+                config = {"error": "Invalid guest configuration."}
+            if "error" in config:
+                result["config_error"] = config["error"]
+            else:
+                result["config_summary"] = {
+                    "cores": config.get("cores"),
+                    "mem_mb": config.get("memory"),
+                    "description": config.get("description", ""),
                 }
-                if isinstance(config_data, dict) and "error" not in config_data:
-                    result["config_summary"] = {
-                        "cores": config_data.get("cores"),
-                        "mem_mb": config_data.get("memory"),
-                        "description": config_data.get("description", ""),
-                    }
-                return filter_fields(result, fields)
-
-        return {"error": f"VM/CT {vmid} not found on node '{node}'. Check the VMID and node name."}
+        if fields and "config_summary" in fields:
+            fields = [*fields, "config_error"]
+        return filter_fields(result, fields)
 
     @mcp.tool()
     def proxmox_get_logs(node: str, source: str = "syslog", limit: int = 50) -> dict[str, Any]:
@@ -197,17 +321,14 @@ def register_monitoring_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         if source != "syslog":
             return {"error": "Use 'syslog' or 'tasks' for source."}
 
-        # syslog
         data = client.get(node, f"nodes/{node}/syslog", limit=limit)
         if isinstance(data, dict) and "error" in data:
             return data
-        if isinstance(data, list):
-            return {
-                "node": node,
-                "source": "syslog",
-                "lines": [entry.get("t", "") for entry in data],
-            }
-        return {"node": node, "source": "syslog", "lines": [], "raw": str(data)}
+        if not isinstance(data, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("t"), str) for row in data[:limit]
+        ):
+            return {"error": "Invalid syslog response."}
+        return {"node": node, "source": "syslog", "lines": [row["t"] for row in data[:limit]]}
 
     @mcp.tool()
     def proxmox_get_tasks(node: str = "", limit: int = 20, fields: list[str] | None = None) -> dict[str, Any]:
