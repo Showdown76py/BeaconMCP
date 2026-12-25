@@ -14,12 +14,14 @@ the old ``PVE*_``, ``ILO_``, and ``SSH_`` variables and emits a
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import math
 import os
 import re
 import sys
 import warnings
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -405,7 +407,7 @@ class Config:
             return override.expanduser()
         env = os.environ.get("BEACONMCP_CLIENTS_FILE")
         if env:
-            return Path(env).expanduser()
+            return _path(env, "BEACONMCP_CLIENTS_FILE")
         if config is not None:
             return config.server.clients_file.expanduser()
         path = cls._resolve_config_path(None)
@@ -416,9 +418,10 @@ class Config:
                 server = {}
             if not isinstance(server, dict):
                 raise ConfigError("Expected configuration and server mappings")
-            value = server.get("clients_file", ServerConfig().clients_file)
+            _check_keys(server, "server", ServerConfig.__dataclass_fields__)
+            value = server.get("clients_file", str(ServerConfig().clients_file))
             value = _resolve_env_refs(value, path=path, _crumbs=("server", "clients_file"))
-            return Path(value).expanduser()
+            return _path(value, "server.clients_file")
         return ServerConfig().clients_file
 
     @property
@@ -448,9 +451,7 @@ class Config:
                     "token_secret": tok_sec,
                 })
 
-        raw["proxmox"]["verify_ssl"] = (
-            os.environ.get("PVE_VERIFY_SSL", "false").strip().lower() == "true"
-        )
+        raw["proxmox"]["verify_ssl"] = os.environ.get("PVE_VERIFY_SSL", "false")
 
         ilo_host = os.environ.get("ILO_HOST", "")
         if ilo_host:
@@ -501,13 +502,13 @@ class Config:
 
     @classmethod
     def _build(cls, raw: dict, *, source_path: Path | None = None) -> Config:
-        proxmox_raw = raw.get("proxmox") or {}
-        nodes_raw = proxmox_raw.get("nodes") or []
+        proxmox_raw = _mapping(raw.get("proxmox"), "proxmox", {"nodes", "verify_ssl"})
+        nodes_raw = _entries(proxmox_raw.get("nodes"), "proxmox.nodes", PVENode)
 
         pve_nodes = [
             PVENode(
                 name=_required(n, "name", "proxmox.nodes"),
-                host=_required(n, "host", "proxmox.nodes"),
+                host=_address(_required(n, "host", "proxmox.nodes"), "proxmox.nodes.host", port=True),
                 token_id=_required(n, "token_id", "proxmox.nodes"),
                 token_secret=_required(n, "token_secret", "proxmox.nodes"),
             )
@@ -517,7 +518,8 @@ class Config:
         if len({node.name for node in pve_nodes}) != len(pve_nodes):
             raise ConfigError("duplicate Proxmox node name")
 
-        bmc_raw = (raw.get("bmc") or {}).get("devices") or []
+        bmc = _mapping(raw.get("bmc"), "bmc", {"devices"})
+        bmc_raw = _entries(bmc.get("devices"), "bmc.devices", BMCDevice)
         bmc_devices: list[BMCDevice] = []
         seen_ids: set[str] = set()
         for d in bmc_raw:
@@ -525,11 +527,14 @@ class Config:
             if device_id in seen_ids:
                 raise ConfigError(f"Duplicate BMC device id: {device_id!r}")
             seen_ids.add(device_id)
+            backend = _required(d, "type", "bmc.devices")
+            if backend not in ("hp_ilo", "ipmi", "idrac", "supermicro", "redfish"):
+                raise ConfigError("bmc.devices.type: expected hp_ilo, ipmi, idrac, supermicro or redfish")
             bmc_devices.append(
                 BMCDevice(
                     id=device_id,
-                    type=_required(d, "type", f"bmc.devices[{device_id}]"),
-                    host=_required(d, "host", f"bmc.devices[{device_id}]"),
+                    type=backend,
+                    host=_address(_required(d, "host", "bmc.devices"), "bmc.devices.host", port=True),
                     user=_required(d, "user", f"bmc.devices[{device_id}]"),
                     password=_required(d, "password", f"bmc.devices[{device_id}]"),
                     jump_host=d.get("jump_host"),
@@ -542,7 +547,7 @@ class Config:
                 )
             )
 
-        ssh_raw = raw.get("ssh")
+        ssh_raw = _mapping(raw.get("ssh"), "ssh")
         ssh: SSHConfig | None = None
         if ssh_raw:
             # Reject the legacy single-credential shape explicitly so existing
@@ -560,14 +565,12 @@ class Config:
                     "beaconmcp.yaml.example."
                 )
 
-            # Optional default credentials, consumed when inheritance is on.
+            _check_keys(ssh_raw, "ssh", SSHConfig.__dataclass_fields__)
             defaults: SSHDefaults | None = None
-            defaults_raw = ssh_raw.get("defaults")
+            defaults_raw = _mapping(ssh_raw.get("defaults"), "ssh.defaults", SSHDefaults.__dataclass_fields__)
             if defaults_raw:
-                if not isinstance(defaults_raw, dict):
-                    raise ConfigError("ssh.defaults: must be a mapping.")
-                d_password = defaults_raw.get("password") or None
-                d_key_file = defaults_raw.get("key_file") or None
+                d_password = _optional_text(defaults_raw.get("password"), "ssh.defaults.password")
+                d_key_file = _optional_text(defaults_raw.get("key_file"), "ssh.defaults.key_file")
                 if bool(d_password) == bool(d_key_file):
                     raise ConfigError(
                         "ssh.defaults: provide exactly one of 'password' or "
@@ -577,7 +580,7 @@ class Config:
                     )
                 defaults = SSHDefaults(
                     user=_required(defaults_raw, "user", "ssh.defaults"),
-                    port=int(defaults_raw.get("port", 22)),
+                    port=validate_port(defaults_raw.get("port", 22), "ssh.defaults.port"),
                     password=d_password,
                     key_file=d_key_file,
                 )
@@ -590,9 +593,7 @@ class Config:
                     "credentials to authenticate."
                 )
 
-            hosts_raw = ssh_raw.get("hosts") or []
-            if not isinstance(hosts_raw, list):
-                raise ConfigError("ssh.hosts: must be a list of mappings.")
+            hosts_raw = _entries(ssh_raw.get("hosts"), "ssh.hosts", SSHHost)
             # An 'ssh:' section with neither 'hosts' nor 'inherit_proxmox_nodes'
             # would load into an empty SSH config -- equivalent to no SSH at
             # all. Be explicit so the user notices the mis-config early.
@@ -607,18 +608,14 @@ class Config:
             seen_names: set[str] = set()
             seen_addresses: set[str] = set()
             for h in hosts_raw:
-                if not isinstance(h, dict):
-                    raise ConfigError(
-                        "ssh.hosts[]: each entry must be a mapping."
-                    )
                 host_name = _required(h, "name", "ssh.hosts")
                 if host_name in seen_names:
                     raise ConfigError(
                         f"ssh.hosts: duplicate name {host_name!r}."
                     )
                 seen_names.add(host_name)
-                password = h.get("password") or None
-                key_file = h.get("key_file") or None
+                password = _optional_text(h.get("password"), "ssh.hosts.password")
+                key_file = _optional_text(h.get("key_file"), "ssh.hosts.key_file")
                 if bool(password) == bool(key_file):
                     raise ConfigError(
                         f"ssh.hosts[{host_name}]: provide exactly one of "
@@ -626,7 +623,7 @@ class Config:
                         + ("both" if password and key_file else "neither")
                         + ")."
                     )
-                host_addr = _required(h, "host", f"ssh.hosts[{host_name}]")
+                host_addr = _address(_required(h, "host", "ssh.hosts"), "ssh.hosts.host")
                 seen_addresses.add(host_addr)
                 host_strict_raw = h.get("strict_host_key_checking")
                 ssh_hosts.append(
@@ -634,10 +631,10 @@ class Config:
                         name=host_name,
                         host=host_addr,
                         user=_required(h, "user", f"ssh.hosts[{host_name}]"),
-                        port=int(h.get("port", 22)),
+                        port=validate_port(h.get("port", 22), "ssh.hosts.port"),
                         password=password,
                         key_file=key_file,
-                        known_hosts=h.get("known_hosts") or None,
+                        known_hosts=_optional_text(h.get("known_hosts"), "ssh.hosts.known_hosts"),
                         strict_host_key_checking=(
                             None if host_strict_raw is None
                             else _bool(host_strict_raw, f"ssh.hosts[{host_name}].strict_host_key_checking")
@@ -652,12 +649,14 @@ class Config:
             # declares it explicitly and the inheritance leaves it alone.
             if inherit_flag and defaults is not None:
                 for node in pve_nodes:
-                    if node.name in seen_names or node.host in seen_addresses:
+                    # proxmox can include an API port, SSH has a separate port
+                    address = _strip_port(node.host).strip("[]")
+                    if node.name in seen_names or address in seen_addresses:
                         continue
                     ssh_hosts.append(
                         SSHHost(
                             name=node.name,
-                            host=node.host,
+                            host=address,
                             user=defaults.user,
                             port=defaults.port,
                             password=defaults.password,
@@ -665,75 +664,65 @@ class Config:
                         )
                     )
                     seen_names.add(node.name)
-                    seen_addresses.add(node.host)
+                    seen_addresses.add(address)
 
+            template = _optional_text(ssh_raw.get("vmid_to_ip"), "ssh.vmid_to_ip")
+            if template and not re.fullmatch(r"[^{}]*\{id\}[^{}]*", template):
+                raise ConfigError("ssh.vmid_to_ip must contain exactly one {id} placeholder")
             ssh = SSHConfig(
                 hosts=ssh_hosts,
-                vmid_to_ip=ssh_raw.get("vmid_to_ip"),
+                vmid_to_ip=template,
                 defaults=defaults,
                 inherit_proxmox_nodes=inherit_flag,
-                known_hosts=ssh_raw.get("known_hosts") or None,
+                known_hosts=_optional_text(ssh_raw.get("known_hosts"), "ssh.known_hosts"),
                 strict_host_key_checking=(
                     None if ssh_raw.get("strict_host_key_checking") is None
                     else _bool(ssh_raw["strict_host_key_checking"], "ssh.strict_host_key_checking")
                 ),
             )
 
-        srv_raw = raw.get("server") or {}
+        srv_raw = _mapping(raw.get("server"), "server", ServerConfig.__dataclass_fields__)
+        confirm_tools = srv_raw.get("confirm_tools")
+        if confirm_tools is not None and not isinstance(confirm_tools, list):
+            raise ConfigError("server.confirm_tools must be a list")
+        tokens_db = _optional_text(srv_raw.get("tokens_db"), "server.tokens_db")
         server = ServerConfig(
-            host=srv_raw.get("host", "0.0.0.0"),
-            port=int(srv_raw.get("port", 8420)),
+            host=validate_bind_host(srv_raw.get("host", "0.0.0.0")),
+            port=validate_port(srv_raw.get("port", 8420), "server.port"),
             allowed_hosts=_str_list(srv_raw.get("allowed_hosts"), "server.allowed_hosts"),
             allowed_origins=_str_list(srv_raw.get("allowed_origins"), "server.allowed_origins"),
             trusted_proxies=_parse_trusted_proxies(srv_raw.get("trusted_proxies")),
-            clients_file=Path(
-                srv_raw.get("clients_file", "/opt/beaconmcp/clients.json")
+            clients_file=_path(
+                srv_raw.get("clients_file", "/opt/beaconmcp/clients.json"), "server.clients_file"
             ),
-            session_key=srv_raw.get("session_key"),
+            session_key=_optional_text(srv_raw.get("session_key"), "server.session_key"),
             allow_dynamic_registration=_bool(
                 srv_raw.get("allow_dynamic_registration", False), "server.allow_dynamic_registration"
             ),
-            transfers_dir=Path(
-                os.path.expanduser(
-                    srv_raw.get("transfers_dir")
-                    or "~/.cache/beaconmcp/transfers"
-                )
+            transfers_dir=_path(
+                srv_raw.get("transfers_dir", "~/.cache/beaconmcp/transfers"), "server.transfers_dir"
             ),
-            transfers_max_mb=int(srv_raw.get("transfers_max_mb", 500)),
-            tokens_db=(
-                Path(os.path.expanduser(str(srv_raw["tokens_db"])))
-                if srv_raw.get("tokens_db")
-                else None
-            ),
-            audit_log=(
-                str(srv_raw["audit_log"]) if srv_raw.get("audit_log") else None
-            ),
+            transfers_max_mb=_integer(srv_raw.get("transfers_max_mb", 500), "server.transfers_max_mb"),
+            tokens_db=_path(tokens_db, "server.tokens_db") if tokens_db else None,
+            audit_log=_optional_text(srv_raw.get("audit_log"), "server.audit_log"),
             named_token_ttl=(
-                int(srv_raw["named_token_ttl"])
+                _integer(srv_raw["named_token_ttl"], "server.named_token_ttl")
                 if srv_raw.get("named_token_ttl") is not None
                 else None
             ),
             refresh_token_ttl=(
-                int(srv_raw["refresh_token_ttl"])
+                _integer(srv_raw["refresh_token_ttl"], "server.refresh_token_ttl")
                 if srv_raw.get("refresh_token_ttl") is not None
                 else None
             ),
             access=_parse_access(srv_raw["access"]) if "access" in srv_raw else None,
             confirm_profile=_parse_confirm_profile(srv_raw.get("confirm_profile")),
-            confirm_tools=(
-                [str(t) for t in srv_raw["confirm_tools"]]
-                if isinstance(srv_raw.get("confirm_tools"), list)
-                else None
-            ),
+            confirm_tools=_str_list(confirm_tools, "server.confirm_tools") if confirm_tools is not None else None,
             confirm_strict=_bool(srv_raw.get("confirm_strict", False), "server.confirm_strict"),
             oidc=_parse_oidc(srv_raw.get("oidc")),
         )
-        if not 1 <= server.port <= 65535:
-            raise ConfigError("server.port must be between 1 and 65535")
         if server.transfers_max_mb <= 0:
             raise ConfigError("server.transfers_max_mb must be positive")
-        if srv_raw.get("confirm_tools") is not None and not isinstance(srv_raw["confirm_tools"], list):
-            raise ConfigError("server.confirm_tools must be a list")
         server.auth_mode = _parse_auth_mode(srv_raw.get("auth_mode"), server.oidc)
         if server.named_token_ttl is not None and server.named_token_ttl < 0:
             raise ConfigError(
@@ -749,30 +738,32 @@ class Config:
                 "24 h; 0 (never expires) is not supported."
             )
 
-        feat_raw = raw.get("features") or {}
-        dash_raw = feat_raw.get("dashboard") or {}
-        limits_raw = dash_raw.get("limits") or {}
+        feat_raw = _mapping(raw.get("features"), "features", {"dashboard", "ssh", "updates"})
+        dash_raw = _mapping(feat_raw.get("dashboard"), "features.dashboard", {
+            "enabled", "gemini_api_key", "limits", "public_url", "mcp_mode",
+        })
+        limits_raw = _mapping(dash_raw.get("limits"), "features.dashboard.limits", {"per_5h_usd", "per_week_usd"})
+        mode = _text(dash_raw.get("mcp_mode", "local"), "features.dashboard.mcp_mode").lower()
+        if mode not in ("local", "remote"):
+            raise ConfigError("features.dashboard.mcp_mode must be local or remote")
         dashboard = DashboardConfig(
             enabled=_bool(dash_raw.get("enabled", True), "features.dashboard.enabled"),
-            gemini_api_key=dash_raw.get("gemini_api_key") or "",
-            limit_5h_usd=float(limits_raw.get("per_5h_usd", 2.0)),
-            limit_week_usd=float(limits_raw.get("per_week_usd", 10.0)),
-            public_url=dash_raw.get("public_url"),
-            mcp_mode=(dash_raw.get("mcp_mode") or "local").strip().lower(),
+            gemini_api_key=_optional_text(dash_raw.get("gemini_api_key"), "features.dashboard.gemini_api_key") or "",
+            limit_5h_usd=_budget(limits_raw.get("per_5h_usd", 2.0), "per_5h_usd"),
+            limit_week_usd=_budget(limits_raw.get("per_week_usd", 10.0), "per_week_usd"),
+            public_url=_optional_text(dash_raw.get("public_url"), "features.dashboard.public_url"),
+            mcp_mode=mode,
         )
-        if any(not math.isfinite(value) or value < 0 for value in
-               (dashboard.limit_5h_usd, dashboard.limit_week_usd)):
-            raise ConfigError("dashboard budget limits must be finite and non-negative")
-        updates_raw = feat_raw.get("updates") or {}
-        update_channel = str(updates_raw.get("channel") or "branch").strip().lower()
+        updates_raw = _mapping(feat_raw.get("updates"), "features.updates", UpdatesConfig.__dataclass_fields__)
+        ssh_feature = _mapping(feat_raw.get("ssh"), "features.ssh", {"enabled"})
+        update_channel = _text(updates_raw.get("channel", "branch"), "features.updates.channel").lower()
         if update_channel not in UPDATE_CHANNELS:
             raise ConfigError(
-                f"features.updates.channel: expected one of {', '.join(UPDATE_CHANNELS)}, "
-                f"got {updates_raw.get('channel')!r}."
+                f"features.updates.channel: expected one of {', '.join(UPDATE_CHANNELS)}"
             )
         features = FeaturesConfig(
             dashboard=dashboard,
-            ssh_enabled=_bool((feat_raw.get("ssh") or {}).get("enabled", True), "features.ssh.enabled"),
+            ssh_enabled=_bool(ssh_feature.get("enabled", True), "features.ssh.enabled"),
             updates=UpdatesConfig(
                 enabled=_bool(updates_raw.get("enabled", True), "features.updates.enabled"),
                 allow_self_update=_bool(updates_raw.get("allow_self_update", True), "features.updates.allow_self_update"),
@@ -820,7 +811,7 @@ class Config:
             ssh=ssh,
             features=features,
             verify_ssl=_verify_ssl(proxmox_raw.get("verify_ssl", False)),
-            infrastructure=raw.get("infrastructure") or {},
+            infrastructure=_mapping(raw.get("infrastructure"), "infrastructure"),
             source_path=source_path,
         )
 
@@ -865,19 +856,11 @@ class Config:
         return None
 
     def get_ssh_host_by_address(self, address: str) -> SSHHost | None:
-        """Look up an SSH host by its declared ``host`` field (IP/hostname).
-
-        Used by the SSH client's numeric-VMID resolver: the template is
-        applied to produce an IP, then that IP is matched against declared
-        hosts to discover which credentials to use. Returns ``None`` when
-        no host has that address (caller surfaces an actionable error).
-        """
+        """A shared address cannot uniquely select an SSH identity."""
         if not self.ssh:
             return None
-        for h in self.ssh.hosts:
-            if h.host == address:
-                return h
-        return None
+        matches = [h for h in self.ssh.hosts if h.host == address]
+        return matches[0] if len(matches) == 1 else None
 
     def redacted(self) -> dict:
         """Return a dict suitable for printing/logging with secrets masked."""
@@ -1169,10 +1152,116 @@ def _resolve_env_refs(
     return value
 
 
+def _check_keys(data: dict, key: str, allowed: Collection[str]) -> None:
+    if any(field not in allowed for field in data):
+        raise ConfigError(f"{key}: unknown field, expected one of {', '.join(sorted(allowed))}")
+
+
+def _mapping(value: Any, key: str, allowed: Collection[str] | None = None) -> dict:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError(f"{key}: expected a mapping")
+    if allowed is not None:
+        _check_keys(value, key, allowed)
+    return value
+
+
+def _entries(value: Any, key: str, model: type) -> list[dict]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ConfigError(f"{key}: expected a list of mappings")
+    for i, row in enumerate(value):
+        if not isinstance(row, dict):
+            raise ConfigError(f"{key}[{i}]: expected a mapping")
+        _check_keys(row, f"{key}[{i}]", model.__dataclass_fields__)
+    return value
+
+
+def _text(value: Any, key: str) -> str:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ConfigError(f"{key}: expected a nonempty string, quote numeric and boolean values")
+    return value
+
+
+def _optional_text(value: Any, key: str) -> str | None:
+    return None if value is None or value == "" else _text(value, key)
+
+
+def _path(value: Any, key: str) -> Path:
+    try:
+        return Path(_text(value, key)).expanduser()
+    except RuntimeError:
+        raise ConfigError(f"{key}: could not expand the configured home directory") from None
+
+
+def _integer(value: Any, key: str) -> int:
+    if type(value) is int or (isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]{1,19}", value.strip())):
+        parsed = int(value)
+        if -(2**63) <= parsed < 2**63:
+            return parsed
+    raise ConfigError(f"{key}: expected an integer")
+
+
+def validate_port(value: Any, key: str) -> int:
+    port = _integer(value, key)
+    if not 1 <= port <= 65535:
+        raise ConfigError(f"{key} must be between 1 and 65535")
+    return port
+
+
+def _budget(value: Any, key: str) -> float:
+    if isinstance(value, (str, float)) or type(value) is int:
+        try:
+            amount = float(value)
+        except (ValueError, OverflowError):
+            pass
+        else:
+            if math.isfinite(amount) and amount >= 0:
+                return amount
+    raise ConfigError(f"features.dashboard.limits.{key}: expected a finite non-negative amount")
+
+
+def _address(value: Any, key: str, *, port: bool = False) -> str:
+    address = _text(value, key)
+    invalid = ConfigError(f"{key}: expected a host name or IP" + (" with optional port" if port else ""))
+    if re.search(r"[\s/?#@\\]", address) or not address.isprintable():
+        raise invalid
+    if address.count(":") > 1 and not address.startswith("["):
+        try:
+            ipaddress.IPv6Address(address)
+        except ValueError:
+            raise invalid from None
+        return address
+    try:
+        parsed = urlparse("//" + address)
+        number = parsed.port
+    except ValueError:
+        raise invalid from None
+    if not parsed.hostname or address.endswith(":") or number == 0 or (number is not None and not port):
+        raise invalid
+    if "[" in address or "]" in address:
+        if not re.fullmatch(r"\[[^\[\]]+\](?::[0-9]+)?", address):
+            raise invalid
+        if not port:
+            return address[1:-1]
+    return address
+
+
+def validate_bind_host(value: Any) -> str:
+    return _address(value, "server.host")
+
+
 def _required(obj: dict, key: str, ctx: str) -> str:
     if key not in obj or obj[key] in (None, ""):
         raise ConfigError(f"{ctx}: missing required field '{key}'.")
-    return str(obj[key])
+    value = _text(obj[key], f"{ctx}.{key}")
+    if key not in {"token_secret", "password", "client_secret"} and (
+        not value.isprintable() or value.strip() != value
+    ):
+        raise ConfigError(f"{ctx}.{key}: remove control characters or surrounding whitespace")
+    return value
 
 
 def _str_list(value: Any, ctx: str) -> list[str]:
@@ -1182,7 +1271,7 @@ def _str_list(value: Any, ctx: str) -> list[str]:
         value = [value]
     if not isinstance(value, list):
         raise ConfigError(f"{ctx}: expected a list of strings.")
-    return [str(v).strip() for v in value if str(v).strip()]
+    return [_text(v, f"{ctx}[{i}]").strip() for i, v in enumerate(value)]
 
 
 def _parse_access(value: Any) -> AccessPolicy:
@@ -1394,13 +1483,17 @@ def _parse_trusted_proxies(value: Any) -> list[str]:
             )
         token = item.strip()
         if not token:
-            continue
+            raise ConfigError(f"server.trusted_proxies[{i}]: expected an IP, CIDR or cloudflare")
         if token.lower() == "cloudflare":
             for cidr in _CLOUDFLARE_PROXY_CIDRS:
                 if cidr not in seen:
                     out.append(cidr)
                     seen.add(cidr)
             continue
+        try:
+            ipaddress.ip_network(token, strict=False)
+        except ValueError:
+            raise ConfigError(f"server.trusted_proxies[{i}]: expected an IP, CIDR or cloudflare") from None
         if token not in seen:
             out.append(token)
             seen.add(token)
@@ -1422,6 +1515,6 @@ def _strip_port(host: str) -> str:
             return host[: end + 1]
         return host
     head, sep, tail = host.rpartition(":")
-    if sep and tail.isdigit():
+    if host.count(":") == 1 and sep and tail.isdigit():
         return head
     return host
