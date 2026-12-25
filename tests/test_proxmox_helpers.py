@@ -95,7 +95,7 @@ def test_file_size_nominal_base64() -> None:
     )
     assert _qemu_file_size(c, "n", 100, "/var/log/big.log") == 2048576
     # argv form: no shell, hostile paths stay inert.
-    assert c.post_kwargs["command"] == ["stat", "-c", "%s", "/var/log/big.log"]
+    assert c.post_kwargs["command"] == ["stat", "-c", "%s", "--", "/var/log/big.log"]
 
 
 def test_file_size_plain_output() -> None:

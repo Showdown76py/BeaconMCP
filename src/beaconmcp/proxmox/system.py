@@ -282,7 +282,7 @@ def _agent_read_bytes(
     count = _FILE_READ_MAX_BYTES + 1
     result = client.get(node, api, file=path, count=count, decode=0)
     legacy = False
-    if isinstance(result, dict) and "error" in result and any(
+    if isinstance(result, dict) and "400" in str(result.get("error", "")) and any(
         name in str(result["error"]) for name in ("decode", "count")
     ):
         # PVE before the `decode` parameter: content arrives decoded, one
@@ -293,13 +293,26 @@ def _agent_read_bytes(
     if isinstance(result, dict) and "error" in result:
         return {"status": "error", "error": result["error"]}
     if not isinstance(result, dict) or not isinstance(result.get("content"), str):
-        return {"status": "error", "error": f"Unexpected file-read response: {result!r}"[:300]}
+        return {"status": "error", "error": "Unexpected guest file-read response."}
+    declared = result.get("bytes-read")
+    if declared is not None and (type(declared) is not int or declared < 0):
+        return {"status": "error", "error": "Invalid guest file byte count."}
+    # pve may append a separately padded base64 chunk for the extra byte
+    if result.get("truncated") or (declared is not None and declared > _FILE_READ_MAX_BYTES):
+        return {
+            "status": "error",
+            "error": "Incomplete file or over the 1 MiB read limit. Use proxmox_download_file.",
+        }
     try:
         if legacy:
-            return result["content"].encode("latin-1")
-        return base64.b64decode(result["content"], validate=True)
-    except (ValueError, UnicodeEncodeError) as e:
-        return {"status": "error", "error": f"Failed to decode file content: {e}"}
+            data = result["content"].encode("latin-1")
+        else:
+            data = base64.b64decode(result["content"], validate=True)
+    except ValueError:
+        return {"status": "error", "error": "Failed to decode guest file content."}
+    if declared is not None and declared != len(data):
+        return {"status": "error", "error": "The file size differs from the guest's byte count."}
+    return data
 
 
 def _qemu_file_size(client: ProxmoxClient, node: str, vmid: int, path: str) -> int | None:
@@ -313,27 +326,26 @@ def _qemu_file_size(client: ProxmoxClient, node: str, vmid: int, path: str) -> i
     """
     start = client.post(
         node, f"nodes/{node}/qemu/{vmid}/agent/exec",
-        command=["stat", "-c", "%s", path],
+        command=["stat", "-c", "%s", "--", path],
     )
-    if not isinstance(start, dict) or start.get("pid") is None:
+    if not isinstance(start, dict) or type(start.get("pid")) is not int or start["pid"] <= 0:
         return None
     pid = start["pid"]
-    deadline = time.time() + 10
-    while time.time() < deadline:
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
         status = client.get(
             node, f"nodes/{node}/qemu/{vmid}/agent/exec-status", pid=pid,
         )
-        if not isinstance(status, dict):
+        if not isinstance(status, dict) or "error" in status or status.get("exited") not in (0, 1):
             return None
         if status.get("exited"):
-            if status.get("exitcode") != 0:
+            if status.get("exitcode") != 0 or "signal" in status:
                 return None
-            out = status.get("out-data", "")
-            if status.get("out-data-encoding") == "base64" and out:
-                out = base64.b64decode(out).decode("utf-8", errors="replace")
             try:
-                return int(str(out).strip())
-            except (ValueError, AttributeError):
+                out, clipped = _agent_stream(status, "out")
+                size = int(out.strip())
+                return size if not clipped and size >= 0 else None
+            except ValueError:
                 return None
         time.sleep(0.5)
     return None
@@ -655,10 +667,9 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
 
     @mcp.tool()
     async def proxmox_read_file(node: str, vmid: int, path: str, binary: bool = False) -> dict[str, Any]:
-        """Read a file from a VM or container.
-        
-        For VMs, this uses the QEMU Guest Agent safely (file must be < 1MB).
-        For containers, this requires SSH to be configured.
+        """Read up to 1 MiB from a VM using the QEMU Guest Agent.
+
+        For containers use proxmox_download_file or proxmox_download_link over SSH.
         """
         # Every Proxmox call below is a blocking proxmoxer request (5 s timeout,
         # retried). This tool is async, so server._metric_tool runs it on the
@@ -705,14 +716,13 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 return {"status": "error", "error": "Binary data detected. Pass binary=True to retrieve as base64."}
             return {"status": "success", "vmid": vmid, "node": node, "path": path, "content": content}
         
-        return {"status": "error", "error": "LXC file reading is currently unsupported via API. Please use ssh_run to cat the file."}
+        return {"status": "error", "error": "For LXC files, use proxmox_download_file or proxmox_download_link over SSH."}
 
     @mcp.tool()
     async def proxmox_write_file(node: str, vmid: int, path: str, content: str) -> dict[str, Any]:
-        """Write a file to a VM or container.
-        
-        For VMs, this uses the QEMU Guest Agent safely to avoid shell escaping issues.
-        For containers, this requires SSH to be configured.
+        """Write up to 45 KiB of UTF-8 text to a VM using the QEMU Guest Agent.
+
+        For containers use proxmox_upload_file or proxmox_upload_link over SSH.
         """
         # Blocking proxmoxer calls go through the executor (see proxmox_read_file).
         loop = asyncio.get_running_loop()
@@ -744,9 +754,11 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             )
             if isinstance(result, dict) and "error" in result:
                 return {"status": "error", "error": result["error"]}
+            if result is not None and result != {}:
+                return {"status": "error", "error": "Unexpected guest response. File write is unconfirmed."}
             return {"status": "success", "vmid": vmid, "node": node, "path": path, "action": "file_write"}
             
-        return {"status": "error", "error": "LXC file writing is currently unsupported via API. Please use ssh_exec_command to write the file."}
+        return {"status": "error", "error": "For LXC files, use proxmox_upload_file or proxmox_upload_link over SSH."}
 
     @mcp.tool()
     async def proxmox_upload_file(

@@ -119,3 +119,60 @@ async def test_read_refuses_more_than_the_limit(pve, monkeypatch: pytest.MonkeyP
     pve.files["/big"] = b"x" * (system._FILE_READ_MAX_BYTES + 10)
     res = await pve.tools["proxmox_read_file"](node=NODE, vmid=VM, path="/big")
     assert res["status"] == "error"
+
+
+@pytest.mark.parametrize("reply", [
+    {"content": "eA==", "bytes-read": 2},
+    {"content": "eA==", "bytes-read": True},
+    {"content": "eA==", "truncated": 1},
+    {"content": {"unexpected": "fixture-payload"}},
+])
+async def test_read_never_returns_an_incomplete_or_unexpected_payload(pve, monkeypatch, reply):
+    original = pve.get
+
+    def read(node, path, **params):
+        return reply if path.endswith("file-read") else original(node, path, **params)
+
+    monkeypatch.setattr(pve, "get", read)
+    result = await pve.tools["proxmox_read_file"](NODE, VM, "/sample")
+    assert result["status"] == "error"
+    assert "content" not in result and "fixture-payload" not in str(result)
+
+
+async def test_read_handles_separately_padded_api_chunks_at_the_cap(pve, monkeypatch):
+    size = system._FILE_READ_MAX_BYTES
+    content = base64.b64encode(b"x" * size).decode()
+    original = pve.get
+
+    def read(node, path, **params):
+        if path.endswith("file-read"):
+            return {"content": content + "eA==", "bytes-read": size + 1}
+        return original(node, path, **params)
+
+    monkeypatch.setattr(pve, "get", read)
+    result = await pve.tools["proxmox_read_file"](NODE, VM, "/sample")
+    assert result["status"] == "error" and "limit" in result["error"]
+
+
+@pytest.mark.parametrize("reply, status", [(None, "success"), ({}, "success"), ([], "error"), ({"errors": []}, "error")])
+async def test_write_only_accepts_the_documented_acknowledgement(pve, monkeypatch, reply, status):
+    monkeypatch.setattr(pve, "post", lambda *args, **kwargs: reply)
+    written = await pve.tools["proxmox_write_file"](NODE, VM, "/sample", "hello")
+    assert written["status"] == status
+
+
+@pytest.mark.parametrize("reply", [
+    {"error": "agent unavailable"},
+    {"exited": 1, "exitcode": 0, "out-data": "no?", "out-data-encoding": "base64"},
+    {"exited": 1, "exitcode": 0, "out-data": "-1"},
+    {"exited": 1, "exitcode": 0, "out-data": "123", "out-truncated": 1},
+])
+def test_failed_stat_is_an_immediate_best_effort_miss(monkeypatch, reply):
+    def no_wait(_):
+        pytest.fail("Do not wait for an invalid stat reply")
+
+    monkeypatch.setattr(system.time, "sleep", no_wait)
+    fake = FakePVE()
+    monkeypatch.setattr(fake, "post", lambda *args, **kwargs: {"pid": 7})
+    monkeypatch.setattr(fake, "get", lambda *args, **kwargs: reply)
+    assert system._qemu_file_size(fake, NODE, VM, "/fixture") is None
