@@ -610,8 +610,8 @@ async def test_upload_link_on_mount_without_hard_links(env, monkeypatch):
     import os
     import sys
 
-    if sys.platform != "linux":
-        pytest.skip("exercises Linux atomic rename")
+    if sys.platform not in ("linux", "darwin"):
+        pytest.skip("requires the Linux or macOS atomic no-replace API")
 
     def refuse_hard_link(*args):
         raise OSError(errno.EPERM, "hard links unsupported")

@@ -42,7 +42,7 @@ def test_publish_no_overwrite(tmp_path: Path):
     assert dest.read_bytes() == b"new"
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="exercises Linux atomic rename")
+@pytest.mark.skipif(sys.platform not in ("linux", "darwin"), reason="requires the Linux or macOS atomic no-replace API")
 def test_no_hard_links_preserves_atomic_no_replace(monkeypatch, tmp_path: Path):
     part = tmp_path / "part"
     part.write_bytes(b"complete contents")

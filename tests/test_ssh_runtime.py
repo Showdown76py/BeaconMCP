@@ -258,3 +258,41 @@ async def test_session_lost_before_dispatch_does_not_run(runtime, monkeypatch):
         assert (await run(exec_id=key))["status"] == "failed"
     finally:
         auth.current_bearer_token.reset(token)
+
+
+async def test_poll_and_listing_require_the_original_owner(runtime, monkeypatch):
+    from beaconmcp import auth
+
+    client, conn, run = runtime
+    owner = ["operator"]
+    monkeypatch.setattr(auth, "current_client_id", lambda: owner[0])
+    registry = {}
+    ssh_tools.register_ssh_tools(
+        SimpleNamespace(tool=lambda: lambda fn: registry.setdefault(fn.__name__, fn)),
+        client,
+    )
+    reply = await run("runtime", "diagnostic", wait=False)
+    await conn.started.wait()
+    key = reply["exec_id"]
+    assert (await run(exec_id=key))["status"] == "running"
+    assert registry["ssh_list_sessions"]()["total"] == 1
+    owner[0] = "observer"
+    assert registry["ssh_list_sessions"]()["total"] == 0
+    assert (await run(exec_id=key))["status"] == "error"
+    conn.release.set()
+    await asyncio.gather(*ssh._ssh_tasks)
+    assert (await run(exec_id=key))["status"] == "error"
+    owner[0] = "operator"
+    assert (await run(exec_id=key))["stdout"] == "synthetic-output"
+
+
+async def test_ssh_wait_returns_a_resumable_id_and_a_stable_end_time(runtime):
+    _, conn, run = runtime
+    pending = await run("runtime", "diagnostic", timeout=1)
+    assert pending["status"] == "running" and "exec_id" in pending
+    conn.release.set()
+    await asyncio.gather(*ssh._ssh_tasks)
+    finished = await run(exec_id=pending["exec_id"])
+    assert finished["status"] == "ok" and finished["duration_s"] >= 1
+    await asyncio.sleep(0.11)
+    assert await run(exec_id=pending["exec_id"]) == finished
