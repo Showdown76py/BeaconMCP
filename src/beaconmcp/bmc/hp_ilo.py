@@ -1,15 +1,13 @@
-"""HP iLO 4/5 backend.
-
-Connects to the iLO web interface with RIBCL (via the ``python-hpilo``
-library). If ``jump_host`` is set on the device, the call goes through
-an SSH port-forward opened on the referenced ``ssh.hosts[]`` entry;
-otherwise the iLO is contacted directly on port 443.
-"""
+"""HPE iLO 4/5 over HTTPS with an optional per-operation SSH tunnel."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import socket
 import ssl
+import threading
+from functools import wraps
 from typing import Any
 
 import asyncssh
@@ -17,186 +15,233 @@ import hpilo
 
 from ..config import BMCDevice, Config
 from ..ssh.client import _connect_to_host, host_key_policy
-from .base import BMCTunnelError
+from .base import BMCTunnelError, connection_error_code
+
+_OPERATION_TIMEOUT = 30
+_SOCKET_TIMEOUT = 10
 
 
-class _VerifiedTunnelContext:
-    """Verify the configured iLO identity, not the local tunnel address."""
+class _IloTLS:
+    def __init__(self, device: BMCDevice) -> None:
+        self._hostname = device.host
+        self._verify = device.verify_tls
+        self._cancelled = threading.Event()
+        self._socket: ssl.SSLSocket | None = None
 
-    def __init__(self, hostname: str) -> None:
-        self._hostname = hostname
-        self._context = ssl.create_default_context()
+    def wrap_socket(
+        self, sock: socket.socket, *, server_hostname: str
+    ) -> ssl.SSLSocket:
+        if self._cancelled.is_set():
+            sock.close()
+            raise TimeoutError
+        if self._verify:
+            context = ssl.create_default_context()
+        else:
+            context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
+        # the tunnel address is never the controller identity
+        wrapped = context.wrap_socket(sock, server_hostname=self._hostname)
+        self._socket = wrapped
+        if self._cancelled.is_set():
+            wrapped.close()
+            raise TimeoutError
+        return wrapped
 
-    def wrap_socket(self, sock: Any, *, server_hostname: str) -> ssl.SSLSocket:
-        return self._context.wrap_socket(sock, server_hostname=self._hostname)
+    def cancel(self) -> None:
+        # cancelling the coroutine alone leaves the hpilo thread running
+        self._cancelled.set()
+        if self._socket is not None:
+            with contextlib.suppress(OSError):
+                self._socket.shutdown(socket.SHUT_RDWR)
+
+    def close(self) -> None:
+        if self._socket is not None:
+            self._socket.close()
+
+
+def _failure(exc: Exception) -> dict[str, Any]:
+    code = connection_error_code(exc)
+    if code == "tls":
+        message = "iLO TLS verification or negotiation failed."
+    elif code == "timeout":
+        message = "The iLO request timed out."
+    elif isinstance(exc, hpilo.IloLoginFailed):
+        code, message = "authentication", "iLO rejected the login."
+    elif isinstance(exc, hpilo.IloPermissionError):
+        code, message = "permission", "iLO denied access to the requested operation."
+    elif isinstance(exc, (hpilo.IloCommunicationError, OSError)):
+        code, message = "unreachable", "Unable to contact iLO."
+    else:
+        code, message = "invalid_response", "iLO returned an unexpected response."
+    return {"error": message, "code": code}
+
+
+def _session(*, power: bool = False):
+    def decorate(method):
+        @wraps(method)
+        async def run(self: HPILOBackend, *args, **kwargs):
+            if power and self._lock.locked():
+                return {"error": "An iLO operation is in progress.", "code": "busy"}
+            try:
+                async with asyncio.timeout(_OPERATION_TIMEOUT), self._lock:
+                    try:
+                        return await method(self, *args, **kwargs)
+                    finally:
+                        await self._close_tunnel()
+            except BMCTunnelError:
+                raise
+            except Exception as exc:
+                result = _failure(exc)
+                if power:
+                    result["state"] = "unknown"
+                return result
+
+        return run
+
+    return decorate
 
 
 class HPILOBackend:
-    """HP iLO 4/5 backend with an optional SSH jump tunnel."""
-
-    type: str = "hp_ilo"
+    type = "hp_ilo"
 
     def __init__(self, device: BMCDevice, config: Config) -> None:
         self.id = device.id
+        self.verify_tls = device.verify_tls
         self._device = device
         self._config = config
-        # Per-instance so multiple HP iLO devices can coexist.
         self._tunnel: asyncssh.SSHClientConnection | None = None
-        self._tunnel_listener: Any = None
-        self._tunnel_local_port: int | None = None
-        self._power_lock = asyncio.Lock()
+        self._tunnel_listener: asyncssh.SSHListener | None = None
+        self._lock = asyncio.Lock()
+
+    async def _close_tunnel(self) -> None:
+        resources = [r for r in (self._tunnel_listener, self._tunnel) if r is not None]
+        self._tunnel_listener = self._tunnel = None
+        for resource in resources:
+            with contextlib.suppress(OSError, asyncssh.Error):
+                resource.close()
+        for resource in resources:
+            with contextlib.suppress(OSError, asyncssh.Error, TimeoutError):
+                async with asyncio.timeout(2):
+                    await resource.wait_closed()
 
     async def _resolve_endpoint(self) -> tuple[str, int]:
-        """Return the (host, port) python-hpilo should talk to.
-
-        If the device has no ``jump_host``, returns the BMC's own address.
-        If it does, opens (and caches) an SSH port-forward through the
-        named ``ssh.hosts[]`` entry and returns the local forward endpoint.
-        """
         jump_host = self._device.jump_host
         if not jump_host:
             return self._device.host, 443
-
-        if (
-            self._tunnel is not None
-            and not self._tunnel.is_closed()
-            and self._tunnel_local_port is not None
-        ):
-            return "127.0.0.1", self._tunnel_local_port
-
-        if self._tunnel_listener is not None:
-            self._tunnel_listener.close()
-        if self._tunnel is not None:
-            self._tunnel.close()
-
         jump_spec = self._config.get_ssh_host(jump_host)
         if jump_spec is None:
-            raise BMCTunnelError(
-                f"BMC device {self.id!r} references jump_host={jump_host!r}, "
-                "but that name is not declared under ssh.hosts[] in "
-                "beaconmcp.yaml. Add an ssh.hosts entry (name, host, user, "
-                "password or key_file) so the tunnel can be opened."
-            )
-
+            raise BMCTunnelError("The iLO jump host is missing from ssh.hosts.")
         try:
-            self._tunnel = await _connect_to_host(
-                jump_spec, host_key_policy(self._config, jump_spec),
-            )
-            # Bind to loopback only: "" would expose the iLO HTTPS on every
-            # interface of this host.
-            self._tunnel_listener = await self._tunnel.forward_local_port(
-                "127.0.0.1", 0, self._device.host, 443
-            )
-            local_port = int(self._tunnel_listener.get_port())
-            self._tunnel_local_port = local_port
-            return "127.0.0.1", local_port
+            if self._tunnel is None:
+                self._tunnel = await _connect_to_host(
+                    jump_spec, host_key_policy(self._config, jump_spec)
+                )
+                self._tunnel_listener = await self._tunnel.forward_local_port(
+                    "127.0.0.1", 0, self._device.host, 443
+                )
+            if self._tunnel.is_closed() or self._tunnel_listener is None:
+                raise ConnectionError
+            port = self._tunnel_listener.get_port()
+            if not 1 <= port <= 65535:
+                raise ConnectionError
+            return "127.0.0.1", port
         except Exception as exc:
-            self._tunnel = None
-            self._tunnel_listener = None
-            self._tunnel_local_port = None
             raise BMCTunnelError(
-                f"Failed to open SSH tunnel to BMC {self.id!r} via "
-                f"jump_host {jump_host!r} ({jump_spec.host}): {exc}. "
-                "Verify the jump host is reachable."
+                "The iLO SSH tunnel failed. Check SSH connectivity, host keys and forwarding."
             ) from exc
 
     async def _call(self, method: str, **kwargs: Any) -> Any:
         host, port = await self._resolve_endpoint()
+        tls = _IloTLS(self._device)
 
-        def _sync_call() -> Any:
-            # IMPORTANT: python-hpilo treats the literal string "localhost" as
-            # a signal to shell out to the local `hponcfg` utility (ILO_LOCAL
-            # mode) and ignores host/port/credentials. Use the loopback IP
-            # string so RIBCL is sent over our tunnel instead.
+        def invoke():
+            # auto detection launches hponcfg for localhost
             ilo = hpilo.Ilo(
                 host,
                 port=port,
+                protocol=hpilo.ILO_HTTP,
+                timeout=_SOCKET_TIMEOUT,
                 login=self._device.user,
                 password=self._device.password,
-                ssl_context=(
-                    _VerifiedTunnelContext(self._device.host)
-                    if self._device.verify_tls and self._device.jump_host
-                    else ssl.create_default_context() if self._device.verify_tls else None
-                ),
+                ssl_context=tls,
+                delayed=method == "identity",
             )
-            return getattr(ilo, method)(**kwargs)
+            try:
+                if method == "identity":
+                    ilo.get_product_name()
+                    ilo.get_server_name()
+                    ilo.get_fw_version()
+                    return ilo.call_delayed()
+                return getattr(ilo, method)(**kwargs)
+            finally:
+                tls.close()
 
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(None, _sync_call)
+        try:
+            return await asyncio.to_thread(invoke)
+        except asyncio.CancelledError:
+            tls.cancel()
+            raise
 
+    @_session()
     async def server_info(self) -> dict[str, Any]:
-        try:
-            product = await self._call("get_product_name")
-            serial = await self._call("get_server_name")
-            fw = await self._call("get_fw_version")
-            return {"product_name": product, "server_name": serial, "firmware": fw}
-        except BMCTunnelError:
-            raise
-        except Exception as exc:
-            return {"error": f"server_info via iLO failed: {exc}"}
+        product, name, firmware = await self._call("identity")
+        if not isinstance(firmware, dict):
+            raise ValueError
+        return {"product_name": product, "server_name": name, "firmware": firmware}
 
+    @_session()
     async def health(self) -> dict[str, Any]:
-        try:
-            return await self._call("get_embedded_health")
-        except BMCTunnelError:
-            raise
-        except Exception as exc:
-            return {"error": f"health via iLO failed: {exc}"}
+        result = await self._call("get_embedded_health")
+        if not isinstance(result, dict) or not result or "error" in result:
+            raise ValueError
+        return result
 
+    @_session()
     async def power_status(self) -> dict[str, Any]:
-        try:
-            status = await self._call("get_host_power_status")
-            return {"power_status": status}
-        except BMCTunnelError:
-            raise
-        except Exception as exc:
-            return {"error": f"power_status via iLO failed: {exc}"}
+        status = str(await self._call("get_host_power_status")).strip().upper()
+        if status not in ("ON", "OFF"):
+            raise ValueError
+        return {"power_status": status}
 
+    @_session(power=True)
     async def power_on(self) -> dict[str, Any]:
-        try:
-            async with self._power_lock:
-                await self._call("set_host_power", host_power=True)
-                return {"action": "power_on", "result": "success"}
-        except BMCTunnelError:
-            raise
-        except Exception as exc:
-            return {"error": f"power_on via iLO failed: {exc}"}
+        await self._call("set_host_power", host_power=True)
+        return {"action": "power_on", "result": "success", "state": "requested"}
 
+    @_session(power=True)
     async def power_off(self, force: bool = False) -> dict[str, Any]:
-        try:
-            async with self._power_lock:
-                state = str(await self._call("get_host_power_status")).strip().upper()
-                if state == "OFF":
-                    return {"action": "power_off", "force": force, "result": "already_off"}
-                if state != "ON":
-                    return {"error": "Cannot establish current iLO power state; no action taken."}
-                if force:
-                    await self._call("set_host_power", host_power=False)
-                else:
-                    await self._call("press_pwr_btn")
-                return {"action": "power_off", "force": force, "result": "requested"}
-        except BMCTunnelError:
-            raise
-        except Exception as exc:
-            return {"error": f"power_off via iLO failed: {exc}"}
+        state = str(await self._call("get_host_power_status")).strip().upper()
+        if state == "OFF":
+            return {"action": "power_off", "force": force, "result": "already_off"}
+        if state != "ON":
+            return {
+                "error": "Cannot establish current iLO power state. No action taken.",
+                "code": "invalid_response",
+            }
+        if force:
+            await self._call("set_host_power", host_power=False)
+        else:
+            await self._call("press_pwr_btn")
+        return {
+            "action": "power_off",
+            "force": force,
+            "result": "requested",
+            "state": "requested",
+        }
 
+    @_session(power=True)
     async def power_reset(self) -> dict[str, Any]:
-        try:
-            async with self._power_lock:
-                await self._call("reset_server")
-                return {"action": "power_reset", "result": "success"}
-        except BMCTunnelError:
-            raise
-        except Exception as exc:
-            return {"error": f"power_reset via iLO failed: {exc}"}
+        await self._call("reset_server")
+        return {"action": "power_reset", "result": "success", "state": "requested"}
 
+    @_session()
     async def event_log(self, limit: int = 50) -> dict[str, Any]:
-        try:
-            log = await self._call("get_ilo_event_log")
-            if isinstance(log, list):
-                log = log[:limit]
-            return {"events": log, "total": len(log) if isinstance(log, list) else 0}
-        except BMCTunnelError:
-            raise
-        except Exception as exc:
-            return {"error": f"event_log via iLO failed: {exc}"}
+        events = await self._call("get_ilo_event_log")
+        # hpilo represents an empty EVENT_LOG element as an empty mapping
+        if events == {}:
+            events = []
+        if not isinstance(events, list):
+            raise ValueError
+        events = events[: max(1, min(200, limit))]
+        return {"events": events, "total": len(events)}

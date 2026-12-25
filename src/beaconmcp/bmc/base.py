@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ssl
 from typing import Any, Protocol, runtime_checkable
 
 
@@ -34,6 +35,20 @@ class BMCNotConfiguredError(Exception):
 
 class BMCTunnelError(Exception):
     """Raised when the SSH jump tunnel to a BMC cannot be established."""
+
+
+def connection_error_code(exc: Exception) -> str | None:
+    # httpx and hpilo wrap TLS errors in generic connection exceptions
+    error: BaseException | None = exc
+    for _ in range(8):
+        if error is None:
+            break
+        if isinstance(error, ssl.SSLError):
+            return "tls"
+        if isinstance(error, TimeoutError):
+            return "timeout"
+        error = error.__cause__ or error.__context__
+    return None
 
 
 class _StubBackend:
