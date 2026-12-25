@@ -47,6 +47,14 @@ class PVENode:
     token_secret: str
 
 
+def is_redfish_id(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value not in (".", "..")
+        and re.fullmatch(r"[a-zA-Z0-9._~:@!$&'()*+,=-]+", value) is not None
+    )
+
+
 @dataclass
 class BMCDevice:
     id: str
@@ -54,8 +62,25 @@ class BMCDevice:
     host: str
     user: str
     password: str
-    jump_host: str | None = None  # Proxmox node name, or None for direct access
-    verify_tls: bool = False  # Enable/disable strict TLS validation for HTTPS APIs
+    jump_host: str | None = None
+    verify_tls: bool = False
+    system_id: str | None = None
+
+    def __post_init__(self) -> None:
+        key = f"bmc.devices[{self.id}]"
+        if self.jump_host is not None:
+            if self.type != "hp_ilo":
+                raise ConfigError(f"{key}.jump_host is only supported by hp_ilo.")
+            if not isinstance(self.jump_host, str) or not self.jump_host.strip():
+                raise ConfigError(f"{key}.jump_host must name an SSH host.")
+        if self.system_id is not None:
+            if self.type not in ("redfish", "idrac", "supermicro"):
+                raise ConfigError(f"{key}.system_id requires a Redfish device.")
+            if not is_redfish_id(self.system_id):
+                raise ConfigError(
+                    f"{key}.system_id must be a single Redfish identifier. "
+                    "Quote numeric IDs to preserve leading zeros."
+                )
 
 
 @dataclass
@@ -512,6 +537,7 @@ class Config:
                     user=_required(d, "user", f"bmc.devices[{device_id}]"),
                     password=_required(d, "password", f"bmc.devices[{device_id}]"),
                     jump_host=d.get("jump_host"),
+                    system_id=d.get("system_id"),
                     # Was declared on the dataclass but never read from the
                     # YAML, so `verify_tls: true` silently did nothing and
                     # every Redfish call went out with certificate
@@ -951,6 +977,7 @@ class Config:
                         "user": d.user,
                         "password": mask(d.password),
                         "jump_host": d.jump_host,
+                        "system_id": d.system_id,
                         "verify_tls": d.verify_tls,
                     }
                     for d in self.bmc_devices
