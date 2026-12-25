@@ -176,6 +176,8 @@ def test_docker_instructions_do_not_mention_pip():
     )
     steps = updates.manual_instructions(install)
     assert any("docker" in s for s in steps)
+    assert "docker compose build --pull beaconmcp" in steps
+    assert steps[-1] == "docker compose up -d beaconmcp"
     assert not any("pip install" in s for s in steps)
 
 
@@ -840,7 +842,8 @@ def test_release_channel_follows_the_newest_version_tag(checkout, upstream, stub
     assert info.release_tag == "v1.10.0"
     assert info.behind == 2
     assert info.can_self_update is True
-    assert "git merge --ff-only v1.10.0" in info.instructions
+    assert f"git merge --ff-only {tagged}" in info.instructions
+    assert all("git merge --ff-only v1.10.0" not in line for line in info.instructions)
 
     result = updates.apply_update(install=_install(checkout), settings=RELEASE)
     assert result.ok is True
@@ -969,6 +972,8 @@ def test_require_signed_accepts_a_trusted_signed_release(
     _tag(upstream, "v1.0.0", signed=True)
     info = updates.check_for_update(install=_install(checkout), settings=SIGNED_RELEASE)
     assert info.signature_ok is True and info.can_self_update is True
+    assert any("verify-tag" in step and f"&& git merge --ff-only {_head(upstream)}" in step
+               for step in info.instructions)
     result = updates.apply_update(install=_install(checkout), settings=SIGNED_RELEASE)
     assert result.ok is True
     assert any(s.name == "verify-signature" and s.ok for s in result.steps)
@@ -1863,3 +1868,97 @@ def test_update_check_started_before_invalidation_cannot_repopulate_the_cache(mo
     updates.invalidate_cache()
     assert updates.check_for_update().available
     assert updates.cached_update() is None
+
+
+def test_branch_tracks_the_current_remote_default(checkout, upstream, stub_side_effects):
+    _run("git", "switch", "-c", "stable", cwd=upstream)
+    _advance(upstream, "new default")
+    info = updates.check_for_update(install=_install(checkout))
+    assert info.branch == "stable"
+    assert info.latest_sha == _head(upstream) and info.available
+    assert f"git merge --ff-only {info.latest_sha}" in info.instructions
+    result = updates.apply_update(install=_install(checkout), expected_sha=info.latest_sha)
+    assert result.ok and _head(checkout) == info.latest_sha
+
+
+def test_branch_does_not_depend_on_the_clone_refspec(checkout, upstream):
+    _run("git", "config", "remote.origin.fetch", "+refs/heads/other:refs/remotes/origin/other", cwd=checkout)
+    _advance(upstream, "same default")
+    info = updates.check_for_update(install=_install(checkout))
+    assert info.latest_sha == _head(upstream) and info.behind == 1
+
+
+def test_branch_requires_a_confirmed_default(checkout, upstream):
+    _run("git", "symbolic-ref", "HEAD", "refs/heads/future", cwd=upstream)
+    info = updates.check_for_update(install=_install(checkout))
+    assert info.error and not info.latest_sha
+
+
+def test_release_verifies_the_tag_object_seen_at_resolution(checkout, upstream, monkeypatch):
+    _advance(upstream, "first release")
+    _tag(upstream, "v1.2.0")
+    expected = subprocess.check_output(
+        ["git", "rev-parse", "refs/tags/v1.2.0"], cwd=upstream, text=True,
+    ).strip()
+    target, error = updates._resolve_target(checkout, "release")
+    assert not error
+    calls = []
+
+    def spy(root, *args, **kwargs):
+        calls.append(args)
+        return 0, "v1.2.0", ""
+
+    monkeypatch.setattr(updates, "_git", spy)
+    assert updates._verify_signature(checkout, target)[0]
+    assert [args[-1] for args in calls if "verify-tag" in args] == [expected]
+
+
+def test_untrusted_revisions_are_not_used_for_drift_or_manual_updates(checkout, upstream, monkeypatch):
+    _advance(upstream, "unsigned update")
+    _tag(upstream, "v1.2.0")
+    monkeypatch.setattr(updates, "config_drift", lambda *args: pytest.fail("unverified config"))
+    info = updates.check_for_update(install=_install(checkout), settings=SIGNED_RELEASE)
+    assert info.available and not info.can_self_update and info.signature_ok is False
+    assert info.commits == [] and info.instructions == []
+
+
+def test_signature_policy_checks_an_already_current_revision(checkout, stub_side_effects):
+    policy = UpdatesConfig(require_signed=True)
+    info = updates.check_for_update(install=_install(checkout), settings=policy)
+    assert not info.available and info.signature_ok is False
+    result = updates.apply_update(install=_install(checkout), settings=policy)
+    assert not result.ok and result.steps[-1].name == "verify-signature"
+    assert not stub_side_effects[0]
+
+
+def test_fetch_errors_do_not_echo_the_remote(checkout, upstream, monkeypatch):
+    real = updates._git
+
+    def fake_git(root, *args, **kwargs):
+        if args[0] in ("fetch", "ls-remote"):
+            return 1, "", "error contacting https://user:fixture-secret@repo.example"
+        return real(root, *args, **kwargs)
+
+    monkeypatch.setattr(updates, "_git", fake_git)
+    info = updates.check_for_update(install=_install(checkout))
+    assert info.error and "fixture-secret" not in repr(info.to_json())
+    result = updates.apply_update(install=_install(checkout), settings=RELEASE)
+    assert not result.ok and "fixture-secret" not in repr(result.to_json())
+
+
+def test_branch_move_between_advertisement_and_fetch_requires_a_fresh_check(checkout, upstream, monkeypatch):
+    old_git = updates._git
+    moved = False
+
+    def fake_git(root, *args, **kwargs):
+        nonlocal moved
+        if args[0] == "fetch" and not moved:
+            _advance(upstream, "remote moved")
+            moved = True
+        return old_git(root, *args, **kwargs)
+
+    monkeypatch.setattr(updates, "_git", fake_git)
+    info = updates.check_for_update(install=_install(checkout))
+    assert moved and info.error and not info.latest_sha and not info.can_self_update
+    again = updates.check_for_update(install=_install(checkout))
+    assert again.latest_sha == _head(upstream) and again.can_self_update

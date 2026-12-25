@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -247,30 +248,22 @@ def _git(root: Path, *args: str, timeout: int = _GIT_TIMEOUT) -> tuple[int, str,
             cwd=str(root),
             capture_output=True,
             text=True,
+            errors="replace",
             timeout=timeout,
             # Never let git try to prompt for credentials: on a private
             # remote it would hang until the timeout instead of failing.
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": ""},
+            env={
+                **os.environ,
+                "GIT_TERMINAL_PROMPT": "0",
+                "GIT_ASKPASS": "",
+                "GIT_NO_REPLACE_OBJECTS": "1",
+            },
         )
         return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
     except subprocess.TimeoutExpired:
         return 124, "", f"git {' '.join(args)} timed out"
     except OSError as exc:
         return 1, "", str(exc)
-
-
-def _default_branch(root: Path) -> str:
-    """Remote default branch name, falling back to ``main``."""
-    code, out, _ = _git(root, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")
-    if code == 0 and out.startswith("origin/"):
-        return out.split("/", 1)[1]
-    # Not every clone has origin/HEAD set (shallow clones, older git).
-    code, out, _ = _git(root, "remote", "show", "origin")
-    if code == 0:
-        match = re.search(r"HEAD branch:\s*(\S+)", out)
-        if match:
-            return match.group(1)
-    return "main"
 
 
 def working_tree_dirty(root: Path) -> bool:
@@ -465,37 +458,44 @@ class UpdateInfo:
         }
 
 
-def manual_instructions(install: Installation, release_tag: str | None = None) -> list[str]:
+def manual_instructions(
+    install: Installation, release_tag: str | None = None, *,
+    target: _Target | None = None, require_signed: bool = False, config_path: Path | None = None,
+) -> list[str]:
     """Shell commands that update *this* install, in order.
 
     ``release_tag`` switches the git steps to "fast-forward to that tag".
     """
+    if require_signed and target is None:
+        return []
     if install.kind == "git" and install.root:
-        root = install.root
-        pip = (
-            str(install.venv / "bin" / "pip")
-            if install.venv and (install.venv / "bin" / "pip").exists()
-            else f"{install.python} -m pip"
-        )
-        if release_tag:
-            git_steps = ["git fetch --tags origin", f"git merge --ff-only {release_tag}"]
+        pip = shlex.join(_pip_command(install))
+        if target:
+            git_steps = [f"git merge --ff-only {target.sha}"]
+            if require_signed:
+                verification = _verification_command(target)
+                git_steps[0] = shlex.join(["git", *verification]) + " && " + git_steps[0]
+        elif release_tag:
+            git_steps = ["git fetch --tags origin", f"git merge --ff-only {shlex.quote(release_tag)}"]
         else:
             git_steps = ["git pull --ff-only"]
         steps = [
-            f"cd {root}", *git_steps,
+            f"cd {shlex.quote(str(install.root))}", *git_steps,
+            f'PIP_CONSTRAINT="$PWD/{CONSTRAINTS_FILE}" PIP_BUILD_CONSTRAINT="$PWD/{CONSTRAINTS_FILE}" '
             f"{pip} install -e . -c {CONSTRAINTS_FILE}",
+            shlex.join(_startup_check_command(install, config_path)),
         ]
         if install.service:
             steps.append(f"systemctl restart {install.service}")
         return steps
     if install.kind == "docker":
         return [
-            "docker compose pull",
-            "docker compose up -d",
-            "# (or: docker pull <your-image> && docker compose up -d)",
+            "git pull --ff-only",
+            "docker compose build --pull beaconmcp",
+            "docker compose up -d beaconmcp",
         ]
     if install.kind == "pip":
-        pip = f"{install.python} -m pip"
+        pip = f"{shlex.quote(install.python)} -m pip"
         steps = [f"{pip} install --upgrade 'beaconmcp @ git+{_REPO_URL}.git'"]
         if install.service:
             steps.append(f"systemctl restart {install.service}")
@@ -633,6 +633,7 @@ class _Target:
     name: str
     #: Full commit sha.
     sha: str
+    tag_object: str | None = None
 
 
 def _resolve_target(root: Path, channel: str) -> tuple[_Target | None, str | None]:
@@ -642,44 +643,59 @@ def _resolve_target(root: Path, channel: str) -> tuple[_Target | None, str | Non
         # `fetch --tags` exits 1 for good once upstream re-points a tag the
         # checkout already has, and never forgets a deleted one. Forcing is
         # safe, the ff-only merge and the signature check still gate the move.
-        code, _, err = _git(
-            root, "fetch", "--quiet", "--no-tags", "--prune", "--force", "origin",
+        code, _, _ = _git(
+            root, "fetch", "--quiet", "--no-tags", "--prune", "--refmap=", "--no-write-fetch-head", "origin",
             f"+refs/tags/v*:{_TAG_NAMESPACE}v*",
         )
         if code != 0:
-            return None, f"could not reach the remote ({err or 'git fetch failed'})"
-        code, out, err = _git(
-            root, "for-each-ref", "--sort=-v:refname", "--format=%(refname:strip=3)",
+            return None, "could not reach the remote (git fetch failed)"
+        code, out, _ = _git(
+            root, "for-each-ref", "--sort=-v:refname", "--format=%(refname:strip=3)%09%(objectname)",
             _TAG_NAMESPACE,
         )
         if code != 0:
-            return None, f"could not list release tags ({err or 'git failed'})"
-        tags = [t for t in out.splitlines() if _RELEASE_TAG.match(t.strip())]
-        if not tags:
-            return None, (
-                "no release tag (vX.Y.Z) has been published yet; set "
-                "features.updates.channel to 'branch' to follow the default branch"
-            )
-        tag = tags[0].strip()
-        code, sha, err = _git(root, "rev-parse", f"{_TAG_NAMESPACE}{tag}^{{commit}}")
-        if code != 0:
-            return None, f"could not resolve {tag} ({err or 'git failed'})"
-        return _Target("release", tag, sha), None
+            return None, "could not list release tags"
+        for line in out.splitlines():
+            tag, _, obj = line.partition("\t")
+            if not _RELEASE_TAG.fullmatch(tag):
+                continue
+            if not valid_revision(obj):
+                return None, f"could not identify the object for {tag}"
+            code, sha, _ = _git(root, "rev-parse", "--verify", f"{obj}^{{commit}}")
+            if code != 0 or not valid_revision(sha):
+                return None, f"could not resolve {tag}"
+            return _Target("release", tag, sha, obj), None
+        return None, "no release tag (vX.Y.Z) is available on the configured remote"
 
-    branch = _default_branch(root)
-    code, _, err = _git(root, "fetch", "--quiet", "origin", branch)
+    # origin/HEAD and origin/<branch> can both be stale in a local clone
+    code, refs, _ = _git(root, "ls-remote", "--symref", "origin", "HEAD")
+    name = re.search(r"^ref: refs/heads/(\S+)\tHEAD$", refs, re.MULTILINE)
+    tip = re.search(r"^([0-9a-f]+)\tHEAD$", refs, re.MULTILINE)
+    if code or not name or not tip or not valid_revision(tip[1]):
+        return None, "could not identify the remote default branch"
+    branch = name[1]
+    ref = "refs/beaconmcp/heads/default"
+    code, _, _ = _git(
+        root, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--refmap=",
+        "origin", f"+refs/heads/{branch}:{ref}",
+    )
     if code != 0:
-        return None, f"could not reach the remote ({err or 'git fetch failed'})"
-    remote_ref = f"origin/{branch}"
-    code, sha, err = _git(root, "rev-parse", remote_ref)
-    if code != 0:
-        return None, f"could not read {remote_ref} ({err or 'git failed'})"
-    return _Target("branch", remote_ref, sha), None
+        return None, "could not reach the remote (git fetch failed)"
+    code, sha, _ = _git(root, "rev-parse", "--verify", f"{ref}^{{commit}}")
+    if code != 0 or sha != tip[1]:
+        return None, "the remote default branch changed during fetch, check again"
+    return _Target("branch", f"origin/{branch}", sha), None
 
 
 # git exits 0 for any cryptographically valid signature, even from a key
 # with "unknown" trust. Require the key to be trusted at least "fully".
 _TRUST_ARGS = ("-c", "gpg.minTrustLevel=fully")
+
+
+def _verification_command(target: _Target) -> tuple[str, ...]:
+    if target.kind == "release":
+        return (*_TRUST_ARGS, "verify-tag", "--format=%(tag)", target.tag_object or target.sha)
+    return (*_TRUST_ARGS, "verify-commit", target.sha)
 
 
 def _verify_signature(root: Path, target: _Target) -> tuple[bool, str]:
@@ -689,21 +705,13 @@ def _verify_signature(root: Path, target: _Target) -> tuple[bool, str]:
     the branch channel the tip commit itself must be signed
     (``git verify-commit``; GitHub signs the merges it makes).
     """
-    if target.kind == "release":
-        ref = f"{_TAG_NAMESPACE}{target.name}"
-        # verify-tag checks the signature, not that the signed object is
-        # this tag: a signed v2.1.0-rc1 republished as v2.1.0 would pass.
-        _, own_name, _ = _git(root, "for-each-ref", "--format=%(tag)", ref)
-        if own_name != target.name:
-            return False, (
-                f"the signed tag object is named {own_name or 'nothing'!r}, "
-                f"not {target.name!r}"
-            )
-        code, out, err = _git(root, *_TRUST_ARGS, "verify-tag", ref)
-    else:
-        code, out, err = _git(root, *_TRUST_ARGS, "verify-commit", target.sha)
-    detail = (err or out or "").strip()
-    return code == 0, detail
+    code, out, _ = _git(root, *_verification_command(target))
+    if code:
+        return False, "signature missing, invalid or untrusted"
+    if target.kind == "release" and out != target.name:
+        # a valid signature may belong to a differently named prerelease
+        return False, f"the signed tag object is named {out[:120]!r}, expected {target.name!r}"
+    return True, "trusted signature verified"
 
 
 def _ahead_behind(root: Path, sha: str) -> tuple[int, int] | None:
@@ -764,7 +772,11 @@ def _check_uncached(
         checked_at=time.time(),
         version=current_version(),
         install_kind=install.kind,
-        instructions=manual_instructions(install),
+        instructions=(
+            manual_instructions(install)
+            if install.kind != "git" and settings.channel == "branch" and not settings.require_signed
+            else []
+        ),
         channel=settings.channel,
         require_signed=settings.require_signed,
     )
@@ -784,9 +796,6 @@ def _check_uncached(
         info.error = f"could not read the local revision ({err or 'git failed'})"
         return info
     info.current_ref = head
-    if settings.channel == "branch":
-        info.branch = _default_branch(root)
-
     target, error = _resolve_target(root, settings.channel)
     if target is None:
         info.error = error
@@ -796,7 +805,8 @@ def _check_uncached(
     info.latest_sha = target.sha
     if target.kind == "release":
         info.release_tag = target.name
-        info.instructions = manual_instructions(install, release_tag=target.name)
+    else:
+        info.branch = target.name.removeprefix("origin/")
 
     counts = _ahead_behind(root, target.sha)
     if counts is None:
@@ -807,9 +817,22 @@ def _check_uncached(
     info.behind = behind
     info.available = behind > 0
 
+    if settings.require_signed:
+        ok, detail = _verify_signature(root, target)
+        info.signature_ok = ok
+        if not ok:
+            info.blockers.append(
+                f"{target.name} is not signed by a key this host trusts "
+                f"(features.updates.require_signed): {detail}"
+            )
+            return info
+
     if not info.available:
         return info
 
+    info.instructions = manual_instructions(
+        install, target=target, require_signed=settings.require_signed, config_path=config_path,
+    )
     code, log, _ = _git(
         root, "log", "--no-merges", "--max-count=20",
         "--pretty=format:%h\x1f%s\x1f%aI", f"HEAD..{target.sha}",
@@ -834,14 +857,6 @@ def _check_uncached(
             f"this checkout has {ahead} commit(s) that {target.name} does not, "
             "so it cannot be fast-forwarded"
         )
-    if settings.require_signed:
-        ok, detail = _verify_signature(root, target)
-        info.signature_ok = ok
-        if not ok:
-            info.blockers.append(
-                f"{target.name} is not signed by a key this host trusts "
-                f"(features.updates.require_signed): {_tail(detail, 300) or 'no signature'}"
-            )
     info.can_self_update = not info.blockers
     return info
 
@@ -1298,7 +1313,6 @@ def _apply_update_locked(
         result.steps.append(UpdateStep("compare-preview", False, result.message))
         return result
 
-
     counts = _ahead_behind(root, target.sha)
     if counts is None:
         result.message = (
@@ -1307,13 +1321,6 @@ def _apply_update_locked(
         )
         result.steps.append(UpdateStep("compare", False, result.message))
         return result
-    _, behind = counts
-    if behind == 0:
-        result.ok = True
-        result.to_ref = result.from_ref
-        result.message = "Already up to date; nothing to do."
-        return result
-
     if settings.require_signed:
         ok, detail = _verify_signature(root, target)
         result.steps.append(UpdateStep("verify-signature", ok, _tail(detail, 600)))
@@ -1323,6 +1330,12 @@ def _apply_update_locked(
                 "host trusts (features.updates.require_signed). Nothing was changed."
             )
             return result
+    _, behind = counts
+    if behind == 0:
+        result.ok = True
+        result.to_ref = result.from_ref
+        result.message = "Already up to date; nothing to do."
+        return result
 
     # Fast-forward to the exact commit that was resolved (and verified),
     # not whatever the remote points at by now.
