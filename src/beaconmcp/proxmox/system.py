@@ -81,6 +81,7 @@ _EXEC_STREAM_LIMIT = 256 * 1024
 
 #: Ceiling for one guest-to-staging pull (the copy out of a CT alone may take 600 s).
 _PULL_TIMEOUT = 1800.0
+_PUSH_TIMEOUT = 1800.0
 
 
 def _prune_exec_sessions() -> None:
@@ -502,15 +503,6 @@ def _fetch_transport() -> httpx.AsyncBaseTransport:
     return transport
 
 
-async def _remove_quietly(ssh_client: Any, host: str, path: str) -> None:
-    """Best-effort cleanup that also runs when the caller is being cancelled
-    (a restart cancels in-flight requests after a few seconds)."""
-    try:
-        await asyncio.shield(ssh_client.sftp_remove(host, path))
-    except (Exception, asyncio.CancelledError):
-        pass
-
-
 def _checksum_from(sum_res: dict[str, Any]) -> tuple[str | None, str | None]:
     code = sum_res.get("exit_code")
     if code == 127:
@@ -534,126 +526,105 @@ async def _push_staged(
     local_path: Path,
     dest: str,
     verify_checksum: bool = True,
+    *,
+    expected_type: str | None = None,
+    expected: os.stat_result | None = None,
 ) -> dict[str, Any]:
-    """Push a file from the staging dir into a VM/CT (see proxmox_upload_file)."""
-    if not ssh_client:
+    try:
+        async with asyncio.timeout(_PUSH_TIMEOUT):
+            return await _send_staged(
+                client, ssh_client, node, vmid, local_path, dest, verify_checksum, expected_type, expected,
+            )
+    except TimeoutError:
         return {
-            "status": "error",
-            "error": "Large-file transfer requires SSH. Add an ssh.hosts[] entry for the Proxmox node (or the VM).",
+            "status": "error", "timeout": True,
+            "error": "Upload timed out. Remote completion is unconfirmed.",
         }
-    if not isinstance(dest, str) or not dest.startswith("/"):
-        return {"status": "error", "error": "`dest` must be an absolute path inside the guest."}
-    size_bytes = local_path.stat().st_size
+    except OSError:
+        return {"status": "error", "error": "Unable to read the original staged file."}
 
-    loop = asyncio.get_running_loop()
+
+async def _send_staged(
+    client: ProxmoxClient, ssh_client: Any, node: str, vmid: int,
+    local_path: Path, dest: str, verify_checksum: bool,
+    expected_type: str | None, expected: os.stat_result | None,
+) -> dict[str, Any]:
+    if not ssh_client:
+        return {"status": "error", "error": "Large-file transfer requires SSH."}
+    if not isinstance(dest, str) or not dest.startswith("/") or "\x00" in dest:
+        return {"status": "error", "error": "`dest` must be an absolute path inside the guest."}
+    owner = session_owner()
+    info = local_path.lstat()
+    if not stat.S_ISREG(info.st_mode) or (expected is not None and (
+        not os.path.samestat(info, expected) or info.st_size != expected.st_size
+        or info.st_mtime_ns != expected.st_mtime_ns
+    )):
+        return {"status": "error", "error": "Staged file changed before upload."}
+    if info.st_size > client._config.server.transfers_max_mb * 1024 * 1024:
+        return {"status": "error", "error": "The staged file exceeds transfers_max_mb."}
     vm_type, err = await _running_guest(client, node, vmid)
     if err is not None:
         return err
+    if expected_type and expected_type != vm_type:
+        return {"status": "error", "error": "The target guest type has changed.", "guest_status": "changed"}
 
+    container = vm_type == "lxc"
+    host = node if container else str(vmid)
     started = time.monotonic()
-    local_sha = await loop.run_in_executor(None, _sha256_file, local_path, local_path.lstat()) if verify_checksum else None
-
-    if vm_type == "lxc":
-        node_tmp = f"/tmp/beaconmcp-upload-{uuid.uuid4().hex[:12]}"
+    if not container:
         try:
-            try:
-                await ssh_client.sftp_put(node, str(local_path), node_tmp)
-            except Exception as e:
-                return {"status": "error", "error": f"SFTP to node {node!r} failed: {e}"}
-            push_res = await ssh_client.exec_command(
-                node,
-                f"pct push {vmid} {shlex.quote(node_tmp)} {shlex.quote(dest)}",
-                timeout=600,
-            )
-        finally:
-            # Also after a partial SFTP (full /tmp) or a cancelled request:
-            # the node's /tmp must not keep the copy.
-            await _remove_quietly(ssh_client, node, node_tmp)
-        if push_res.get("exit_code") != 0:
+            ssh_client.resolve(host)
+        except Exception:
             return {
                 "status": "error",
-                "error": f"pct push failed: {push_res.get('stderr') or push_res.get('error') or 'unknown'}",
+                "error": f"VM {vmid} needs a unique SSH declaration. Check ssh.hosts[] or ssh.vmid_to_ip.",
             }
-        remote_sha = None
-        if verify_checksum:
-            sum_res = await ssh_client.exec_command(
-                node,
-                f"pct exec {vmid} -- sha256sum {shlex.quote(dest)}",
-                timeout=300,
-            )
-            remote_sha, sum_err = _checksum_from(sum_res)
-            if sum_err:
-                return {"status": "error", "error": sum_err, "bytes": size_bytes}
-            if remote_sha and remote_sha != local_sha:
-                return {
-                    "status": "error",
-                    "error": f"Checksum mismatch after upload: local={local_sha} remote={remote_sha}",
-                    "bytes": size_bytes,
-                }
-        result: dict[str, Any] = {
-            "status": "success", "vmid": vmid, "node": node, "dest": dest,
-            "bytes": size_bytes, "sha256": local_sha,
-            "duration_s": round(time.monotonic() - started, 2),
-            "transport": "sftp+pct_push",
-            "checksum_verified": remote_sha is not None,
-        }
-        if verify_checksum and remote_sha is None:
-            result["warning"] = (
-                "sha256sum unavailable in guest; transfer was not checksum-verified."
-            )
-        return result
+        check = await ssh_client.exec_command(host, f"test -d {shlex.quote(dest)}", timeout=30)
+        if check.get("exit_code") == 0:
+            return {"status": "error", "error": "The destination is a directory. Give the full file path."}
+        if check.get("exit_code") != 1:
+            return {"status": "error", "error": "Could not verify the VM destination. Check SSH connectivity."}
 
-    # QEMU: try direct SSH into the VM.
+    local_sha = await asyncio.to_thread(_sha256_file, local_path, info) if verify_checksum else None
+    if session_owner() != owner:
+        raise PermissionError("The request identity changed before upload.")
+    remote = ssh_client.staging_file(node) if container else nullcontext(dest)
     try:
-        ssh_client.resolve(str(vmid))
-    except Exception as e:
-        return {
-            "status": "error",
-            "error": (
-                f"VM {vmid} is not reachable via SSH ({e}). "
-                "Either declare it under ssh.hosts[] (or set ssh.vmid_to_ip), "
-                "or use proxmox_write_file for files up to 45 KiB."
-            ),
-        }
-    # SFTP put into an existing directory would drop the file inside it
-    # under the staging name (upload-<id>), not at `dest`.
-    dir_check = await ssh_client.exec_command(
-        str(vmid), f"test -d {shlex.quote(dest)}", timeout=30,
-    )
-    if dir_check.get("exit_code") == 0:
-        return {
-            "status": "error",
-            "error": f"`dest` {dest!r} is a directory in VM {vmid}: give the full file path.",
-        }
-    try:
-        await ssh_client.sftp_put(str(vmid), str(local_path), dest)
-    except Exception as e:
-        return {"status": "error", "error": f"SFTP to VM {vmid} failed: {e}"}
+        async with remote as remote_path:
+            await ssh_client.sftp_put(host, str(local_path), remote_path, expected=info)
+            if container:
+                push = await ssh_client.exec_command(
+                    node, f"pct push {vmid} {shlex.quote(remote_path)} {shlex.quote(dest)}", timeout=600,
+                )
+                if push.get("exit_code") != 0:
+                    detail = push.get("stderr") or push.get("error") or "unknown"
+                    return {"status": "error", "error": f"pct push failed: {str(detail)[:300]}"}
+    except TimeoutError:
+        raise
+    except Exception:
+        return {"status": "error", "error": "SFTP upload failed. Remote completion is unconfirmed."}
+
     remote_sha = None
     if verify_checksum:
+        prefix = f"pct exec {vmid} -- " if container else ""
         sum_res = await ssh_client.exec_command(
-            str(vmid), f"sha256sum {shlex.quote(dest)}", timeout=300,
+            host, f"{prefix}sha256sum {shlex.quote(dest)}", timeout=300,
         )
         remote_sha, sum_err = _checksum_from(sum_res)
         if sum_err:
-            return {"status": "error", "error": sum_err, "bytes": size_bytes}
+            return {"status": "error", "error": sum_err, "bytes": info.st_size}
         if remote_sha and remote_sha != local_sha:
-            return {
-                "status": "error",
-                "error": f"Checksum mismatch after upload: local={local_sha} remote={remote_sha}",
-                "bytes": size_bytes,
-            }
+            return {"status": "error", "error": "Checksum mismatch after upload.", "bytes": info.st_size}
+
     result: dict[str, Any] = {
         "status": "success", "vmid": vmid, "node": node, "dest": dest,
-        "bytes": size_bytes, "sha256": local_sha,
+        "bytes": info.st_size, "sha256": local_sha,
         "duration_s": round(time.monotonic() - started, 2),
-        "transport": "sftp",
+        "transport": "sftp+pct_push" if container else "sftp",
         "checksum_verified": remote_sha is not None,
     }
     if verify_checksum and remote_sha is None:
-        result["warning"] = (
-            "sha256sum unavailable in guest; transfer was not checksum-verified."
-        )
+        result["warning"] = "sha256sum unavailable in guest. Checksum verification was skipped."
     return result
 
 
@@ -662,9 +633,11 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
 
     async def _push_for_link(
         node: str, vmid: int, local_path: Path, dest: str, verify_checksum: bool,
+        *, expected_type: str | None = None, expected: os.stat_result | None = None,
     ) -> dict[str, Any]:
         return await _push_staged(
             client, ssh_client, node, vmid, local_path, dest, verify_checksum,
+            expected_type=expected_type, expected=expected,
         )
 
     mint_lock = asyncio.Lock()
@@ -1096,7 +1069,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                         "Pass overwrite=True to replace it."
                     ),
                 }
-            if not isinstance(source, str) or not source.startswith("/"):
+            if not isinstance(source, str) or not source.startswith("/") or "\x00" in source:
                 return {"status": "error", "error": "`source` must be an absolute path inside the guest."}
 
             return await _pull_to_staging(node, vmid, source, local_path, verify_checksum, overwrite=overwrite)
@@ -1202,7 +1175,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             }
         if not node or not vmid:
             return {"status": "error", "error": "`node` and `vmid` are required to mint a link."}
-        if not isinstance(dest, str) or not dest.startswith("/"):
+        if not isinstance(dest, str) or not dest.startswith("/") or "\x00" in dest:
             return {"status": "error", "error": "`dest` must be an absolute path inside the guest."}
         vm_type, err = await _running_guest(client, node, vmid)
         if err is not None:
@@ -1213,7 +1186,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             link = store.issue(
                 node=node, vmid=vmid, dest=dest, max_bytes=max_bytes,
                 staging_dir=_staging_dir(client),
-                verify_checksum=verify_checksum, ttl=expires_in,
+                verify_checksum=verify_checksum, ttl=expires_in, vm_type=vm_type, pusher=_push_for_link,
             )
         except RuntimeError as e:
             return {"status": "error", "error": str(e)}
@@ -1287,7 +1260,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             }
         if not node or not vmid:
             return {"status": "error", "error": "`node` and `vmid` are required to mint a link."}
-        if not isinstance(source, str) or not source.startswith("/"):
+        if not isinstance(source, str) or not source.startswith("/") or "\x00" in source:
             return {"status": "error", "error": "`source` must be an absolute path inside the guest."}
 
         # One mint at a time: the byte budget is only known once the previous
@@ -1388,7 +1361,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             }
         if urlparse(url).scheme not in ("http", "https"):
             return {"status": "error", "error": "`url` must be an http:// or https:// URL."}
-        if not isinstance(dest, str) or not dest.startswith("/"):
+        if not isinstance(dest, str) or not dest.startswith("/") or "\x00" in dest:
             return {"status": "error", "error": "`dest` must be an absolute path inside the guest."}
         # Check the target before pulling a possibly large file for nothing.
         _vm_type, err = await _running_guest(client, node, vmid)

@@ -69,10 +69,10 @@ current_public_base: ContextVar[str | None] = ContextVar(
     "current_public_base", default=None,
 )
 
-#: ``(node, vmid, staged_path, dest, verify_checksum) -> result dict``.
+# links issued by proxmox also bind the guest type and staged file identity
 #: Registered by ``register_system_tools`` (it owns the Proxmox + SSH
 #: clients); ``None`` when the tools were never registered.
-Pusher = Callable[[str, int, Path, str, bool], Awaitable[dict[str, Any]]]
+Pusher = Callable[..., Awaitable[dict[str, Any]]]
 
 
 @dataclass
@@ -88,6 +88,8 @@ class UploadLink:
     expires_at: float
     created_at: float = field(default_factory=time.time)
     owner: str | None = None
+    vm_type: str | None = None
+    _pusher: Pusher | None = field(default=None, repr=False)
     status: str = "pending"  # pending -> uploading -> success | error
     result: dict[str, Any] | None = None
     finished_at: float | None = None
@@ -138,6 +140,8 @@ class UploadLinkStore:
         staging_dir: Path,
         verify_checksum: bool = True,
         ttl: int = DEFAULT_TTL,
+        vm_type: str | None = None,
+        pusher: Pusher | None = None,
     ) -> UploadLink:
         ttl = max(MIN_TTL, min(int(ttl), MAX_TTL))
         now = time.time()
@@ -149,8 +153,11 @@ class UploadLinkStore:
                     f"Too many pending upload links ({pending}). Use or let "
                     "some expire before minting more."
                 )
+            link_id = new_link_id()
+            if link_id in self._by_id:
+                raise RuntimeError("Upload link ID already in use. Try again.")
             link = UploadLink(
-                link_id=uuid.uuid4().hex[:12],
+                link_id=link_id,
                 token=secrets.token_urlsafe(32),
                 node=node,
                 vmid=vmid,
@@ -160,6 +167,8 @@ class UploadLinkStore:
                 verify_checksum=verify_checksum,
                 expires_at=now + ttl,
                 owner=session_owner(),
+                vm_type=vm_type,
+                _pusher=pusher if pusher is not None else _pusher,
             )
             self._by_token[link.token] = link
             self._by_id[link.link_id] = link
@@ -280,7 +289,8 @@ def make_upload_endpoint(trusted_proxies: tuple[str, ...] = ()):
 
     async def upload_endpoint(request: Request) -> JSONResponse:
         token = request.path_params.get("token", "")
-        link = _store.claim(token) if token else None
+        store = get_store()
+        link = store.claim(token) if token else None
         if link is None:
             return JSONResponse(
                 {
@@ -300,8 +310,10 @@ def make_upload_endpoint(trusted_proxies: tuple[str, ...] = ()):
                 result, status_code = await _receive_and_push(request, link)
         except TimeoutError:
             result, status_code = _error("Upload timed out; remote completion is unconfirmed."), 504
+        except OSError:
+            result, status_code = _error("Upload could not be staged or cleaned up."), 500
         finally:
-            _store.finish(link, result)
+            store.finish(link, result)
             audit.emit(
                 "transfer.upload",
                 link_id=link.link_id,
@@ -312,7 +324,7 @@ def make_upload_endpoint(trusted_proxies: tuple[str, ...] = ()):
                 bytes=result.get("bytes"),
                 ip=client_ip(request, trusted_proxies),
             )
-        return JSONResponse(result, status_code=status_code)
+        return JSONResponse(result, status_code=status_code, headers={"cache-control": "no-store"})
 
     return upload_endpoint
 
@@ -323,49 +335,60 @@ def _error(message: str) -> dict[str, Any]:
 
 async def _receive_and_push(request: Request, link: UploadLink) -> tuple[dict[str, Any], int]:
     """Stream the raw body into the staging dir, then push it into the guest."""
-    if request.headers.get("content-type", "").startswith("multipart/form-data"):
+    if request.headers.get("content-type", "").strip().lower().startswith("multipart/form-data"):
         return _error(
             "Send the raw file as the request body (curl -T <file> <url>), "
             "not a multipart form."
         ), 415
-    declared = request.headers.get("content-length", "")
-    if declared.isdigit() and int(declared) > link.max_bytes:
+    declared = request.headers.get("content-length")
+    if declared is not None and not re.fullmatch(r"[0-9]{1,20}", declared):
+        return _error("Invalid Content-Length."), 400
+    if declared is not None and int(declared) > link.max_bytes:
         return _error(
             f"File is {declared} bytes, over the {link.max_bytes} byte transfer cap."
         ), 413
-    if _pusher is None:
-        return _error("File transfer tools are not available on this server."), 503
+    if link._pusher is None or link._pusher is not _pusher:
+        return _error("This upload target is no longer available. Request a new link."), 503
 
     link.staging_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     staged = link.staging_dir / staged_name(link)
     part = staged.with_name(staged.name + ".part")
     received = 0
-    owns_part = owns_staged = False
+    owned = None
+    published = False
     try:
         fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        owns_part = True
         with os.fdopen(fd, "wb") as fh:
+            owned = os.fstat(fd)
             async for chunk in request.stream():
                 received += len(chunk)
                 if received > link.max_bytes:
                     return _error(
                         f"Upload exceeded the {link.max_bytes} byte transfer cap."
                     ), 413
-                fh.write(chunk)
+                await anyio.to_thread.run_sync(fh.write, chunk)
+            fh.flush()
+            owned = os.fstat(fd)
         if received == 0:
             return _error("Empty request body."), 400
+        if declared is not None and int(declared) != received:
+            return _error("Upload length does not match Content-Length."), 400
+        if received != owned.st_size or not os.path.samestat(part.lstat(), owned):
+            return _error("Upload staging file changed."), 500
         publish_noclobber(part, staged)
-        owns_staged = True
-        part.unlink(missing_ok=True)
-        owns_part = False
-        result = await _pusher(link.node, link.vmid, staged, link.dest, link.verify_checksum)
-    except Exception as exc:  # noqa: BLE001 -- the link must always settle
-        result = _error(f"Upload failed: {exc}")
+        published = True
+        unlink_owned(part, owned)
+        if link._pusher is not _pusher:
+            return _error("The upload target changed. Request a new link."), 503
+        binding = {"expected_type": link.vm_type, "expected": owned} if link.vm_type else {}
+        result = await link._pusher(link.node, link.vmid, staged, link.dest, link.verify_checksum, **binding)
+    except Exception:
+        result = _error("Upload interrupted. Remote completion is unconfirmed.")
     finally:
-        if owns_part:
-            part.unlink(missing_ok=True)
-        if owns_staged:
-            staged.unlink(missing_ok=True)
+        if owned is not None:
+            unlink_owned(part, owned)
+            if published:
+                unlink_owned(staged, owned)
 
     result.setdefault("bytes", received)
     result["link_id"] = link.link_id
@@ -380,6 +403,8 @@ def _status_code(result: dict[str, Any]) -> int:
     """
     if result.get("status") == "success":
         return 200
+    if result.get("timeout"):
+        return 504
     if "guest_status" in result:
         return 409  # target stopped since the link was minted
     return 500

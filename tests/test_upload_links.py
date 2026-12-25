@@ -7,10 +7,13 @@ runs for real without a guest.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import shlex
 import sys
 import time
+import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -77,7 +80,7 @@ class FakeSSH:
             raise KeyError(host)
         return "192.0.2.30"
 
-    async def sftp_put(self, host: str, local_path: str, remote_path: str) -> None:
+    async def sftp_put(self, host: str, local_path: str, remote_path: str, *, expected=None) -> None:
         data = Path(local_path).read_bytes()
         if host == str(VM):
             self.vm_files[remote_path] = data
@@ -86,6 +89,14 @@ class FakeSSH:
 
     async def sftp_remove(self, host: str, remote_path: str) -> None:
         self.node_files.pop(remote_path, None)
+
+    @asynccontextmanager
+    async def staging_file(self, host):
+        remote_path = f"/tmp/beaconmcp-{uuid.uuid4().hex}/payload"
+        try:
+            yield remote_path
+        finally:
+            await self.sftp_remove(host, remote_path)
 
     async def exec_command(self, host: str, command: str, timeout: int = 60) -> dict[str, Any]:
         argv = shlex.split(command)
@@ -260,7 +271,7 @@ async def test_failed_push_is_500_not_502(env, monkeypatch: pytest.MonkeyPatch) 
 
 
 async def test_node_copy_is_removed_after_a_failed_sftp(env, monkeypatch: pytest.MonkeyPatch) -> None:
-    async def partial_put(host: str, local_path: str, remote_path: str) -> None:
+    async def partial_put(host: str, local_path: str, remote_path: str, **kwargs) -> None:
         env.ssh.node_files[remote_path] = b"partial"
         raise OSError("No space left on device")
 
@@ -611,3 +622,108 @@ async def test_upload_link_on_mount_without_hard_links(env, monkeypatch):
     assert response.status_code == 200
     assert response.json()["bytes"] == len(b"test bytes")
     assert not list(env.staging.iterdir())
+
+
+@pytest.mark.parametrize("vmid", [CT, VM])
+async def test_stalled_direct_upload_is_bounded_and_keeps_the_source(env, monkeypatch, vmid):
+    monkeypatch.setattr(system, "_PUSH_TIMEOUT", 0.02, raising=False)
+
+    async def stall(host, local_path, remote_path, **kwargs):
+        if host == NODE:
+            env.ssh.node_files[remote_path] = b"partial"
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(env.ssh, "sftp_put", stall)
+    env.staging.mkdir(parents=True, exist_ok=True)
+    (env.staging / "fixture.bin").write_bytes(b"complete")
+    async with asyncio.timeout(0.5):
+        result = await env.tools["proxmox_upload_file"](NODE, vmid, "fixture.bin", "/dest")
+    assert result["status"] == "error" and "unconfirmed" in result["error"]
+    assert not env.ssh.node_files and not env.ssh.guest_files
+    assert (env.staging / "fixture.bin").read_bytes() == b"complete"
+
+
+async def test_unknown_vm_directory_check_prevents_an_upload(env, monkeypatch):
+    async def disconnected(*args, **kwargs):
+        return {"error": "connection failed", "exit_code": None}
+
+    monkeypatch.setattr(env.ssh, "exec_command", disconnected)
+    result = await _mint(env, vmid=VM, verify_checksum=False)
+    response = await env.http.put(result["url"], content=b"sample")
+    assert response.status_code == 500 and not env.ssh.vm_files
+
+
+async def test_upload_link_stays_bound_to_the_kind_of_guest(env, monkeypatch):
+    result = await _mint(env, vmid=VM)
+    original = env.proxmox.get
+
+    def replacement(node, path, **params):
+        if f"/qemu/{VM}/" in path:
+            return {"error": "Configuration file does not exist"}
+        if f"/lxc/{VM}/" in path:
+            return {"status": "running"}
+        return original(node, path, **params)
+
+    monkeypatch.setattr(env.proxmox, "get", replacement)
+    response = await env.http.put(result["url"], content=b"sample")
+    assert response.status_code == 409
+    assert not env.ssh.node_files and not env.ssh.guest_files and not env.ssh.vm_files
+
+
+async def test_replaced_transfer_registration_never_redirects_a_pending_upload(env):
+    result = await _mint(env)
+    received = []
+
+    async def replacement(*args, **kwargs):
+        received.append(True)
+        return {"status": "success"}
+
+    transfers.register_pusher(replacement)
+    response = await env.http.put(result["url"], content=b"sample")
+    assert response.status_code == 503 and not received
+
+
+@pytest.mark.parametrize("headers, expected", [
+    ({"content-length": "25"}, 400),
+    ({"content-length": "invalid"}, 400),
+    ({"content-type": "Multipart/Form-Data; boundary=example"}, 415),
+])
+async def test_upload_requires_a_complete_raw_request(env, headers, expected):
+    result = await _mint(env)
+    response = await env.http.put(result["url"], content=b"sample", headers=headers)
+    assert response.status_code == expected
+    assert not env.ssh.node_files and not env.ssh.guest_files
+    assert not list(env.staging.iterdir())
+
+
+async def test_live_upload_is_hidden_from_transit_tools(env, monkeypatch):
+    original = env.ssh.sftp_put
+    observations = []
+
+    async def during(host, local_path, remote_path, **kwargs):
+        listing = env.tools["proxmox_list_transfers"]()
+        deletion = env.tools["proxmox_delete_transfer"](Path(local_path).name)
+        observations.append((listing["files"], deletion["status"]))
+        await original(host, local_path, remote_path, **kwargs)
+
+    monkeypatch.setattr(env.ssh, "sftp_put", during)
+    result = await _mint(env)
+    response = await env.http.put(result["url"], content=b"sample")
+    assert response.status_code == 200 and observations == [([], "error")]
+    assert not list(env.staging.iterdir())
+
+
+async def test_replaced_upload_is_preserved_and_local_exception_is_hidden(env, monkeypatch, tmp_path):
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"untouched")
+
+    async def interrupted(host, local_path, remote_path, **kwargs):
+        replacement.replace(local_path)
+        raise OSError("private-local-path")
+
+    monkeypatch.setattr(env.ssh, "sftp_put", interrupted)
+    result = await _mint(env)
+    response = await env.http.put(result["url"], content=b"sample")
+    assert response.status_code == 500 and "private-local-path" not in response.text
+    existing, = env.staging.iterdir()
+    assert existing.read_bytes() == b"untouched"
