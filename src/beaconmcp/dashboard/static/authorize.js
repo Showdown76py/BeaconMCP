@@ -45,6 +45,14 @@
 
   function showReview(result) {
     code.value = "";
+    if (result.role && Array.isArray(result.permissions)) {
+      byId("scope-title").textContent = "Requested access · " + result.role;
+      byId("scope-items").replaceChildren(...result.permissions.map((item) => {
+        const li = document.createElement("li");
+        li.textContent = item;
+        return li;
+      }));
+    }
     ticket.value = byId("deny-ticket").value = result.ticket;
     byId("ticket-expiry").textContent = dateTime(result.ticket_expires_at);
     byId("access-expiry").textContent = dateTime(result.access_expires_at);

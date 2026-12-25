@@ -859,9 +859,19 @@ class ClientStore:
         self._maybe_reload()
         return self._clients.get(client_id)
 
-    def identity_for(self, client_id: str) -> str | None:
+    def identity_for(self, client_id: str, *, require_current: bool = False) -> str | None:
         """Resolve the policy owner without merging connector sessions."""
-        self._maybe_reload()
+        if require_current:
+            try:
+                sig = self._stat_sig(strict=True)
+            except OSError as exc:
+                raise ClientRegistryUnavailable("client registry unavailable") from exc
+            if sig is None:
+                raise ClientRegistryUnavailable("client registry missing")
+            if sig != self._disk_sig:
+                self.read_current()
+        else:
+            self._maybe_reload()
         clients = self._clients
         client = clients.get(client_id)
         if client is None:

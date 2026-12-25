@@ -653,7 +653,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
 
     from . import audit
     from . import auth
-    from . import confirm, oauth_ui
+    from . import access, confirm, oauth_ui
     from . import oidc
     from .client_identity import LogoResolver, identify
     from . import transfers
@@ -1068,6 +1068,24 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     def _wants_json_authorize(request: Request) -> bool:
         return request.headers.get("x-beaconmcp-mode", "") == "json"
 
+    def _review_role(client_id: str, ticket: str | None) -> str | None:
+        if config.server.access is None:
+            return "admin"
+        if not ticket:
+            return None
+        owner = pending_binds.get(ticket) or client_store.identity_for(client_id)
+        return config.server.access.role(owner) if owner else None
+
+    def _permission_context() -> dict:
+        return {
+            "kinds": oauth_ui.capability_kinds(
+                proxmox=bool(config.pve_nodes), bmc=bool(config.bmc_devices), ssh=config.ssh_available,
+            ),
+            "strict": config.server.confirm_strict,
+            "power_confirmed": {"bmc_power_off", "bmc_power_reset"} <= confirm.active_tools(),
+            "self_updates": config.features.updates.enabled and config.features.updates.allow_self_update,
+        }
+
     def _authorize_page(
         normalized: dict[str, str],
         *,
@@ -1107,19 +1125,11 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             client_name=identity.name if identity.key else client_name,
             logo_url=logo_url,
             redirect_uri=redirect_uri,
-            kinds=oauth_ui.capability_kinds(
-                proxmox=bool(config.pve_nodes),
-                bmc=bool(config.bmc_devices),
-                ssh=config.ssh_available,
-            ),
+            role=_review_role(client_id, ticket),
+            **_permission_context(),
             params=normalized,
             banner=banner,
             via_oidc=via_oidc,
-            strict=config.server.confirm_strict,
-            power_confirmed={"bmc_power_off", "bmc_power_reset"} <= confirm.active_tools(),
-            self_updates=(
-                config.features.updates.enabled and config.features.updates.allow_self_update
-            ),
             locked=locked,
             approved=approved,
             passkeys_on=passkeys_on,
@@ -1172,8 +1182,11 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             pending_binds[ticket] = bind_owner
         access_expires_at = time.time() + TokenStore.TOKEN_TTL
         if as_json or _wants_json_authorize(request):
+            role = _review_role(normalized["client_id"], ticket)
             return _sensitive_json({
                 "ok": True,
+                "role": role.capitalize() if role else None,
+                "permissions": oauth_ui.permissions(role, **_permission_context()),
                 "ticket": ticket,
                 "ticket_expires_at": ticket_expires_at,
                 "access_expires_at": access_expires_at,
@@ -2011,11 +2024,10 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         bearer = authorization[7:]
         try:
             client_id = token_store.validate_for_request(bearer)
-        except auth.TokenStoreUnavailable as exc:
+            owner_id = client_store.identity_for(client_id, require_current=True) if client_id else None
+        except (auth.TokenStoreUnavailable, auth.ClientRegistryUnavailable) as exc:
             return await _auth_unavailable(request, exc)
-        if client_id and client_store.identity_for(client_id) is None:
-            client_id = None
-        if not client_id:
+        if not client_id or not owner_id:
             return JSONResponse(
                 _build_unauthorized_body(request.headers, error="invalid_token"),
                 status_code=401,
@@ -2037,6 +2049,16 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
 
         # Expose the bearer to downstream MCP tools via ContextVar so
         # security_end_session can revoke it after responding.
+        def still_active() -> bool:
+            try:
+                return (
+                    token_store.validate_for_request(bearer) == client_id
+                    and client_store.identity_for(client_id, require_current=True) == owner_id
+                )
+            except (auth.TokenStoreUnavailable, auth.ClientRegistryUnavailable):
+                return False
+
+        grant_var = access.current_grant.set(access.Grant(client_id, owner_id, still_active))
         token_var = current_bearer_token.set(bearer)
         # Lets proxmox_upload_link build an absolute URL when no public_url
         # is configured.
@@ -2046,6 +2068,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         finally:
             transfers.current_public_base.reset(base_var)
             current_bearer_token.reset(token_var)
+            access.current_grant.reset(grant_var)
 
     # OAuth Dynamic Client Registration plumbing. Only engaged when both
     # the feature flag is set AND the dashboard is enabled (the slug store
@@ -2472,6 +2495,7 @@ def _build_dashboard_routes(client_store, token_store, totp_locked,
 
     deps = DashboardDeps(
         console=ConsoleConfig.from_config(server_config) if server_config else ConsoleConfig(),
+        access=server_config.server.access if server_config else None,
         database=database,
         session_store=session_store,
         client_store=client_store,

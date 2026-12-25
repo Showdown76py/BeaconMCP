@@ -56,7 +56,7 @@
 {% if console.hosts %}
 <section class="console-section" aria-labelledby="ssh-heading">
   <div class="section-head">
-    <h2 id="ssh-heading">SSH hosts</h2><a href="/app/operations#sessions">View sessions</a>
+    <h2 id="ssh-heading">SSH hosts</h2>{% if can_list_sessions %}<a href="/app/operations#sessions">View sessions</a>{% endif %}
   </div>
   <p class="console-muted">These hosts are configured. Opening this page does not connect to them.</p>
   <ul class="host-list">{% for host in console.hosts %}<li>{{ host }}</li>{% endfor %}</ul>

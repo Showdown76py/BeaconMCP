@@ -836,3 +836,22 @@ def test_console_rejects_bad_task_results(client, deps, stub_mcp):
         response = client.post("/app/api/inspect", headers=headers, json={"view": "tasks"})
         assert response.status_code == 502
         assert "private text" not in response.text
+
+
+def test_restricted_identity_cannot_bypass_role_through_dashboard(client, deps, stub_mcp):
+    from beaconmcp.access import AccessPolicy
+
+    deps.access = AccessPolicy("observer", {})
+    headers = {"X-CSRF-Token": _login(client)}
+    for endpoint, body in [
+        ("/app/api/mcp/call", {"name": "proxmox_vm_start", "arguments": {"node": "lab", "vmid": 101}}),
+        ("/app/api/update/apply", {"expected_sha": "a" * 40, "totp": "123456"}),
+    ]:
+        response = client.post(endpoint, headers=headers, json=body)
+        assert response.status_code == 403
+        assert response.json()["error"] == "role_required"
+    assert stub_mcp.calls == []
+    assert client.get("/app/api/update?force=1").status_code == 403
+    settings = client.get("/app/settings").text
+    assert "Observer" in settings
+    assert "check-update" not in settings

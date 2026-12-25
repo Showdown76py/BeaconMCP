@@ -83,6 +83,40 @@ def render_failure(message: str) -> str:
     return _REVIEW.render(failure=message, host="")
 
 
+def permissions(
+    role: str | None,
+    kinds: list[str],
+    strict: bool,
+    power_confirmed: bool,
+    self_updates: bool,
+) -> list[str]:
+    if role is None:
+        return ["Verify your identity to review the permissions available to this client."]
+    if role != "admin" and not ({"Proxmox", "BMC"} & set(kinds)):
+        return ["End this session. No equipment readings are available to this role."]
+    items = ["Read infrastructure status" if kinds else "Read service information"]
+    if role == "operator" and "Proxmox" in kinds:
+        items.append("Start, restart or gracefully stop individual guests")
+    if role != "admin":
+        return items
+    if "Proxmox" in kinds:
+        items.append("Manage VMs, containers, backups and files")
+    targets = [name for kind, name in (("Proxmox", "guests"), ("SSH", "SSH hosts")) if kind in kinds]
+    if targets:
+        items.append("Run shell commands on " + " and ".join(targets))
+    if "BMC" in kinds:
+        power = "Power off or reset physical servers"
+        if power_confirmed:
+            power += ". " + (
+                "Requires confirmation in a compatible client" if strict
+                else "Confirmed in your client when it supports it"
+            )
+        items.append(power)
+    if self_updates:
+        items.append("Update and restart BeaconMCP")
+    return items
+
+
 def render_authorize_page(
     *,
     host: str,
@@ -105,19 +139,16 @@ def render_authorize_page(
     strict: bool = False,
     power_confirmed: bool = True,
     self_updates: bool = False,
+    role: str | None = "admin",
 ) -> str:
     before, destination, after = _destination(_visible(redirect_uri))
-    targets = [
-        name
-        for kind, name in (("Proxmox", "guests"), ("SSH", "SSH hosts"))
-        if kind in kinds
-    ]
     return _REVIEW.render(
         failure=None,
         host=_visible(host),
         client_name=_visible(client_name),
         client_id=_visible(client_id),
-        shell_targets=" and ".join(targets),
+        role=role,
+        permissions=permissions(role, kinds, strict, power_confirmed, self_updates),
         logo_url=logo_url if logo_url.startswith("/oauth/logo/") else "",
         before=before,
         destination=destination,
@@ -134,7 +165,4 @@ def render_authorize_page(
         builtin_on=builtin_on,
         via_oidc=via_oidc,
         passkeys_on=builtin_on and passkeys_on and not via_oidc,
-        strict=strict,
-        power_confirmed=power_confirmed,
-        self_updates=self_updates,
     )

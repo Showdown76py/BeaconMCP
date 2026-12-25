@@ -175,3 +175,18 @@ async def test_live_registry_required_on_both_decisions(pending, tmp_path, decis
         backup.rename(registry)
         replay = await browser.post(FINALIZE, data={"ticket": ticket})
         assert replay.status_code == 400
+
+
+@pytest.mark.parametrize("role", ["observer", "operator", "admin"])
+async def test_consent_describes_only_the_inherited_role(pending, role, monkeypatch):
+    from beaconmcp import server
+    from beaconmcp.access import AccessPolicy
+
+    app, params, seed = pending
+    monkeypatch.setattr(server.config.server, "access", AccessPolicy("observer", {params["client_id"]: role}))
+    async with _browser(app) as browser:
+        review = await browser.post("/oauth/authorize", data={**params, "totp": pyotp.TOTP(seed).now()})
+    assert review.status_code == 200
+    assert role.capitalize() in review.text
+    assert ("Run shell commands" in review.text) is (role == "admin")
+    assert ("gracefully stop" in review.text) is (role == "operator")

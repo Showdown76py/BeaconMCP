@@ -32,6 +32,7 @@ from starlette.staticfiles import StaticFiles
 from starlette.templating import Jinja2Templates
 
 from .. import __version__, audit, confirm
+from ..access import AccessPolicy, allows
 from ..auth import TOTP_REPLAY_MESSAGE, ClientRegistryUnavailable, TotpResult
 from ..oidc import CLOCK_LEEWAY
 from ..ratelimit import forwarded_host, forwarded_scheme
@@ -130,6 +131,7 @@ class DashboardDeps:
     # false in auth_mode sso: no client secret / totp / passkey login
     builtin_login: bool = True
     console: ConsoleConfig = ConsoleConfig()
+    access: AccessPolicy | None = None
 
 
 # ?sso_error=<code> on /app/login, set by the oidc callback. fixed strings:
@@ -865,6 +867,14 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         _apply_security_headers(response)
         return response
 
+    def _role(session: Session) -> str:
+        # dashboard sessions only belong to root identities
+        return deps.access.role(session.client_id) if deps.access else "admin"
+
+    def _role_denied(session: Session, tool: str) -> Response:
+        audit.emit("dashboard.role_denied", client_id=session.client_id, role=_role(session), tool=tool)
+        return _json({"error": "role_required"}, status=403)
+
     async def console_page(request: Request) -> Response:
         page = request.url.path.rsplit("/", 1)[-1]
         session = _load_session(request, deps)
@@ -877,8 +887,10 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             request, deps,
             client_name=deps.client_store.get_name(session.client_id) or "Unknown",
             console_view=page,
+            role=_role(session),
+            can_list_sessions=allows(_role(session), "ssh_list_sessions"),
             version=__version__,
-            confirmation_tools=sorted(confirm.active_tools()),
+            confirmation_tools=sorted(t for t in confirm.active_tools() if allows(_role(session), t)),
             remote_mode=deps.mcp_mode == "remote",
             tracking=deps.usage is not None,
             updates_enabled=deps.updates_enabled,
@@ -899,6 +911,8 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         if not target:
             return _json({"error": "invalid_request"}, status=400)
         name, args = target
+        if not allows(_role(session), name, args):
+            return _role_denied(session, name)
         if confirm.requires_confirmation(name, args):
             return _json({"error": "confirmation_required"}, status=403)
         snapshot = None
@@ -1417,6 +1431,8 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         session = _require_active_session(request, deps)
         if isinstance(session, Response):
             return session
+        if _role(session) != "admin":
+            return _role_denied(session, "beaconmcp_check_update")
         if not deps.updates_enabled:
             return _json({"enabled": False, "available": False})
 
@@ -1449,6 +1465,8 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             return session
         if not await csrf.verify(request):
             return _json({"error": "csrf"}, status=403)
+        if _role(session) != "admin":
+            return _role_denied(session, "beaconmcp_self_update")
         if not (deps.updates_enabled and deps.allow_self_update):
             return _json(
                 {
@@ -1954,6 +1972,8 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
 
         from .chat import panel_call_allowed
 
+        if not allows(_role(session), name, args):
+            return _role_denied(session, "panel")
         if not panel_call_allowed(name, args):
             # Not a modal, because there is no turn in flight to hang one
             # on. The panel's way through is ui/message: hand the request

@@ -27,6 +27,8 @@ from urllib.parse import urlparse
 
 import yaml
 
+from .access import ROLES, AccessPolicy
+
 _logger = logging.getLogger("beaconmcp.config")
 
 # Upper bound for ``server.refresh_token_ttl``: an OAuth sign-in never
@@ -47,14 +49,6 @@ class PVENode:
     token_secret: str
 
 
-def is_redfish_id(value: object) -> bool:
-    return (
-        isinstance(value, str)
-        and value not in (".", "..")
-        and re.fullmatch(r"[a-zA-Z0-9._~:@!$&'()*+,=-]+", value) is not None
-    )
-
-
 @dataclass
 class BMCDevice:
     id: str
@@ -62,25 +56,8 @@ class BMCDevice:
     host: str
     user: str
     password: str
-    jump_host: str | None = None
-    verify_tls: bool = False
-    system_id: str | None = None
-
-    def __post_init__(self) -> None:
-        key = f"bmc.devices[{self.id}]"
-        if self.jump_host is not None:
-            if self.type != "hp_ilo":
-                raise ConfigError(f"{key}.jump_host is only supported by hp_ilo.")
-            if not isinstance(self.jump_host, str) or not self.jump_host.strip():
-                raise ConfigError(f"{key}.jump_host must name an SSH host.")
-        if self.system_id is not None:
-            if self.type not in ("redfish", "idrac", "supermicro"):
-                raise ConfigError(f"{key}.system_id requires a Redfish device.")
-            if not is_redfish_id(self.system_id):
-                raise ConfigError(
-                    f"{key}.system_id must be a single Redfish identifier. "
-                    "Quote numeric IDs to preserve leading zeros."
-                )
+    jump_host: str | None = None  # Proxmox node name, or None for direct access
+    verify_tls: bool = False  # Enable/disable strict TLS validation for HTTPS APIs
 
 
 @dataclass
@@ -255,6 +232,7 @@ class ServerConfig:
     auth_mode: str = "builtin"
     # Choose the default tool list independently from confirm_strict.
     confirm_profile: str = "default"
+    access: AccessPolicy | None = None
 
     @property
     def sso_identity(self) -> bool:
@@ -537,7 +515,6 @@ class Config:
                     user=_required(d, "user", f"bmc.devices[{device_id}]"),
                     password=_required(d, "password", f"bmc.devices[{device_id}]"),
                     jump_host=d.get("jump_host"),
-                    system_id=d.get("system_id"),
                     # Was declared on the dataclass but never read from the
                     # YAML, so `verify_tls: true` silently did nothing and
                     # every Redfish call went out with certificate
@@ -722,6 +699,7 @@ class Config:
                 if srv_raw.get("refresh_token_ttl") is not None
                 else None
             ),
+            access=_parse_access(srv_raw["access"]) if "access" in srv_raw else None,
             confirm_profile=_parse_confirm_profile(srv_raw.get("confirm_profile")),
             confirm_tools=(
                 [str(t) for t in srv_raw["confirm_tools"]]
@@ -924,6 +902,10 @@ class Config:
                     if self.server.refresh_token_ttl is None
                     else self.server.refresh_token_ttl
                 ),
+                "access": {
+                    "default_role": self.server.access.default_role if self.server.access else "admin",
+                    "overrides": len(self.server.access.clients) if self.server.access else 0,
+                },
                 "confirm_profile": self.server.confirm_profile,
                 "confirm_tools": (
                     f"({self.server.confirm_profile} list)" if self.server.confirm_tools is None
@@ -977,7 +959,6 @@ class Config:
                         "user": d.user,
                         "password": mask(d.password),
                         "jump_host": d.jump_host,
-                        "system_id": d.system_id,
                         "verify_tls": d.verify_tls,
                     }
                     for d in self.bmc_devices
@@ -1116,6 +1097,21 @@ def _str_list(value: Any, ctx: str) -> list[str]:
     if not isinstance(value, list):
         raise ConfigError(f"{ctx}: expected a list of strings.")
     return [str(v).strip() for v in value if str(v).strip()]
+
+
+def _parse_access(value: Any) -> AccessPolicy:
+    if not isinstance(value, dict) or value.keys() - {"default_role", "clients"}:
+        raise ConfigError("server.access must be a mapping with default_role and optional clients.")
+    default = value.get("default_role")
+    if default not in ROLES:
+        raise ConfigError("server.access.default_role must be observer, operator or admin.")
+    clients = value.get("clients", {})
+    if not isinstance(clients, dict) or not all(
+        isinstance(owner, str) and re.fullmatch(r"[a-zA-Z0-9._-]{1,128}", owner) and role in ROLES
+        for owner, role in clients.items()
+    ):
+        raise ConfigError("server.access.clients must map client IDs to observer, operator or admin.")
+    return AccessPolicy(default, clients)
 
 
 def _parse_confirm_profile(value: Any) -> str:

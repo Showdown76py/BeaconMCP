@@ -1,6 +1,6 @@
 {% extends "console.html" %}
 {% set caption = "Operations" %}
-{% set refreshable = console.nodes or console.hosts %}
+{% set refreshable = console.nodes or (console.hosts and can_list_sessions) %}
 {% block content %}
 {% if refreshable %}
 <div id="console-content" hidden>
@@ -38,7 +38,7 @@
   </section>
   {% include "dialog.html" %}
   {% endif %}
-  {% if console.hosts %}
+  {% if console.hosts and can_list_sessions %}
   <section class="console-section" aria-labelledby="sessions">
     <div class="section-head"><h2 id="sessions">SSH sessions</h2><span class="summary">Current client only</span></div>
     <p class="console-muted" id="session-note" role="status"></p>
@@ -54,7 +54,7 @@
 {% else %}
 <section class="console-section">
   <h2>No task history available</h2>
-  <p>No Proxmox nodes or SSH hosts are listed. Management controllers report power state on demand.</p>
+  <p>Your role has no configured task or session history to display. Management controllers report power state on demand.</p>
   <a href="/app/overview">View equipment</a>
 </section>
 {% endif %}

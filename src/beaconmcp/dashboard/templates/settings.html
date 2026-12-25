@@ -5,6 +5,10 @@
   <h2>Session</h2>
   <dl class="facts">
     <dt>Signed in as</dt><dd>{{ client_name }}</dd>
+    <dt>Infrastructure role</dt><dd><strong>{{ role | capitalize }}</strong>
+      {% if role == "admin" %} · All configured tools and server maintenance.
+      {% elif role == "operator" %} · Inventory and health, plus starting, restarting and gracefully stopping individual guests.
+      {% else %} · Inventory, health and task status only.{% endif %}</dd>
     <dt>Sign-in methods</dt><dd>{% if builtin_login %}Built-in{% if sso_label %} and {% endif %}{% endif %}{{ sso_label or "" }}</dd>
     <dt>Tool access until</dt><dd>{{ bearer_expires }} server time</dd>
     <dt>Session expires</dt><dd>{{ session_expires }} server time</dd>
@@ -32,7 +36,9 @@
 </section>
 <section class="console-section" id="updates">
   <div class="section-head"><h2>Updates</h2><span class="summary">BeaconMCP {{ version }}</span></div>
-  {% if updates_enabled %}
+  {% if role != "admin" %}
+    <p>Update checks and installation require administrator access.</p>
+  {% elif updates_enabled %}
     <p class="console-muted">{% if update_allowed %}Review the target revision and local changes before applying an update.{% else %}Only manual updates are enabled. Check which revision is available below.{% endif %}</p>
     <div id="update-review"></div>
     <button class="btn" type="button" id="check-update">{{ icon("refresh") }} Check for updates</button>

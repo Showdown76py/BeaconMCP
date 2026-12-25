@@ -6,7 +6,7 @@
 {% block body %}
 {% include "console_nav.html" %}
 <main class="console-wrap" id="console-view" tabindex="-1" data-console-view="{{ console_view }}"
-      data-proxmox="{{ 'yes' if console.nodes else 'no' }}" data-ssh="{{ 'yes' if console.hosts else 'no' }}">
+      data-proxmox="{{ 'yes' if console.nodes else 'no' }}" data-ssh="{{ 'yes' if console.hosts and can_list_sessions else 'no' }}">
   <header class="console-header">
     <div><h1>{{ caption }}</h1>{% block intro %}{% endblock %}</div>
     {% if refreshable %}<button type="button" class="btn" id="console-refresh">{{ icon("refresh") }} Refresh</button>{% endif %}

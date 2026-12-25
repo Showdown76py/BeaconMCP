@@ -28,7 +28,7 @@ from .ssh.tools import register_ssh_tools
 
 from functools import partial, wraps
 import time
-from . import audit, confirm
+from . import access, audit, confirm
 from .auth import current_client_id
 from .metrics import tool_calls, tool_latency_ms
 from .outcomes import tool_outcome
@@ -90,6 +90,8 @@ def _build_instructions() -> str:
     is the first thing a client model reads — keeping it truthful is what
     makes the conditional registration useful.
     """
+    if config.server.access is not None:
+        return "Use tools/list to see the capabilities of this identity. Check task status before repeating an operation."
     blurbs: list[str] = []
     entry: list[str] = []
     if config.pve_nodes:
@@ -140,7 +142,26 @@ transport_security = TransportSecuritySettings(
     allowed_origins=_allowed_origins,
 )
 
-mcp = MCPServer(
+def _require_access(name: str, args: dict) -> None:
+    role = access.current_role(config.server.access)
+    if not access.allows(role, name, args):
+        audit.emit("access.denied", client_id=current_client_id(), role=role,
+                   tool=name if name in TOOL_ANNOTATIONS else "unknown")
+        raise ToolError("This operation is not available to your role.")
+
+
+class BeaconServer(MCPServer):
+    async def list_tools(self):
+        role = access.current_role(config.server.access)
+        return [tool for tool in await super().list_tools() if access.allows(role, tool.name)]
+
+    async def call_tool(self, name: str, arguments: dict, context=None):
+        # check before sdk resolvers can start a confirmation
+        _require_access(name, arguments)
+        return await super().call_tool(name, arguments, context)
+
+
+mcp = BeaconServer(
     "beaconmcp",
     instructions=_build_instructions(),
     website_url="https://github.com/Showdown76py/BeaconMCP",
@@ -183,6 +204,7 @@ def _metric_tool(*args, **kwargs):
         async def wrapper(*f_args, **f_kwargs):
             start = time.monotonic()
             status = "ok"
+            grant = access.current_grant.get()
             ctx = f_kwargs.pop(_CTX_KW, None)
             answer = f_kwargs.pop(confirm.RESOLVE_KW, None)
             try:
@@ -197,6 +219,10 @@ def _metric_tool(*args, **kwargs):
                 except confirm.ConfirmationUnavailable:
                     status = "confirm_unavailable"
                     raise
+                _require_access(tool_name, f_kwargs)
+                if grant and not await anyio.to_thread.run_sync(grant.active):
+                    status = "revoked"
+                    raise ToolError("This session is no longer active. Sign in again.")
                 if is_coro:
                     result = await func(*f_args, **f_kwargs)
                 else:
@@ -222,7 +248,7 @@ def _metric_tool(*args, **kwargs):
                 audit.emit(
                     "tool.call", tool=tool_name, status=status,
                     duration_ms=round(latency, 1),
-                    client_id=current_client_id(), args=audit.compact_args(f_kwargs),
+                    client_id=grant.client_id if grant else current_client_id(), args=audit.compact_args(f_kwargs),
                 )
 
         wrapper.__annotations__ = {**getattr(func, "__annotations__", {}), _CTX_KW: Context}
@@ -240,6 +266,8 @@ mcp.tool = _metric_tool
 @mcp.resource("beaconmcp://infrastructure")
 def get_infrastructure() -> str:
     """Infrastructure context: node topology, naming conventions, and access constraints."""
+    if access.current_role(config.server.access) != "admin":
+        return "Infrastructure notes require administrator access."
     if not config.infrastructure:
         return "No infrastructure context configured."
 
@@ -251,6 +279,8 @@ def get_infrastructure() -> str:
 @mcp.prompt()
 def beaconmcp_context() -> str:
     """Inject infrastructure context: topology and capability-aware diagnostic workflow."""
+    if access.current_role(config.server.access) != "admin":
+        return "Use the available inventory and health tools. Check each node and task before reporting success."
     topology_lines: list[str] = []
     if config.pve_nodes:
         topology_lines.append(

@@ -35,23 +35,9 @@
         <p>{{ kinds|join(" · ") or "BeaconMCP" }}</p>
       </div>
     </div>
-    <p class="auth-scope">Requested access</p>
-    <ul class="auth-permissions">
-      <li>{{ "Read infrastructure status" if kinds else "Read service information" }}</li>
-      {% if "Proxmox" in kinds %}
-      <li>Manage VMs, containers, backups and files</li>
-      {% endif %}
-      {% if "SSH" in kinds or "Proxmox" in kinds %}
-      <li>Run shell commands on {{ shell_targets }}</li>
-      {% endif %}
-      {% if "BMC" in kinds %}
-      <li>Power off or reset physical servers
-        {% if power_confirmed %}
-        <small>{{ "Requires confirmation in a compatible client" if strict else "Confirmed in your client when it supports it" }}</small>
-        {% endif %}
-      </li>
-      {% endif %}
-      {% if self_updates %}<li>Update and restart BeaconMCP</li>{% endif %}
+    <p class="auth-scope" id="scope-title">Requested access{% if approved and role %} · {{ role|capitalize }}{% endif %}</p>
+    <ul class="auth-permissions" id="scope-items">
+      {% for item in permissions %}<li>{{ item }}</li>{% endfor %}
     </ul>
 
     <section id="step-verify"{% if approved %} hidden{% endif %}>
