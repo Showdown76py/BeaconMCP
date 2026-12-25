@@ -946,7 +946,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     #
     # In-memory and single-use on purpose: a ticket that survives a restart
     # would be a standing authorization nobody asked for.
-    pending_authorizations: dict[str, tuple[dict[str, str], float]] = {}
+    pending_authorizations: dict[str, tuple[dict[str, str], float, bool]] = {}
     PENDING_AUTHORIZATION_TTL = 600.0
 
     # ticket -> sso user client that takes an unowned open dcr client on
@@ -955,16 +955,16 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
 
     def _prune_pending() -> None:
         now = time.time()
-        for key in [k for k, (_, exp) in pending_authorizations.items() if now >= exp]:
+        for key in [k for k, (_, exp, _) in pending_authorizations.items() if now >= exp]:
             del pending_authorizations[key]
         for key in [k for k in pending_binds if k not in pending_authorizations]:
             del pending_binds[key]
 
-    def _issue_pending(normalized: dict[str, str]) -> tuple[str, float]:
+    def _issue_pending(normalized: dict[str, str], *, via_oidc: bool = False) -> tuple[str, float]:
         _prune_pending()
         ticket = secrets.token_urlsafe(32)
         expires_at = time.time() + PENDING_AUTHORIZATION_TTL
-        pending_authorizations[ticket] = (dict(normalized), expires_at)
+        pending_authorizations[ticket] = (dict(normalized), expires_at, via_oidc)
         return ticket, expires_at
 
     def _consume_pending(ticket: str) -> dict[str, str] | None:
@@ -972,17 +972,17 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         entry = pending_authorizations.pop(ticket, None)
         if entry is None:
             return None
-        params, expires_at = entry
+        params, expires_at, _ = entry
         return params if time.time() < expires_at else None
 
-    def _peek_pending(ticket: str) -> dict[str, str] | None:
+    def _peek_pending(ticket: str) -> tuple[dict[str, str], bool] | None:
         """Read a ticket without spending it (passkey enrolment mid-screen)."""
         _prune_pending()
         entry = pending_authorizations.get(ticket)
         if entry is None:
             return None
-        params, expires_at = entry
-        return params if time.time() < expires_at else None
+        params, expires_at, via_oidc = entry
+        return (params, via_oidc) if time.time() < expires_at else None
 
     def _passkey_owner(client_id: str) -> str:
         """Client whose passkeys guard ``client_id``.
@@ -1181,16 +1181,9 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
 
     def _authorize_approved(
         request: Request, normalized: dict[str, str], *, as_json: bool = False,
-        bind_owner: str | None = None,
+        bind_owner: str | None = None, via_oidc: bool = False,
     ) -> Response:
-        """Second factor cleared: hand the operator the confirmation screen.
-
-        ``as_json`` forces the JSON shape for callers that are JSON-only by
-        construction (the passkey endpoints), independently of whether the
-        client remembered to send the mode header. ``bind_owner`` is applied
-        at finalize, once the human clicked.
-        """
-        ticket, ticket_expires_at = _issue_pending(normalized)
+        ticket, ticket_expires_at = _issue_pending(normalized, via_oidc=via_oidc)
         if bind_owner is not None:
             pending_binds[ticket] = bind_owner
         access_expires_at = time.time() + TokenStore.TOKEN_TTL
@@ -1480,7 +1473,9 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             "auth.authorize.2fa", client_id=client_id, via="oidc",
             sub=str(claims.get("sub")), rule=rule, ip=ip,
         )
-        response = _authorize_approved(request, normalized, bind_owner=bind_owner)
+        response = _authorize_approved(
+            request, normalized, bind_owner=bind_owner, via_oidc=True,
+        )
         response.delete_cookie(OIDC_COOKIE, path=OIDC_COOKIE_PATH)
         return response
 
@@ -1683,15 +1678,16 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         if ticket in pending_authorizations:
             await asyncio.to_thread(client_store.read_current)
         # final consent can spend the ticket while the registry is being read
-        normalized = _peek_pending(ticket)
-        if normalized is None:
+        pending = _peek_pending(ticket)
+        if pending is None:
             return JSONResponse(
                 {"ok": False, "error": "This approval expired. Start again."},
                 status_code=400,
             )
+        normalized, via_oidc = pending
         client_id = normalized["client_id"]
         owner = client_store.identity_for(client_id)
-        if owner is None or not _builtin_factors(client_id):
+        if via_oidc or owner is None or not _builtin_factors(client_id):
             return JSONResponse(
                 {"ok": False, "error": "Passkey registration is unavailable for this account."},
                 status_code=403,

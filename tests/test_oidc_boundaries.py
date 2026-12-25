@@ -114,3 +114,25 @@ async def test_dashboard_sso_does_not_open_a_session_on_future_auth_time(provide
         callback = await _idp_round_trip(browser, idp, "/app/sso", {"reauth": "1"})
         assert callback.status_code == 303
         assert browser.cookies["beaconmcp_session"]
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+async def test_oidc_consent_does_not_authorize_local_passkey_enrollment(
+    provider, tmp_path, monkeypatch, dynamic,
+):
+    from test_oidc import _authorize_params, _browser, _build
+    from test_sso_identity import _idp_round_trip, _ticket
+
+    idp, _ = provider
+    app, owner = _build(tmp_path, monkeypatch, dynamic=dynamic)
+    async with _browser(app) as browser:
+        approved = await _idp_round_trip(
+            browser, idp, "/oauth/oidc/start", _authorize_params(owner),
+        )
+        ticket = _ticket(approved)
+        for action in ("options", "verify"):
+            denied = await browser.post(f"/oauth/passkey/register/{action}", json={"ticket": ticket})
+            assert denied.status_code == 403
+            assert not denied.json()["ok"]
+        final = await browser.post("/oauth/authorize/finalize", data={"ticket": ticket})
+        assert final.status_code == 302 and "code=" in final.headers["location"]
