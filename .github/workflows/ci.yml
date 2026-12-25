@@ -31,10 +31,12 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
@@ -42,7 +44,9 @@ jobs:
       - name: Install dependencies
         # constraints.txt is the dependency set the self-update and the
         # installer use, so CI tests exactly that.
-        run: pip install -e ".[wizard,dev]" -c constraints.txt
+        run: |
+          python -m pip install -e ".[wizard,dev]" -c constraints.txt
+          python -m pip check
 
       - name: Lint
         run: ruff check src/ tests/
@@ -50,14 +54,25 @@ jobs:
       - name: Test
         run: pytest -q
 
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Test browser controllers
+        run: node --test tests/frontend/*.test.cjs
+
   # beaconmcp.yaml.example is the documented schema. If a config key is renamed
   # in the loader without updating the template, this catches it.
   config:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
           cache: pip
@@ -89,16 +104,18 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
           cache: pip
 
       - name: Build sdist + wheel
         run: |
-          pip install build
+          python -m pip install build -c constraints.txt
           python -m build
 
       - name: Assert packaged data files are present
@@ -106,18 +123,31 @@ jobs:
           python - <<'PY'
           import pathlib, sys, zipfile
 
-          names = zipfile.ZipFile(next(pathlib.Path("dist").glob("*.whl"))).namelist()
-          for prefix in ("beaconmcp/assets/logo.webp",
-                         "beaconmcp/dashboard/templates/",
-                         "beaconmcp/dashboard/static/"):
-              if not any(n.startswith(prefix) for n in names):
-                  sys.exit(f"wheel is missing {prefix}")
+          with zipfile.ZipFile(next(pathlib.Path("dist").glob("*.whl"))) as wheel:
+              names = set(wheel.namelist())
+              assets = {
+                  "logo.webp", "favicon.svg", "apple-touch-icon.png",
+                  "favicon-16.png", "favicon-32.png", "mark.svg",
+                  "mark-light.svg", "mark-dark.svg",
+                  "wordmark-light.svg", "wordmark-dark.svg", "wordmark-mono.svg",
+              }
+              required = {f"beaconmcp/assets/{asset}" for asset in assets}
+              required.add("beaconmcp/health.py")
+              for package in ("dashboard/templates", "dashboard/static", "proxmox/apps"):
+                  files = list((pathlib.Path("src/beaconmcp") / package).rglob("*"))
+                  if not any(path.is_file() for path in files):
+                      sys.exit(f"missing sources in {package}")
+                  required.update(path.relative_to("src").as_posix() for path in files if path.is_file())
+              missing = sorted(path for path in required if path not in names or not wheel.read(path))
+              if missing:
+                  sys.exit(f"wheel is missing {missing}")
           PY
 
       - name: Install the wheel in a clean env and smoke-test the CLI
         run: |
           python -m venv /tmp/smoke
           /tmp/smoke/bin/pip install dist/*.whl -c constraints.txt
+          /tmp/smoke/bin/pip check
           /tmp/smoke/bin/beaconmcp --help
 
       # --help and validate-config never import the MCP SDK, so exercise the
@@ -138,28 +168,45 @@ jobs:
   docker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: docker/setup-buildx-action@v4
-
-      - name: Build the image (no push)
-        uses: docker/build-push-action@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          context: .
-          push: false
-          load: true
-          tags: beaconmcp:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          persist-credentials: false
 
-      - name: Smoke-test the entrypoint
-        run: docker run --rm beaconmcp:ci --help
+      - name: Validate Compose and build the image
+        run: |
+          cp .env.example .env
+          cp beaconmcp.yaml.example beaconmcp.yaml
+          docker compose config --quiet
+          docker build --tag beaconmcp:ci .
+
+      - name: Reopen the private state volume in fresh containers
+        shell: bash
+        run: |
+          state=$(docker volume create)
+          trap 'docker volume rm "$state"' EXIT
+          opts=(--rm --network none --read-only --tmpfs /tmp:mode=1777,nosuid,nodev
+                --cap-drop ALL --security-opt no-new-privileges:true -v "$state:/state")
+          docker run "${opts[@]}" beaconmcp:ci --help
+          docker run "${opts[@]}" beaconmcp:ci auth create --name ci-first >/dev/null
+          docker run "${opts[@]}" beaconmcp:ci auth create --name ci-second >/dev/null
+          clients=$(docker run "${opts[@]}" beaconmcp:ci auth list)
+          grep -q 'ci-first' <<< "$clients"
+          grep -q 'ci-second' <<< "$clients"
+          docker run "${opts[@]}" --entrypoint python beaconmcp:ci -c '
+          import os, stat
+          from importlib.resources import files
+          assert os.geteuid() == 10001
+          assert stat.S_IMODE(os.stat("/state/clients.json").st_mode) == 0o600
+          for name in ("assets/mark.svg", "assets/logo.webp", "assets/apple-touch-icon.png",
+                       "dashboard/static/login.js", "proxmox/apps/vm_panel.html"):
+              assert files("beaconmcp").joinpath(name).read_bytes(), name
+          '
 
       # The image sets BEACONMCP_CONFIG=/config/beaconmcp.yaml and the server
       # module loads the config at import, so mount the example there.
       - name: Import the server module inside the image
         run: |
-          docker run --rm --entrypoint python \
+          docker run --rm --network none --read-only --tmpfs /tmp -v /state --entrypoint python \
             -v "$PWD/beaconmcp.yaml.example:/config/beaconmcp.yaml:ro" \
             -e BEACONMCP_SESSION_KEY=MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA= \
             -e GEMINI_API_KEY=ci-dummy -e PVE1_TOKEN_SECRET=ci-dummy \

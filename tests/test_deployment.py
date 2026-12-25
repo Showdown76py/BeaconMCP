@@ -92,3 +92,18 @@ def test_docker_context_starts_from_an_allowlist():
     assert "!src/beaconmcp/proxmox/apps/*.html" in rules
     assert "!src/beaconmcp/assets/client_logos/simpleicons/_meta.json" in rules
     assert json.loads((ROOT / "src/beaconmcp/assets/client_logos/simpleicons/_meta.json").read_text())
+
+
+def test_ci_runs_browser_controllers_and_checks_assets_and_container_state():
+    jobs = yaml.safe_load((ROOT / ".github/workflows/ci.yml").read_text())["jobs"]
+    steps = [step for job in jobs.values() for step in job["steps"]]
+    commands = "\n".join(step.get("run", "") for step in steps)
+    assert "node --test tests/frontend/*.test.cjs" in commands
+    assert "logo.webp" in commands and "apple-touch-icon.png" in commands and "mark.svg" in commands
+    assert "docker volume create" in commands and "auth create" in commands and "auth list" in commands
+    for step in steps:
+        if "uses" in step:
+            owner, sha = step["uses"].split("@")
+            assert len(sha) == 40 and int(sha, 16)
+            if owner == "actions/checkout":
+                assert not step["with"]["persist-credentials"]
