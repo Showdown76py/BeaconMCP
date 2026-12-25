@@ -7,12 +7,33 @@ services:
     container_name: beaconmcp
     restart: unless-stopped
     network_mode: host
+    init: true
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:mode=1777,nosuid,nodev
     env_file:
       - .env
+    environment:
+      BEACONMCP_CONFIG: /config/beaconmcp.yaml
+      BEACONMCP_CLIENTS_FILE: /state/clients.json
+      BEACONMCP_TOKENS_DB: /state/tokens.db
+      BEACONMCP_DASHBOARD_DB: /state/dashboard.db
+      BEACONMCP_AUDIT_LOG: /state/audit.log
     volumes:
-      - ./beaconmcp.yaml:/config/beaconmcp.yaml:ro
-      - beaconmcp-state:/state
-      # - /root/.ssh:/home/beaconmcp/.ssh:ro
+      - type: bind
+        source: ./beaconmcp.yaml
+        target: /config/beaconmcp.yaml
+        read_only: true
+        bind:
+          create_host_path: false
+      # registry replacement and sqlite sidecars need a writable directory
+      - type: volume
+        source: beaconmcp-state
+        target: /state
 
 volumes:
   beaconmcp-state:

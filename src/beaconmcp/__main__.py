@@ -9,6 +9,8 @@ from typing import Any
 
 from dotenv import load_dotenv
 
+from .health import MARKER, local_health_url as _local_health_url, matches as _healthy
+
 # load_dotenv MUST run before importing server, because server.py
 # triggers Config.from_env() at import time
 load_dotenv()
@@ -459,24 +461,13 @@ def _cmd_check_startup(args):
                         return await http.get("/health")
 
             response = asyncio.run(_probe())
-            if response.status_code != 200:
-                raise RuntimeError(f"/health answered HTTP {response.status_code}")
+            if not _healthy(response.status_code, response.content):
+                raise RuntimeError(f"Unexpected /health response (HTTP {response.status_code})")
         except Exception:  # noqa: BLE001 -- report whatever broke, then fail
             traceback.print_exc()
             print("ERROR: the server does not start with this configuration.", file=sys.stderr)
             sys.exit(1)
     print("OK: configuration loads, every module imports and /health answers.")
-
-
-def _local_health_url(host: str, port: int) -> str:
-    """Where a process on this machine reaches our own /health."""
-    if host in ("", "0.0.0.0"):
-        host = "127.0.0.1"
-    elif host == "::":
-        host = "::1"
-    if ":" in host and not host.startswith("["):
-        host = f"[{host}]"
-    return f"http://{host}:{port}/health"
 
 
 def _cmd_serve(args):
@@ -1928,7 +1919,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         }, status_code=201)
 
     async def health(_request: Request) -> Response:
-        return JSONResponse({"status": "ok", "server": "beaconmcp"})
+        return JSONResponse(MARKER)
 
     async def metrics(_request: Request) -> Response:
         # Prometheus text exposition format. Unauthenticated by design --

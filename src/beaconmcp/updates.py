@@ -997,8 +997,7 @@ expect_head() {
   fi
 }
 healthy() {
-  "$py" -c 'import sys, urllib.request as u; u.build_opener(u.ProxyHandler({})).open(sys.argv[1], timeout=3).read()' \
-    "$url" >/dev/null 2>&1
+  "$py" -m beaconmcp.health "$url" >/dev/null 2>&1
 }
 ident() {
   values=$(systemctl show -p MainPID -p NRestarts "$service" 2>/dev/null) || return 1

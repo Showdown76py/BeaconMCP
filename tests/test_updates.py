@@ -1082,7 +1082,7 @@ def _run_watchdog(
         f'echo "$PIP_CONSTRAINT $PIP_BUILD_CONSTRAINT" >> {tmp_path / "pip-env.log"}\n'
         + pip_body,
     )
-    # Stands in for "$py -c <probe> <url>": healthy or not, by exit code.
+    # the shell reads only the exit status
     probe = _exe(bindir / "fake-python", probe_body)
     status = checkout / updates.STATUS_FILE
     proc = subprocess.run(
@@ -1181,6 +1181,7 @@ def test_watchdog_does_not_undo_a_newer_update(tmp_path, checkout, upstream):
 
 
 def test_watchdog_script_survives_systemd_expansion():
+    assert '"$py" -m beaconmcp.health "$url"' in updates._WATCHDOG_SCRIPT
     # PID 1 expands ${VAR} and collapses $$ in a transient unit's ExecStart,
     # script text included: ${10} once reached sh as an empty settle.
     assert "${" not in updates._WATCHDOG_SCRIPT

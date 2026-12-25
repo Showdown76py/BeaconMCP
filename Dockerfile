@@ -12,11 +12,9 @@ WORKDIR /build
 COPY pyproject.toml README.md constraints.txt ./
 COPY src ./src
 
-# Constrain the isolated build environment (pins hatchling): pip >= 25.3 reads
-# PIP_BUILD_CONSTRAINT, older pips PIP_CONSTRAINT.
-RUN pip install --upgrade pip build \
- && PIP_CONSTRAINT=/build/constraints.txt PIP_BUILD_CONSTRAINT=/build/constraints.txt \
-    python -m build --wheel --outdir /dist
+# build isolation needs its own constraints
+RUN PIP_CONSTRAINT=/build/constraints.txt PIP_BUILD_CONSTRAINT=/build/constraints.txt \
+    python -m pip wheel --no-deps --wheel-dir /dist .
 
 
 FROM python:3.13-slim AS runtime
@@ -26,6 +24,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     BEACONMCP_CONFIG=/config/beaconmcp.yaml \
     BEACONMCP_DASHBOARD_DB=/state/dashboard.db \
+    BEACONMCP_TOKENS_DB=/state/tokens.db \
+    BEACONMCP_AUDIT_LOG=/state/audit.log \
     BEACONMCP_CLIENTS_FILE=/state/clients.json
 
 RUN apt-get update \
@@ -39,10 +39,11 @@ COPY --from=builder /dist/*.whl /tmp/
 # constraints.txt pins every dependency to the set CI tested.
 COPY constraints.txt /tmp/constraints.txt
 RUN pip install /tmp/*.whl -c /tmp/constraints.txt \
+ && python -m pip check \
  && rm -f /tmp/*.whl /tmp/constraints.txt
 
-RUN mkdir -p /config /state \
- && chown -R beaconmcp:beaconmcp /config /state
+RUN install -d -m 0700 -o beaconmcp -g beaconmcp /state \
+ && install -d -m 0755 /config /app
 
 USER beaconmcp
 WORKDIR /app
@@ -50,8 +51,7 @@ WORKDIR /app
 EXPOSE 8420
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD python -c "import urllib.request,sys; urllib.request.urlopen('http://127.0.0.1:8420/health', timeout=3).read(); sys.exit(0)" \
-  || exit 1
+  CMD ["python", "-m", "beaconmcp.health"]
 
 ENTRYPOINT ["beaconmcp"]
 CMD ["serve"]
