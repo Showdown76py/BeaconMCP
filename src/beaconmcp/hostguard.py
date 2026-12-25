@@ -11,13 +11,13 @@ authorize page as the anti-phishing cue, and the dashboard session cookies.
 Without this guard a DNS-rebinding page (or any proxy that relays an
 arbitrary ``Host``) gets a full ``/app`` session under an attacker-chosen
 hostname while ``/mcp`` correctly answers 421. This middleware sits at the
-top of the stack and applies the same allowlist, with the same matching
-rules as the SDK, to every HTTP request.
+top of the stack and applies the same allowlist with stricter port validation.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Collection, Iterable, Sequence
 
 from starlette.requests import HTTPConnection
@@ -32,7 +32,7 @@ logger = logging.getLogger("beaconmcp")
 
 
 def host_allowed(host: str | None, allowed_hosts: Iterable[str]) -> bool:
-    """Match a ``Host`` value the way the SDK does.
+    """Match an exact authority or an explicitly allowed host with a port.
 
     An entry matches exactly, or, when it ends in ``:*``, matches any port on
     that host (``127.0.0.1:*`` accepts ``127.0.0.1:8420`` but not a bare
@@ -41,9 +41,11 @@ def host_allowed(host: str | None, allowed_hosts: Iterable[str]) -> bool:
     if not host:
         return False
     for allowed in allowed_hosts:
-        if host == allowed:
-            return True
-        if allowed.endswith(":*") and host.startswith(allowed[:-2] + ":"):
+        if allowed.endswith(":*"):
+            base, sep, port = host.rpartition(":")
+            if sep and base == allowed[:-2] and re.fullmatch(r"[0-9]{1,5}", port):
+                return 0 < int(port) <= 65535
+        elif host == allowed:
             return True
     return False
 
@@ -94,7 +96,8 @@ class HostGuardMiddleware:
         # HTTPConnection is the Request without a body: ``.headers`` and
         # ``.client`` are exactly what forwarded_host() reads.
         conn = HTTPConnection(scope)
-        raw_host = conn.headers.get("host")
+        authorities = conn.headers.getlist("host")
+        raw_host = authorities[0] if len(authorities) == 1 else None
         if not host_allowed(raw_host, self.allowed_hosts):
             await self._reject(conn, "Host", raw_host, scope, receive, send)
             return
@@ -118,16 +121,19 @@ class HostGuardMiddleware:
         receive: Receive,
         send: Send,
     ) -> None:
-        # Same wording as the SDK's TransportSecurityMiddleware on /mcp, with
-        # the value and the peer: a 421 on every route is otherwise a blind
-        # spot when allowed_hosts is one entry short.
+        # paths can contain transfer or registration credentials
+        path = scope.get("path")
+        if path not in {"/", "/mcp", "/app/login", "/oauth/authorize", "/oauth/token"}:
+            path = "<redacted>"
+        if value and not re.fullmatch(r"[A-Za-z0-9.:_\[\]-]{1,260}", value):
+            value = "<malformed>"
         logger.warning(
             "Invalid Host header: %s (%s, from %s, %s %s)",
             value or "<missing>",
             header,
             conn.client.host if conn.client else "unknown peer",
             scope.get("method", "?"),
-            scope.get("path", "?"),
+            path,
         )
         response = Response("Invalid Host header", status_code=421)
         await response(scope, receive, send)

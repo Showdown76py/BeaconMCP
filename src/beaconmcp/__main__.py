@@ -835,9 +835,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         return client_ip(request, tuple(config.server.trusted_proxies))
 
     def _issuer(request: Request) -> str:
-        # X-Forwarded-Host / -Proto are only trusted from a declared proxy;
-        # otherwise the request's own Host and scheme win (see ratelimit).
-        # The host is guaranteed allowlisted by HostGuardMiddleware.
+        # host needs an explicit proxy, scheme also supports local TLS terminators
         trusted = tuple(config.server.trusted_proxies)
         scheme = forwarded_scheme(request, trusted)
         host_header = forwarded_host(request, trusted)

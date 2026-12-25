@@ -173,3 +173,29 @@ async def test_forwarded_host_rejection_names_the_forwarded_value(caplog) -> Non
             )
     msgs = [r.getMessage() for r in caplog.records if "Invalid Host header" in r.getMessage()]
     assert msgs == ["Invalid Host header: attacker.test (X-Forwarded-Host, from 10.1.2.3, GET /)"]
+
+
+@pytest.mark.parametrize("port", ["", "0", "99999", "123456", "-1", "3.5", "8/other", "*", " 80", "٢٣"])
+def test_wildcard_host_still_requires_a_tcp_port(port):
+    for base in ("127.0.0.1", "[::1]"):
+        assert not host_allowed(f"{base}:{port}", ALLOWED)
+    assert host_allowed("[::1]:65535", ALLOWED)
+
+
+async def test_multiple_authorities_are_ambiguous():
+    async with _client(_app()) as client:
+        response = await client.get("/", headers=[("Host", "beacon.example"), ("Host", "invalid.example")])
+    assert response.status_code == 421
+
+
+@pytest.mark.parametrize("path", [
+    "/transfers/upload/fixture-private", "/transfers/download/fixture-private",
+    "/oauth/register/c/fixture-private", "/mcp/c/fixture-private", "/unknown/fixture-private",
+])
+async def test_rejection_omits_raw_paths_and_malformed_host_content(caplog, path):
+    with caplog.at_level("WARNING", logger="beaconmcp"):
+        async with _client(_app()) as client:
+            response = await client.get(path, headers={"Host": "invalid/fixture-private"})
+    assert response.status_code == 421
+    assert "Invalid Host header" in caplog.text
+    assert "fixture-private" not in caplog.text

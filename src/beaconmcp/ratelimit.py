@@ -421,4 +421,5 @@ def forwarded_scheme(request: object, trusted_proxies: tuple[str, ...]) -> str:
                 f"flag follow it.",
             )
             return own_scheme
-    return fwd.split(",")[0].strip() or own_scheme
+    scheme = fwd.split(",", 1)[0].strip().lower()
+    return scheme if scheme in ("http", "https") else own_scheme

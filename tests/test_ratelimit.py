@@ -304,3 +304,15 @@ def test_forwarded_host_honoured_does_not_warn(caplog, monkeypatch):
     with caplog.at_level("WARNING", logger="beaconmcp"):
         assert forwarded_host(req, ("10.0.0.0/8",)) == "beacon.example"
     assert not caplog.records
+
+
+@pytest.mark.parametrize(("header", "expected"), [
+    ("HTTPS", "https"), ("https, http", "https"),
+    ("https://example.invalid", "http"), ("http+unix", "http"), ("https:invalid", "http"),
+])
+def test_forwarded_scheme_only_allows_web_schemes(header, expected):
+    from beaconmcp.ratelimit import forwarded_scheme
+
+    request = _SchemeReq("127.0.0.1", header)
+    assert forwarded_scheme(request, ()) == expected
+    assert forwarded_scheme(request, ("127.0.0.1",)) == expected
