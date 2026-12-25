@@ -6,7 +6,9 @@ import re
 import ssl
 import threading
 import time
-from typing import Any
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, TypeVar
 
 from proxmoxer import ProxmoxAPI
 from requests.adapters import HTTPAdapter
@@ -30,11 +32,35 @@ _logger = logging.getLogger("beaconmcp.proxmox")
 _SAFE_PATH_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@+-]*$")
 
 
+# pstart gains a ninth hex digit on long-running hosts
+_UPID = re.compile(
+    r"UPID:([A-Za-z0-9][A-Za-z0-9-]*):[A-Fa-f0-9]{8}:[A-Fa-f0-9]{8,9}:[A-Fa-f0-9]{8}:"
+    r"[A-Za-z0-9._~+@!-]+:[A-Za-z0-9._~+@!-]*:[A-Za-z0-9._~+@!-]+:"
+)
+
+
+def valid_upid(node: str, upid: Any) -> bool:
+    match = _UPID.fullmatch(upid) if isinstance(upid, str) and len(upid) <= 512 else None
+    return match is not None and match[1] == node
+
+
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+MAX_PARALLEL = 8
+
+
+def parallel_map(fn: Callable[[_T], _R], items: list[_T]) -> list[_R]:
+    if len(items) <= 1:
+        return [fn(item) for item in items]
+    with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL, len(items))) as pool:
+        return list(pool.map(fn, items))
+
+
 class UnsafePathSegmentError(ValueError):
     """Raised when a caller-supplied value would escape its path segment."""
 
 
-def _split_api_path(path: str) -> list[str]:
+def _split_api_path(path: str, *, task_node: str | None = None) -> list[str]:
     """Split an API path into segments, rejecting anything traversal-shaped.
 
     Raises :class:`UnsafePathSegmentError` with the offending segment so the
@@ -42,8 +68,11 @@ def _split_api_path(path: str) -> list[str]:
     against an endpoint nobody asked for.
     """
     parts = [p for p in path.strip("/").split("/")]
-    for part in parts:
-        if not _SAFE_PATH_SEGMENT.match(part):
+    for index, part in enumerate(parts):
+        if (task_node and index == 3 and parts[:3] == ["nodes", task_node, "tasks"]
+                and parts[4:] == ["status"] and valid_upid(task_node, part)):
+            continue
+        if not _SAFE_PATH_SEGMENT.fullmatch(part):
             raise UnsafePathSegmentError(
                 f"illegal Proxmox API path segment {part!r} in {path!r}: "
                 "segments must match [A-Za-z0-9][A-Za-z0-9._@+-]* "
@@ -158,7 +187,7 @@ class ProxmoxClient:
         the descriptive error message.
         """
         try:
-            parts = _split_api_path(path)
+            parts = _split_api_path(path, task_node=node_name if method == "get" else None)
         except UnsafePathSegmentError as e:
             _logger.warning("rejected Proxmox API call on %s: %s", node_name, e)
             return {"error": str(e)}

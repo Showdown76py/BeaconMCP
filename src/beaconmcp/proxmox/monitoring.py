@@ -6,6 +6,7 @@ from mcp.server.mcpserver import MCPServer
 
 from ..utils import filter_fields
 from .client import ProxmoxClient
+from .tasks import list_tasks, task_entries, task_status
 
 
 def register_monitoring_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
@@ -187,29 +188,14 @@ def register_monitoring_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         Set 'source' to 'syslog' for system logs or 'tasks' for Proxmox task logs.
         Adjust 'limit' to control how many log lines to return (default 50, max 500).
         """
-        limit = min(limit, 500)
-
+        limit = min(500, max(1, limit))
         if source == "tasks":
-            data = client.get(node, f"nodes/{node}/tasks", limit=limit)
-            if isinstance(data, dict) and "error" in data:
-                return data
-            if isinstance(data, list):
-                return {
-                    "node": node,
-                    "source": "tasks",
-                    "entries": [
-                        {
-                            "upid": t.get("upid"),
-                            "type": t.get("type"),
-                            "status": t.get("status"),
-                            "user": t.get("user"),
-                            "starttime": t.get("starttime"),
-                            "endtime": t.get("endtime"),
-                        }
-                        for t in data
-                    ],
-                }
-            return {"node": node, "source": "tasks", "entries": [], "raw": str(data)}
+            entries = task_entries(client, node, limit)
+            if len(entries) == 1 and "error" in entries[0]:
+                return entries[0]
+            return {"node": node, "source": "tasks", "entries": entries}
+        if source != "syslog":
+            return {"error": "Use 'syslog' or 'tasks' for source."}
 
         # syslog
         data = client.get(node, f"nodes/{node}/syslog", limit=limit)
@@ -225,36 +211,22 @@ def register_monitoring_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
 
     @mcp.tool()
     def proxmox_get_tasks(node: str = "", limit: int = 20, fields: list[str] | None = None) -> dict[str, Any]:
-        """List recent Proxmox tasks across the cluster: migrations, backups, VM operations.
+        """List active and archived tasks, up to 1–500 per node.
 
-        Use to check what operations have been running or to investigate failed tasks.
-        Omit 'node' to list tasks from all configured nodes.
-        Pass ``fields=[...]`` to trim each entry to only the keys you need
-        (e.g. ``["upid", "status"]``).
-        Returns: {"tasks": {"<node>": [{upid, type, status, user, starttime,
-        endtime}]}, "total": N}. Per-node errors appear as {"error": "..."}
-        entries in that node's list.
+        Omit node for all configured nodes. Returns tasks grouped by node
+        and a total of valid entries. Each entry includes upid, node, type,
+        id, status, exitstatus, state, user, starttime and endtime. Use fields
+        to project these keys. Errors remain visible even with a projection.
         """
-        target_nodes = [node] if node else client.configured_nodes
-        by_node: dict[str, list[dict[str, Any]]] = {}
-        total = 0
+        return list_tasks(client, node, limit, fields)
 
-        for n in target_nodes:
-            entries: list[dict[str, Any]] = []
-            data = client.get(n, f"nodes/{n}/tasks", limit=limit)
-            if isinstance(data, dict) and "error" in data:
-                entries.append({"error": data["error"]})
-            elif isinstance(data, list):
-                for t in data:
-                    entries.append({
-                        "upid": t.get("upid"),
-                        "type": t.get("type"),
-                        "status": t.get("status"),
-                        "user": t.get("user"),
-                        "starttime": t.get("starttime"),
-                        "endtime": t.get("endtime"),
-                    })
-            by_node[n] = filter_fields(entries, fields)
-            total += sum(1 for e in entries if "upid" in e)
+    @mcp.tool()
+    def proxmox_task_status(node: str, upid: str) -> dict[str, Any]:
+        """Check one Proxmox task using its original node and full UPID.
 
-        return {"tasks": by_node, "total": total}
+        Read once after submitting a lifecycle action. State is running,
+        succeeded, warning, failed, cancelled or unknown. Only a stopped
+        worker with exitstatus OK confirms success. On lookup failure,
+        check proxmox_get_tasks before repeating the original action.
+        """
+        return task_status(client, node, upid)

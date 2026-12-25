@@ -1000,7 +1000,7 @@ def test_every_registered_tool_is_gated_or_deliberately_not():
         "bmc_power_on", "bmc_power_status", "bmc_server_info",
         "cluster_health", "cluster_overview", "cluster_overview_interactive",
         "proxmox_backup_create", "proxmox_backup_list",
-        "proxmox_get_logs", "proxmox_get_tasks",
+        "proxmox_get_logs", "proxmox_get_tasks", "proxmox_task_status",
         "proxmox_list_nodes", "proxmox_list_transfers", "proxmox_list_vms",
         "proxmox_logs_panel", "proxmox_network_config", "proxmox_node_status",
         "proxmox_read_file", "proxmox_snapshot_create", "proxmox_snapshot_list",

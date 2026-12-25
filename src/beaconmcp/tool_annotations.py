@@ -55,6 +55,7 @@ TOOL_ANNOTATIONS: dict[str, ToolAnnotations] = {
     "proxmox_vm_status": _read(),
     "proxmox_get_logs": _read(),
     "proxmox_get_tasks": _read(),
+    "proxmox_task_status": _read(),
     "proxmox_vm_panel": _read(),
     "proxmox_logs_panel": _read(),
     "proxmox_storage_status": _read(),

@@ -22,40 +22,13 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
-from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
 from ..config import Config
 from ..utils import filter_fields
-from .client import ProxmoxClient
-
-
-# ---------------------------------------------------------------------------
-# Internal helpers
-# ---------------------------------------------------------------------------
-
-# Cap on concurrent Proxmox/BMC fan-outs. Small homelab clusters (3-10 nodes)
-# fit comfortably; bigger clusters still benefit from parallelism without
-# hammering the API with hundreds of simultaneous TLS handshakes.
-_MAX_PARALLEL = 8
-
-
-def _parallel_map(fn: Any, items: list[Any]) -> list[Any]:
-    """Run ``fn(item)`` for each item in parallel threads, preserving order.
-
-    Keeps aggregator fan-out roughly linear in the slowest node rather than
-    serial sum-of-all-nodes. Errors bubble back as the function's normal
-    return shape (each helper already returns error dicts inline), so we
-    don't catch here.
-    """
-    if not items:
-        return []
-    if len(items) == 1:
-        return [fn(items[0])]
-    with ThreadPoolExecutor(max_workers=min(_MAX_PARALLEL, len(items))) as ex:
-        return list(ex.map(fn, items))
+from .client import ProxmoxClient, parallel_map
 
 
 def _collect_node_summaries(client: ProxmoxClient) -> list[dict[str, Any]]:
@@ -83,7 +56,7 @@ def _collect_node_summaries(client: ProxmoxClient) -> list[dict[str, Any]]:
             }
         return {"name": node_name, "status": "unknown"}
 
-    return _parallel_map(_one, list(client.configured_nodes))
+    return parallel_map(_one, list(client.configured_nodes))
 
 
 def _collect_vm_summaries(
@@ -117,7 +90,7 @@ def _collect_vm_summaries(
         } for vm in data]
 
     rows: list[dict[str, Any]] = []
-    for chunk in _parallel_map(_one, tasks):
+    for chunk in parallel_map(_one, tasks):
         rows.extend(chunk)
     rows.sort(key=lambda v: (v.get("node", ""), v.get("vmid", 0)))
     return rows, len(rows)
@@ -150,10 +123,10 @@ def _collect_storage_summaries(client: ProxmoxClient) -> list[dict[str, Any]]:
                 "usage_pct": round(used / total * 100, 1) if total > 0 else 0,
             }
 
-        return _parallel_map(_pool, pools)
+        return parallel_map(_pool, pools)
 
     rows: list[dict[str, Any]] = []
-    for chunk in _parallel_map(_per_node, list(client.configured_nodes)):
+    for chunk in parallel_map(_per_node, list(client.configured_nodes)):
         rows.extend(chunk)
     return rows
 
@@ -409,6 +382,6 @@ def register_aggregator_tools(
                 return {"vmid": vmid, "node": n, "error": "Operation submission not confirmed."}
             return {"vmid": vmid, "node": n, "type": vm_type, "upid": upid}
 
-        results = _parallel_map(_one, unique_vmids)
+        results = parallel_map(_one, unique_vmids)
         ok = sum(1 for r in results if "upid" in r)
         return {"action": action, "total": len(results), "ok": ok, "results": results}
