@@ -11,14 +11,17 @@ import functools
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import socket
+import stat
+import tempfile
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 from pathlib import Path
-from urllib.parse import urljoin, urlparse, urlunparse
+from urllib.parse import ParseResult, urljoin, urlparse, urlunparse
 
 from starlette.requests import Request
 from starlette.responses import Response
@@ -128,6 +131,8 @@ _NEGATIVE_TTL = 3600
 # anyone with a bearer can make the server cache icons: keep it bounded
 _MAX_CACHED_LOGOS = 200
 _MAX_FAILED = 1000
+_MAX_INFLIGHT = 8
+_CACHE_NAME = re.compile(r"[0-9a-f]{32}\.(png|jpg|webp|ico)")
 _RASTER_TYPES = {
     "png": "image/png", "jpg": "image/jpeg", "webp": "image/webp", "ico": "image/x-icon",
 }
@@ -173,6 +178,20 @@ class UnsafeLogoURL(ValueError):
     pass
 
 
+def _logo_url(url: str) -> ParseResult:
+    try:
+        parsed = urlparse(url)
+        if (
+            parsed.scheme == "https" and parsed.hostname and parsed.username is None
+            and parsed.port != 0 and not parsed.netloc.endswith(":") and url.isascii()
+            and "\\" not in url and not any(ord(ch) <= 32 or ord(ch) == 127 for ch in url)
+        ):
+            return parsed
+    except ValueError as exc:
+        raise UnsafeLogoURL("invalid logo URL") from exc
+    raise UnsafeLogoURL("expected an HTTPS logo URL")
+
+
 async def _public_ip(host: str, port: int) -> str:
     """Resolve ``host`` once and return an address to connect to (SSRF).
 
@@ -210,9 +229,7 @@ async def _fetch_logo(url: str, *, transport: Any = None) -> tuple[bytes, str]:
     import httpx
 
     for _ in range(3):
-        parsed = urlparse(url)
-        if parsed.scheme != "https" or not parsed.hostname or parsed.username:
-            raise UnsafeLogoURL("logo URL must be https")
+        parsed = _logo_url(url)
         host, port = parsed.hostname, parsed.port or 443
         ip = await _public_ip(host, port)
         # connect to the checked ip, keep the name for Host, SNI and the cert
@@ -220,7 +237,7 @@ async def _fetch_logo(url: str, *, transport: Any = None) -> tuple[bytes, str]:
         headers = {
             "Accept": "image/*",
             "Accept-Encoding": "identity",
-            "Host": host if parsed.port is None else f"{host}:{port}",
+            "Host": parsed.netloc,
         }
         async with httpx.AsyncClient(
             timeout=5.0, follow_redirects=False, transport=transport, trust_env=False,
@@ -231,7 +248,7 @@ async def _fetch_logo(url: str, *, transport: Any = None) -> tuple[bytes, str]:
             ) as res:
                 if res.status_code in (301, 302, 303, 307, 308):
                     target = urljoin(url, res.headers.get("location", ""))
-                    if urlparse(target).hostname != parsed.hostname:
+                    if _logo_url(target).hostname != parsed.hostname:
                         raise UnsafeLogoURL("cross-host redirect")
                     url = target
                     continue
@@ -293,43 +310,68 @@ class LogoResolver:
         return hashlib.sha256(url.encode()).hexdigest()[:32]
 
     def _cached(self, url: str) -> str | None:
-        if self._cache_dir is None:
+        if self._cache_dir is None or self._cache_dir.is_symlink():
             return None
         key = self._key(url)
         for ext in _RASTER_TYPES:
             path = self._cache_dir / f"{key}.{ext}"
             try:
-                if time.time() - path.stat().st_mtime < _CACHE_TTL:
+                info = path.lstat()
+                if (
+                    stat.S_ISREG(info.st_mode) and info.st_size <= _MAX_LOGO_BYTES
+                    and time.time() - info.st_mtime < _CACHE_TTL
+                ):
                     return f"/oauth/logo/cached/{key}.{ext}"
             except OSError:
                 continue
         return None
 
     def _store(self, url: str, data: bytes, ext: str) -> str | None:
-        if self._cache_dir is None:
+        if (
+            self._cache_dir is None or self._cache_dir.is_symlink()
+            or ext not in _RASTER_TYPES or _sniff(data) != ext or len(data) > _MAX_LOGO_BYTES
+        ):
             return None
-        self._cache_dir.mkdir(parents=True, exist_ok=True)
+        self._cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        key = self._key(url)
+        destination = self._cache_dir / f"{key}.{ext}"
         aged: list[tuple[float, Path]] = []
         for path in self._cache_dir.iterdir():
+            if path == destination or not _CACHE_NAME.fullmatch(path.name):
+                continue
             try:
-                aged.append((path.stat().st_mtime, path))
+                info = path.lstat()
+                if stat.S_ISREG(info.st_mode):
+                    aged.append((info.st_mtime, path))
             except FileNotFoundError:  # another fill pruned it meanwhile
                 continue
         aged.sort()
         for _, stale in aged[: max(0, len(aged) - _MAX_CACHED_LOGOS + 1)]:
             stale.unlink(missing_ok=True)
-        key = self._key(url)
-        (self._cache_dir / f"{key}.{ext}").write_bytes(data)
+        fd, tmp = tempfile.mkstemp(dir=self._cache_dir)
+        try:
+            with os.fdopen(fd, "wb") as file:
+                file.write(data)
+            os.replace(tmp, destination)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
         return f"/oauth/logo/cached/{key}.{ext}"
 
     def _remote(self, url: str) -> str | None:
         """Cached URL for ``url`` now, or None after scheduling a fetch."""
-        if not url.startswith("https://") or self._cache_dir is None:
+        if self._cache_dir is None or self._cache_dir.is_symlink():
+            return None
+        try:
+            _logo_url(url)
+        except UnsafeLogoURL:
             return None
         cached = self._cached(url)
         if cached:
             return cached
-        if time.time() - self._failed.get(url, 0) < _NEGATIVE_TTL or url in self._inflight:
+        if (
+            len(self._inflight) >= _MAX_INFLIGHT or url in self._inflight
+            or time.time() - self._failed.get(url, 0) < _NEGATIVE_TTL
+        ):
             return None
         try:
             loop = asyncio.get_running_loop()
@@ -376,11 +418,13 @@ class LogoResolver:
         if website_url:
             sites.append(website_url)
         for site in sites:
-            parsed = urlparse(site)
-            if parsed.scheme == "https" and parsed.hostname:
-                got = self._remote(f"https://{parsed.hostname}/favicon.ico")
-                if got:
-                    return got
+            try:
+                parsed = _logo_url(site)
+            except UnsafeLogoURL:
+                continue
+            got = self._remote(f"https://{parsed.netloc}/favicon.ico")
+            if got:
+                return got
         return "/oauth/logo/generic"
 
     def routes(self) -> list[Route]:
@@ -404,15 +448,27 @@ class LogoResolver:
 
         async def cached(request: Request) -> Response:
             name = request.path_params["name"]
-            m = re.fullmatch(r"([0-9a-f]{32})\.(png|jpg|webp|ico)", name)
-            if not m or self._cache_dir is None:
+            m = _CACHE_NAME.fullmatch(name)
+            if (
+                not m or self._cache_dir is None or self._cache_dir.is_symlink()
+                or not hasattr(os, "O_NOFOLLOW")
+            ):
                 return Response(status_code=404)
             path = self._cache_dir / name
-            if not path.is_file():
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+                try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or time.time() - info.st_mtime >= _CACHE_TTL:
+                        return Response(status_code=404)
+                    data = os.read(fd, _MAX_LOGO_BYTES + 1)
+                finally:
+                    os.close(fd)
+            except OSError:
                 return Response(status_code=404)
-            return Response(
-                path.read_bytes(), media_type=_RASTER_TYPES[m.group(2)], headers=headers,
-            )
+            if len(data) > _MAX_LOGO_BYTES or _sniff(data) != m.group(1):
+                return Response(status_code=404)
+            return Response(data, media_type=_RASTER_TYPES[m.group(1)], headers=headers)
 
         return [
             Route("/oauth/logo/si/{slug}", si),

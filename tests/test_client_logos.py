@@ -243,3 +243,78 @@ async def test_safe_fetch_ipv6_and_explicit_port(monkeypatch) -> None:
 async def test_safe_fetch_rejects_userinfo() -> None:
     with pytest.raises(UnsafeLogoURL):
         await safe_fetch("https://user@logo.example/i.png")
+
+
+def test_malformed_site_metadata_falls_back_to_the_generic_logo(tmp_path):
+    resolver = LogoResolver(tmp_path)
+    for site in ("https://[invalid", "https://example.invalid:bad", "https://@example.invalid"):
+        assert resolver.url_for(ClientIdentity(None, "fixture"), website_url=site) == "/oauth/logo/generic"
+
+
+@pytest.mark.parametrize("value", [
+    "https://[broken", "https://logo.invalid:bad/icon", "https://@logo.invalid/icon",
+    "https://logo.invalid:0/icon", "https://logo.invalid:/icon", "https://logo.invalid/a\\b",
+])
+async def test_malformed_logo_metadata_is_rejected_before_resolution(monkeypatch, value):
+    import beaconmcp.client_identity as ci
+
+    async def no_resolution(*args):
+        pytest.fail("invalid metadata reached name resolution")
+
+    monkeypatch.setattr(ci, "_public_ip", no_resolution)
+    with pytest.raises(UnsafeLogoURL):
+        await safe_fetch(value)
+
+
+def test_remote_logo_cache_never_prunes_unrelated_files(tmp_path, monkeypatch):
+    import beaconmcp.client_identity as ci
+
+    monkeypatch.setattr(ci, "_MAX_CACHED_LOGOS", 1)
+    unrelated = tmp_path / "fixture-note"
+    unrelated.write_text("keep")
+    resolver = LogoResolver(tmp_path)
+    resolver._store("https://example.invalid/logo", PNG, "png")
+    assert unrelated.read_text() == "keep"
+
+
+def test_public_logo_route_refuses_symlinks_and_cache_writes_do_not_follow_them(tmp_path):
+    private = tmp_path / "fixture-private"
+    private.write_bytes(PNG + b"private fixture")
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    resolver = LogoResolver(cache)
+    url = "https://logo.invalid/image"
+    name = f"{resolver._key(url)}.png"
+    (cache / name).symlink_to(private)
+    with TestClient(Starlette(routes=resolver.routes())) as client:
+        assert client.get(f"/oauth/logo/cached/{name}").status_code == 404
+        assert resolver._cached(url) is None
+        resolver._store(url, PNG, "png")
+    assert private.read_bytes() == PNG + b"private fixture"
+
+
+def test_public_logo_route_rechecks_size_and_media_type(tmp_path, monkeypatch):
+    import beaconmcp.client_identity as ci
+
+    monkeypatch.setattr(ci, "_MAX_LOGO_BYTES", len(PNG))
+    resolver = LogoResolver(tmp_path)
+    name = "a" * 32 + ".png"
+    with TestClient(Starlette(routes=resolver.routes())) as client:
+        for data in (b"not an image", PNG + b"x"):
+            (tmp_path / name).write_bytes(data)
+            assert client.get(f"/oauth/logo/cached/{name}").status_code == 404
+
+
+async def test_background_logo_fills_have_a_concurrency_limit(tmp_path, monkeypatch):
+    import beaconmcp.client_identity as ci
+
+    monkeypatch.setattr(ci, "_MAX_INFLIGHT", 2, raising=False)
+    fetch = FakeFetch()
+    resolver = LogoResolver(tmp_path, fetch=fetch)
+    for number in range(10):
+        resolver.url_for(ClientIdentity(None, "fixture"), logo_uri=f"https://example.invalid/{number}")
+    await resolver.drain()
+    assert len(fetch.calls) == 2
+    resolver.url_for(ClientIdentity(None, "fixture"), logo_uri="https://example.invalid/later")
+    await resolver.drain()
+    assert len(fetch.calls) == 3
