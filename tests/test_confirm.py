@@ -711,3 +711,57 @@ async def test_extended_profile_asks_when_client_supports_dialog_even_without_st
         assert ran == []
     finally:
         confirm.set_active_tools(None)
+
+
+@pytest.mark.parametrize("action", ["decline", "cancel"])
+@pytest.mark.parametrize("strict", [False, True])
+async def test_received_refusal_survives_capability_change(action, strict):
+    ctx = Ctx(None)
+    with pytest.raises(ConfirmationDeclined):
+        await confirm_destructive(
+            ctx, "bmc_power_off", {"device_id": "rack-1"}, strict=strict,
+            answer=SimpleNamespace(action=action, data=None),
+        )
+    assert ctx.messages == []
+
+
+@pytest.mark.parametrize("value", ["false", "true", 1, [], {"confirm": True}])
+async def test_only_literal_approval_can_authorize_an_operation(value):
+    with pytest.raises(ConfirmationDeclined):
+        await confirm_destructive(
+            Ctx(FORM), "bmc_power_reset", {"device_id": "rack-1"},
+            answer=SimpleNamespace(action="accept", data=SimpleNamespace(confirm=value)),
+        )
+
+
+@pytest.mark.parametrize(("tool", "arguments", "visible"), [
+    ("proxmox_vm_stop", {"force": True}, ("109", "edge-1", "hard stop")),
+    ("proxmox_vm_restart", {}, ("109", "edge-1", "restart")),
+    ("proxmox_vm_migrate", {"target_node": "edge-2"}, ("109", "edge-1", "edge-2")),
+    ("proxmox_vm_clone", {"newid": 310, "target": "edge-2", "storage": "pool", "full": True},
+     ("109", "310", "edge-1", "edge-2", "pool", "full")),
+    ("proxmox_backup_create", {"storage": "archive", "mode": "stop"}, ("109", "archive", "stop")),
+    ("vm_bulk_action", {"vmids": [103, 202, 311], "action": "stop", "force": True},
+     ("103", "202", "311", "stop", "force")),
+    ("bmc_power_on", {"device_id": "rack-1"}, ("rack-1",)),
+    ("proxmox_read_file", {"path": "/srv/a"}, ("edge-1", "109", "/srv/a")),
+    ("proxmox_write_file", {"path": "/srv/b", "content": "private-value"}, ("109", "/srv/b", "13")),
+    ("proxmox_download_file", {"source": "/srv/in", "dest": "out", "overwrite": True},
+     ("109", "/srv/in", "out", "overwrite")),
+    ("proxmox_upload_file", {"source": "image", "dest": "/srv/out"}, ("image", "109", "/srv/out")),
+    ("proxmox_delete_transfer", {"name": "item.zip"}, ("item.zip",)),
+    ("proxmox_fetch_url", {"url": "https://example.org/secret?key=private-value", "dest": "/file"},
+     ("example.org", "109", "/file")),
+    ("beaconmcp_self_update", {"expected_sha": "f" * 40, "restart": False}, ("f" * 40, "restart")),
+])
+def test_confirmation_names_the_operation_and_target(tool, arguments, visible):
+    msg = _message(tool, {"node": "edge-1", "vmid": 109, **arguments})
+    for part in visible:
+        assert part in msg.lower(), msg
+    assert "private-value" not in msg
+
+
+def test_confirmation_keeps_untrusted_labels_on_one_line():
+    msg = _message("bmc_power_off", {"device_id": "rack-1\r\n\u202efoo"})
+    assert "rack-1" in msg and "foo" in msg
+    assert "\r" not in msg and "\n" not in msg and "\u202e" not in msg

@@ -11,6 +11,7 @@ import inspect
 import re
 from collections.abc import Callable, Collection, Mapping
 from typing import Annotated, Any
+from urllib.parse import urlsplit
 
 from mcp.server.mcpserver import (
     AcceptedElicitation, Context, Elicit, ElicitationResult, Resolve,
@@ -54,7 +55,7 @@ class ConfirmationUnavailable(ToolError):
 
 
 class _Confirm(BaseModel):
-    confirm: bool = Field(default=False, description="Yes, do it")
+    confirm: bool = Field(default=False, strict=True, description="Yes, do it")
 
 
 _LINE_BREAK = " ⏎ "
@@ -62,7 +63,7 @@ _LINE_BREAK = " ⏎ "
 
 def _flat(text: Any) -> str:
     """One line, no control characters, runs of whitespace collapsed."""
-    return " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", str(text)).split())
+    return " ".join(re.sub(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]", " ", str(text)).split())
 
 
 def _clip(text: str, limit: int) -> str:
@@ -103,35 +104,87 @@ def _flagged(cfg: Any) -> str:
 
 
 def _message(tool: str, kw: dict) -> str:
-    device = kw.get("device_id") or "the server"
-    vm = f"VM {kw.get('vmid')} on {kw.get('node')}"
+    def label(key: str, default: str = "unspecified") -> str:
+        value = kw.get(key)
+        return _clip(_flat(value), 160) if value is not None and value != "" else default
+
+    device = label("device_id", "the only configured device")
+    vm = f"VM {label('vmid')} on {label('node')}"
+    if tool == "bmc_power_on":
+        return f"Power on {device} via its BMC?"
     if tool == "bmc_power_off":
         how = " (hard power cut)" if kw.get("force") else ""
         return f"Power off {device} via its BMC{how}?"
     if tool == "bmc_power_reset":
         return f"Hard reset {device} via its BMC?"
+    if tool == "vm_bulk_action":
+        ids = kw.get("vmids") or []
+        guests = ", ".join(_flat(v) for v in ids)
+        force = "Force " if kw.get("force") else ""
+        return f"{force}{label('action')} {len(ids)} guests with IDs {guests}? Each guest runs independently."
+    if tool == "proxmox_vm_stop" and "vmid" in kw:
+        return f"Hard stop {vm}? Unsaved data may be lost." if kw.get("force") else f"Shut down {vm}?"
+    if tool == "proxmox_vm_start":
+        return f"Start {vm}?"
+    if tool == "proxmox_vm_restart":
+        return f"Restart {vm}? Services will be interrupted."
+    if tool == "proxmox_vm_migrate":
+        return f"Migrate {vm} to {label('target_node')}?"
+    if tool == "proxmox_vm_clone":
+        kind = {True: "full", False: "linked"}.get(kw.get("full"), "server-selected")
+        return (
+            f"Create a {kind} clone of {vm} as {label('newid')} on "
+            f"{label('target', label('node'))} using {label('storage', 'default storage')}?"
+        )
+    if tool == "proxmox_snapshot_create":
+        memory = " including guest memory" if kw.get("vmstate") else ""
+        return f"Create snapshot {label('snapname')} of {vm}{memory}?"
     if tool == "proxmox_snapshot_rollback":
-        return f"Roll back {vm} to snapshot {kw.get('snapname')}? Changes since then are lost."
+        return f"Roll back {vm} to snapshot {label('snapname')}? Changes since then are lost."
     if tool == "proxmox_snapshot_delete":
-        return f"Delete snapshot {kw.get('snapname')} of {vm}?"
+        return f"Delete snapshot {label('snapname')} of {vm}?"
+    if tool == "proxmox_backup_create":
+        return f"Back up {vm} to {label('storage')} in {label('mode', 'snapshot')} mode?"
     if tool == "proxmox_backup_restore":
-        return f"Restore {kw.get('archive')} over {vm}? This overwrites it."
+        return f"Restore {label('archive')} over {vm}? This overwrites it."
     if tool == "beaconmcp_self_update":
-        return "Update BeaconMCP" + (" and restart the server?" if kw.get("restart", True) else "?")
+        revision = label("expected_sha", "the latest upstream revision (not pinned)")
+        action = "and restart the server" if kw.get("restart", True) else "without restarting"
+        return f"Update BeaconMCP to {revision} {action}?"
     if tool == "proxmox_vm_create":
-        what = f"Create {kw.get('vm_type', 'qemu')} {kw.get('vmid')} on {kw.get('node')}"
+        what = f"Create {label('vm_type', 'qemu')} {label('vmid')} on {label('node')}"
         return f"{what}? Sensitive settings: {_flagged(kw.get('config'))}."
     if tool == "proxmox_vm_config":
         return f"Change the config of {vm}? Sensitive settings: {_flagged(kw.get('updates'))}."
     if tool == "ssh_run":
-        return f"Run on {kw.get('host')}: {_command(kw.get('command'))}"
+        return f"Run on {label('host')}: {_command(kw.get('command'))}"
     if tool == "proxmox_run":
-        return f"Run in guest {kw.get('vmid')} on {kw.get('node')}: {_command(kw.get('command'))}"
+        return f"Run in guest {label('vmid')} on {label('node')}: {_command(kw.get('command'))}"
+    if tool == "proxmox_read_file":
+        return f"Read {label('path')} from {vm} and return its contents?"
+    if tool == "proxmox_write_file":
+        size = len(str(kw.get("content", "")).encode("utf-8"))
+        return f"Write {size} bytes to {label('path')} on {vm}? Existing contents will be replaced."
+    if tool == "proxmox_upload_file":
+        return f"Copy staged file {label('source')} to {label('dest')} on {vm}? This can overwrite the file."
+    if tool == "proxmox_download_file":
+        overwrite = " Overwrite the staged file if it exists." if kw.get("overwrite") else ""
+        return f"Copy {label('source')} from {vm} into staging as {label('dest')}?{overwrite}"
+    if tool == "proxmox_delete_transfer":
+        return f"Delete staged file {label('name')}?"
+    if tool == "proxmox_fetch_url":
+        try:
+            url = urlsplit(str(kw.get("url", "")))
+            host = url.hostname or "unknown host"
+            origin = f"{url.scheme}://{host}" + (f":{url.port}" if url.port else "")
+        except ValueError:
+            origin = "invalid URL"
+        return f"Fetch from {_clip(_flat(origin), 160)} and write to {label('dest')} on {vm}? The URL path and query are hidden."
     if tool == "proxmox_upload_link":
-        return f"Mint a one-shot upload link into {vm}: {kw.get('dest')}? Anyone holding the URL can write that file."
+        return f"Mint a one-shot upload link into {vm}: {label('dest')}? Anyone holding the URL can write that file."
     if tool == "proxmox_download_link":
         return (
-            f"Mint a one-shot download link for {kw.get('source')} from {vm}? "
+            f"Mint a one-shot download link for {label('source')} from {vm}? "
             "Anyone holding the URL can read that file."
         )
     return f"Run {tool}?"
@@ -434,11 +487,8 @@ async def confirm_destructive(
             ctx.request_context
         except (AttributeError, ValueError, LookupError):
             has_context = False
-    # For self-update, a received resolver answer must be evaluated even if
-    # the client's capabilities have since changed. No fallback may discard it.
-    if (not has_context or not _supports_form(ctx)) and not (
-        tool == "beaconmcp_self_update" and answer is not None
-    ):
+    # a retry can change capabilities but never erase a refusal
+    if answer is None and (not has_context or not _supports_form(ctx)):
         if strict:
             audit.emit("tool.confirm.unavailable", tool=tool, error="no form elicitation")
             raise ConfirmationUnavailable(
@@ -476,13 +526,13 @@ async def confirm_destructive(
         else:
             result = await ctx.elicit(message=_message(tool, kwargs), schema=_Confirm)
     except Exception as exc:  # noqa: BLE001 -- transport, timeout, client error
-        audit.emit("tool.confirm.unavailable", tool=tool, error=str(exc)[:200])
+        audit.emit("tool.confirm.unavailable", tool=tool, error=type(exc).__name__)
         raise ConfirmationUnavailable(
             f"{tool} needs a confirmation but the client could not show it "
             f"({exc.__class__.__name__}). Nothing was run."
         ) from exc
     data = getattr(result, "data", None)
-    if getattr(result, "action", "") != "accept" or not getattr(data, "confirm", False):
+    if getattr(result, "action", "") != "accept" or getattr(data, "confirm", False) is not True:
         audit.emit("tool.confirm.declined", tool=tool)
         raise ConfirmationDeclined("Cancelled by the user.")
     audit.emit("tool.confirm.ok", tool=tool)
