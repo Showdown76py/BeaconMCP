@@ -8,17 +8,17 @@ optional and defaults to that single device.
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
 from ..utils import filter_fields
 from .base import BMCClient, BMCNotConfiguredError, BMCTunnelError
+from .diagnostics import diagnose_device
 
 
-def register_bmc_tools(
-    mcp: MCPServer, registry: dict[str, BMCClient]
-) -> None:
+def register_bmc_tools(mcp: MCPServer, registry: dict[str, BMCClient]) -> None:
     """Register BMC management tools on the MCP server.
 
     No-op when the registry is empty (no ``bmc.devices`` in config).
@@ -28,23 +28,56 @@ def register_bmc_tools(
 
     device_ids = sorted(registry.keys())
     ids_hint = ", ".join(f"'{d}'" for d in device_ids)
-    default_id: str | None = device_ids[0] if len(device_ids) == 1 else None
 
     def _resolve(device_id: str | None) -> BMCClient:
         if device_id is None:
-            if default_id is None:
+            if len(registry) != 1:
                 raise BMCNotConfiguredError(
                     f"device_id is required (multiple BMC devices configured: {ids_hint}). "
                     "Call bmc_list_devices to see all configured devices."
                 )
-            return registry[default_id]
+            return next(iter(registry.values()))
         backend = registry.get(device_id)
         if backend is None:
             raise BMCNotConfiguredError(
-                f"Unknown device_id {device_id!r}. Valid values: {ids_hint}. "
+                f"Unknown device_id. Valid values: {ids_hint}. "
                 "Call bmc_list_devices to see all configured devices."
             )
         return backend
+
+    async def _invoke(
+        device_id: str | None,
+        call: Callable[[BMCClient], Awaitable[dict[str, Any]]],
+        fields: list[str] | None = None,
+    ) -> dict[str, Any]:
+        try:
+            data = await call(_resolve(device_id))
+        except BMCNotConfiguredError as exc:
+            return {"error": str(exc), "code": "unknown_device"}
+        except BMCTunnelError:
+            return {
+                "error": "The iLO SSH tunnel failed. Check the jump host and host key.",
+                "code": "tunnel",
+            }
+        except Exception:
+            return {
+                "error": "The BMC operation failed. Verify the current state before retrying.",
+                "code": "failed",
+            }
+        if not isinstance(data, dict):
+            return {"error": "Invalid BMC response.", "code": "invalid_response"}
+        if not fields:
+            return data
+        metadata = [
+            "error",
+            "code",
+            "partial",
+            "errors",
+            "http_status",
+            "system_paths",
+            "order",
+        ]
+        return filter_fields(data, [*fields, *metadata])
 
     @mcp.tool()
     async def bmc_list_devices() -> dict[str, Any]:
@@ -54,9 +87,7 @@ def register_bmc_tools(
         values as the ``device_id`` parameter of the other bmc_* tools.
         """
         return {
-            "devices": [
-                {"id": cli.id, "type": cli.type} for cli in registry.values()
-            ]
+            "devices": [{"id": cli.id, "type": cli.type} for cli in registry.values()]
         }
 
     @mcp.tool()
@@ -75,10 +106,7 @@ def register_bmc_tools(
               is configured. Use bmc_list_devices to discover valid ids.
             fields: optional allow-list of top-level keys to keep.
         """
-        try:
-            return filter_fields(await _resolve(device_id).server_info(), fields)
-        except (BMCNotConfiguredError, BMCTunnelError) as exc:
-            return {"error": str(exc)}
+        return await _invoke(device_id, lambda device: device.server_info(), fields)
 
     @mcp.tool()
     async def bmc_health_status(
@@ -87,36 +115,36 @@ def register_bmc_tools(
     ) -> dict[str, Any]:
         """Get hardware health from a BMC: temperatures, fans, power supplies, disks, memory.
 
-        Most important diagnostic tool when a host becomes unresponsive —
-        reveals sensor-level failures not visible over the OS. Pass
-        ``fields=[...]`` to trim the response.
+        Sensor coverage depends on the controller. Check partial and errors
+        before interpreting missing readings. Pass ``fields=[...]`` to trim
+        the response.
 
         Args:
             device_id: id of the target BMC. Optional when only one device
               is configured. Use bmc_list_devices to discover valid ids.
             fields: optional allow-list of top-level keys to keep.
         """
-        try:
-            return filter_fields(await _resolve(device_id).health(), fields)
-        except (BMCNotConfiguredError, BMCTunnelError) as exc:
-            return {"error": str(exc)}
+        return await _invoke(device_id, lambda device: device.health(), fields)
 
     @mcp.tool()
     async def bmc_power_status(device_id: str | None = None) -> dict[str, Any]:
         """Get the current physical power state (on/off) of a server via its BMC.
 
-        Use to confirm a host is actually powered on before deeper debugging.
-        If the node is unreachable via the Proxmox API but BMC says power is
-        on, the issue is software-level rather than hardware.
+        Read the power state, TLS verification setting and any diagnostic
+        suggestion. A powered server can still have hardware faults.
 
         Args:
             device_id: id of the target BMC. Optional when only one device
               is configured. Use bmc_list_devices to discover valid ids.
         """
         try:
-            return await _resolve(device_id).power_status()
-        except (BMCNotConfiguredError, BMCTunnelError) as exc:
-            return {"error": str(exc)}
+            selected = _resolve(device_id).id
+        except BMCNotConfiguredError:
+            selected = None
+        report = await diagnose_device(registry, selected)
+        if report["type"] == "hp_ilo" and "error" not in report:
+            report["power_status"] = report["power_status"].upper()
+        return report
 
     @mcp.tool()
     async def bmc_power_on(device_id: str | None = None) -> dict[str, Any]:
@@ -130,10 +158,7 @@ def register_bmc_tools(
             device_id: id of the target BMC. Optional when only one device
               is configured. Use bmc_list_devices to discover valid ids.
         """
-        try:
-            return await _resolve(device_id).power_on()
-        except (BMCNotConfiguredError, BMCTunnelError) as exc:
-            return {"error": str(exc)}
+        return await _invoke(device_id, lambda device: device.power_on())
 
     @mcp.tool()
     async def bmc_power_off(
@@ -141,37 +166,29 @@ def register_bmc_tools(
     ) -> dict[str, Any]:
         """Power off a physical server via its BMC.
 
-        Default (force=false) sends an ACPI shutdown (clean, like pressing
-        the power button). force=true immediately cuts power — reserve for
-        fully unresponsive hosts. Prefer ``proxmox_vm_stop`` and
-        ``ssh_exec_command 'shutdown -h now'`` before forcing.
+        The default requests a graceful shutdown. The OS may ignore it.
+        force=true cuts power and risks data loss. Confirm the final state
+        with bmc_power_status before retrying.
 
         Args:
             device_id: id of the target BMC. Optional when only one device
               is configured. Use bmc_list_devices to discover valid ids.
             force: skip the ACPI graceful path and cut power immediately.
         """
-        try:
-            return await _resolve(device_id).power_off(force)
-        except (BMCNotConfiguredError, BMCTunnelError) as exc:
-            return {"error": str(exc)}
+        return await _invoke(device_id, lambda device: device.power_off(force))
 
     @mcp.tool()
     async def bmc_power_reset(device_id: str | None = None) -> dict[str, Any]:
         """Hard-reset a physical server via its BMC.
 
-        Last-resort recovery when the host is completely frozen. Equivalent
-        to pressing the physical reset button. Try ``proxmox_vm_restart``
-        and ``ssh_exec_command 'reboot'`` first.
+        This can interrupt every guest on the host. A successful response
+        acknowledges submission. Check actual availability separately.
 
         Args:
             device_id: id of the target BMC. Optional when only one device
               is configured. Use bmc_list_devices to discover valid ids.
         """
-        try:
-            return await _resolve(device_id).power_reset()
-        except (BMCNotConfiguredError, BMCTunnelError) as exc:
-            return {"error": str(exc)}
+        return await _invoke(device_id, lambda device: device.power_reset())
 
     @mcp.tool()
     async def bmc_get_event_log(
@@ -181,9 +198,9 @@ def register_bmc_tools(
     ) -> dict[str, Any]:
         """Fetch a BMC event log: hardware errors, reboots, power events, PSU/fan faults.
 
-        Essential for post-mortem analysis of host crashes. Returns the most
-        recent events (default 50, capped at 200). Pass ``fields=[...]`` to
-        trim top-level keys of the response.
+        Returns up to 200 events. Redfish reports whether entries are
+        ordered by creation time or by the controller. A partial response
+        can omit entries from other pages.
 
         Args:
             device_id: id of the target BMC. Optional when only one device
@@ -192,7 +209,4 @@ def register_bmc_tools(
             fields: optional allow-list of top-level keys to keep.
         """
         limit = max(1, min(int(limit), 200))
-        try:
-            return filter_fields(await _resolve(device_id).event_log(limit), fields)
-        except (BMCNotConfiguredError, BMCTunnelError) as exc:
-            return {"error": str(exc)}
+        return await _invoke(device_id, lambda device: device.event_log(limit), fields)

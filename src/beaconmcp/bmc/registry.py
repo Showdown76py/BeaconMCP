@@ -27,6 +27,8 @@ def build_registry(config: Config) -> dict[str, BMCClient]:
     """
     registry: dict[str, BMCClient] = {}
     for device in config.bmc_devices:
+        if device.id in registry:
+            raise ValueError(f"Duplicate BMC device id: {device.id!r}")
         backend_cls = _BACKENDS.get(device.type)
         if backend_cls is None:
             supported = ", ".join(sorted(_BACKENDS))

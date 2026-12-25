@@ -9,6 +9,7 @@ exposes a fixed set of MCP tools that dispatch to the right backend by
 """
 
 from .base import BMCClient, BMCNotConfiguredError, BMCTunnelError
+from .diagnostics import diagnose_device
 from .registry import build_registry
 from .tools import register_bmc_tools
 
@@ -17,5 +18,6 @@ __all__ = [
     "BMCNotConfiguredError",
     "BMCTunnelError",
     "build_registry",
+    "diagnose_device",
     "register_bmc_tools",
 ]

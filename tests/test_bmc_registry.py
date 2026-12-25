@@ -97,3 +97,10 @@ async def test_redfish_backend_returns_error_when_unreachable() -> None:
     result = await registry["dell"].power_status()
     assert isinstance(result, dict)
     assert "error" in result
+
+
+def test_registry_rejects_duplicate_ids_even_when_built_without_yaml():
+    first = BMCDevice("rack", "ipmi", "one.example.invalid", "a", "dummy")
+    second = BMCDevice("rack", "redfish", "two.example.invalid", "b", "dummy")
+    with pytest.raises(ValueError,match="Duplicate BMC"):
+        build_registry(_make_config([first,second]))
