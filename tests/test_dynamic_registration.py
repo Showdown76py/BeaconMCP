@@ -286,3 +286,69 @@ def test_derived_client_round_trips_through_disk(
     # TOTP delegation still works after reload.
     assert second.verify_totp(derived_id, pyotp.TOTP(owner_seed).now()) is True
     assert second.verify(derived_id, derived_secret) is True
+
+
+def test_slug_expiring_while_waiting_for_the_write_lock_is_not_consumed(
+    slug_store, db, monkeypatch,
+):
+    row = slug_store.mint(owner_client_id="owner", label="fixture")
+    now = [row.expires_at - 1]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+
+    def after_begin(sql):
+        if sql.startswith("BEGIN IMMEDIATE"):
+            now[0] = row.expires_at
+
+    db.conn().set_trace_callback(after_begin)
+    with pytest.raises(SlugAlreadyConsumed):
+        slug_store.consume(row.slug, "fixture")
+    assert slug_store.load(row.slug).used_at is None
+    assert slug_store.prune_expired() == 1
+
+
+async def test_used_bootstrap_never_rewrites_the_registry(tmp_path, monkeypatch):
+    from test_oidc import REDIRECT, _browser
+    from test_sso_identity import _build
+
+    app, owner = _build(tmp_path, monkeypatch)
+    store = DynamicSlugStore(Database(tmp_path / "dashboard.db"))
+    slug = store.mint(owner_client_id=owner, label="fixture").slug
+    url = f"/oauth/register/c/{slug}"
+    async with _browser(app) as browser:
+        good = await browser.post(url, json={"redirect_uris": [REDIRECT]})
+        assert good.status_code == 201
+
+        def no_rewrite(*args, **kwargs):
+            pytest.fail("spent slug reached client creation")
+
+        monkeypatch.setattr(ClientStore, "create_dynamic", no_rewrite)
+        repeat = await browser.post(url, json={"redirect_uris": [REDIRECT]})
+        assert repeat.status_code == 409 and "client_secret" not in repeat.text
+
+
+async def test_consume_storage_outage_rolls_back_client_and_reports_unavailable(tmp_path, monkeypatch):
+    import sqlite3
+
+    from test_oidc import REDIRECT, _browser
+    from test_sso_identity import _build
+
+    app, owner = _build(tmp_path, monkeypatch)
+    store = DynamicSlugStore(Database(tmp_path / "dashboard.db"))
+    slug = store.mint(owner_client_id=owner, label="fixture").slug
+    registry = ClientStore(tmp_path / "clients.json")
+    before = registry.known_client_ids()
+
+    def unavailable(*args, **kwargs):
+        raise sqlite3.OperationalError("fixture storage outage")
+
+    async with _browser(app) as browser:
+        url = f"/oauth/register/c/{slug}"
+        with monkeypatch.context() as patch:
+            patch.setattr(DynamicSlugStore, "consume", unavailable)
+            failed = await browser.post(url, json={"redirect_uris": [REDIRECT]})
+            assert failed.status_code == 503
+            assert failed.json() == {"error": "temporarily_unavailable"}
+            assert failed.headers["cache-control"] == "no-store"
+        assert registry.known_client_ids() == before
+        assert store.load(slug).used_at is None
+        assert (await browser.post(url, json={"redirect_uris": [REDIRECT]})).status_code == 201

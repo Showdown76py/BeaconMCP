@@ -640,6 +640,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     import datetime as _dt
     import html
     import secrets
+    import sqlite3
     import uvicorn
     from contextlib import asynccontextmanager
     from starlette.applications import Starlette
@@ -1911,8 +1912,8 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 client_uri=meta["client_uri"],
                 redirect_uris=tuple(meta["redirect_uris"]),
             )
-        except auth.ClientRegistryUnavailable:
-            return JSONResponse({"error": "temporarily_unavailable"}, status_code=503)
+        except OSError:
+            return _sensitive_json({"error": "temporarily_unavailable"}, status_code=503)
         except auth.OpenDcrFull:
             return JSONResponse(
                 {"error": "temporarily_unavailable",
@@ -2074,7 +2075,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 file=sys.stderr,
             )
             sys.exit(1)
-        from .dashboard.dyn_reg import DynamicSlugStore as _DynamicSlugStore
+        from .dashboard.dyn_reg import DynamicSlugStore as _DynamicSlugStore, SlugAlreadyConsumed
         assert shared_database is not None  # required path: creation raised otherwise
         dyn_reg_store = _DynamicSlugStore(shared_database)
 
@@ -2165,12 +2166,20 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         if dyn_reg_store is None:
             return JSONResponse({"error": "registration_not_supported"}, status_code=403)
         slug = request.path_params["slug"]
-        row = dyn_reg_store.load(slug)
+        try:
+            row = dyn_reg_store.load(slug)
+        except sqlite3.Error:
+            return _sensitive_json({"error": "temporarily_unavailable"}, status_code=503)
         if row is None:
             return JSONResponse(
                 {"error": "invalid_client_metadata",
                  "error_description": "unknown bootstrap slug"},
                 status_code=404,
+            )
+        if row.used_at is not None or row.expires_at <= time.time():
+            return _sensitive_json(
+                {"error": "invalid_client_metadata", "error_description": "bootstrap slug expired or used"},
+                status_code=409,
             )
         meta = await _read_dcr_metadata(request, default_name="ChatGPT connector")
         if isinstance(meta, Response):
@@ -2185,28 +2194,30 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 client_uri=meta["client_uri"],
                 redirect_uris=tuple(meta["redirect_uris"]),
             )
-        except auth.ClientRegistryUnavailable:
-            return JSONResponse({"error": "temporarily_unavailable"}, status_code=503)
+        except OSError:
+            return _sensitive_json({"error": "temporarily_unavailable"}, status_code=503)
         except ValueError:
             return JSONResponse({"error": "invalid_client_metadata"}, status_code=400)
 
         try:
-            dyn_reg_store.consume(slug, new_client_id)
-        except Exception:
+            claimed = dyn_reg_store.consume(slug, new_client_id)
+        except Exception as exc:
             # Lost the race or slug expired between load + consume. Roll
             # back the just-created client to keep state consistent.
             try:
                 client_store.revoke(new_client_id)
-            except auth.ClientRegistryUnavailable:
+            except OSError:
                 # Do not silently report successful rollback or publish the
                 # just-created credentials while the registry is missing.
                 logging.getLogger("beaconmcp").error(
                     "DCR rollback failed: client registry unavailable",
                 )
                 return _sensitive_json({"error": "temporarily_unavailable"}, status_code=503)
-            return JSONResponse(
+            if not isinstance(exc, SlugAlreadyConsumed):
+                return _sensitive_json({"error": "temporarily_unavailable"}, status_code=503)
+            return _sensitive_json(
                 {"error": "invalid_client_metadata",
-                 "error_description": "bootstrap slug already used"},
+                 "error_description": "bootstrap slug expired or used"},
                 status_code=409,
             )
 
@@ -2216,7 +2227,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         return _sensitive_json({
             "client_id": new_client_id,
             "client_secret": new_client_secret,
-            "client_id_issued_at": int(row.created_at),
+            "client_id_issued_at": int(claimed.used_at or time.time()),
             "token_endpoint_auth_method": "client_secret_post",
             "grant_types": ["authorization_code", "refresh_token"],
             "response_types": ["code"],

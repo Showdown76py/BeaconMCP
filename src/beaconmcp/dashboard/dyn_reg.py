@@ -18,7 +18,6 @@ deterministically have one winner.
 from __future__ import annotations
 
 import secrets
-import sqlite3
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -56,12 +55,6 @@ class DynamicSlugStore:
     # --- mint / list / revoke (dashboard side) ---------------------------
 
     def mint(self, *, owner_client_id: str, label: str) -> DynamicSlug:
-        """Create and persist a fresh slug for ``owner_client_id``.
-
-        Returns the new row. The slug is a URL-safe token with 32 bytes
-        of entropy — enough that enumeration is hopeless even if an
-        attacker can probe the server.
-        """
         slug = secrets.token_urlsafe(24)
         now = time.time()
         row = DynamicSlug(
@@ -109,7 +102,7 @@ class DynamicSlugStore:
         """Drop unused, expired rows. Returns the number removed."""
         cur = self._db.conn().execute(
             "DELETE FROM oauth_dynamic_slugs "
-            "WHERE used_at IS NULL AND expires_at < ?",
+            "WHERE used_at IS NULL AND expires_at <= ?",
             (time.time(),),
         )
         return cur.rowcount
@@ -134,10 +127,10 @@ class DynamicSlugStore:
         :class:`SlugAlreadyConsumed` if the row is missing, expired, or
         already claimed.
         """
-        now = time.time()
-        conn = self._db.conn()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
+        with self._db.conn() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            # the slug may have expired while waiting for another writer
+            now = time.time()
             cur = conn.execute(
                 "UPDATE oauth_dynamic_slugs "
                 "SET used_at = ?, resulting_client_id = ? "
@@ -145,20 +138,11 @@ class DynamicSlugStore:
                 (now, resulting_client_id, slug, now),
             )
             if cur.rowcount != 1:
-                conn.execute("ROLLBACK")
-                raise SlugAlreadyConsumed(slug)
-            conn.execute("COMMIT")
-        except Exception:
-            # BEGIN IMMEDIATE may have left us in a transaction on error
-            # paths other than the ROLLBACK above (e.g. a SQL error).
-            try:
-                conn.execute("ROLLBACK")
-            except sqlite3.OperationalError:
-                pass
-            raise
-        loaded = self.load(slug)
-        assert loaded is not None  # we just wrote it
-        return loaded
+                raise SlugAlreadyConsumed()
+            loaded = self.load(slug)
+            if loaded is None:
+                raise SlugAlreadyConsumed()
+            return loaded
 
     # --- lookup by resulting client (for /mcp/c/<slug> path rewrite) ------
 
