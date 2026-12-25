@@ -727,3 +727,111 @@ async def test_replaced_upload_is_preserved_and_local_exception_is_hidden(env, m
     assert response.status_code == 500 and "private-local-path" not in response.text
     existing, = env.staging.iterdir()
     assert existing.read_bytes() == b"untouched"
+
+
+def _fixture_http(monkeypatch, handler):
+    client = httpx.AsyncClient
+    monkeypatch.setattr(
+        system.httpx, "AsyncClient",
+        lambda **kw: client(**{**kw, "transport": httpx.MockTransport(handler)}),
+    )
+
+    async def resolve(host):
+        return ["192.0.2.30"]
+
+    monkeypatch.setattr(system, "_host_addresses", resolve)
+    monkeypatch.setattr(system, "_is_host_address", lambda ip: False)
+
+
+async def test_fetch_skips_redirect_bodies_and_checks_the_final_file(env, monkeypatch):
+    visits = []
+
+    class RedirectBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            visits.append("redirect body")
+            yield b"unused"
+
+    def handler(request):
+        visits.append(request.url.path)
+        if request.url.path == "/download":
+            return httpx.Response(302, headers={"location": "/asset"}, stream=RedirectBody())
+        return httpx.Response(200, content=b"fixture")
+
+    _fixture_http(monkeypatch, handler)
+    result = await env.tools["proxmox_fetch_url"](NODE, CT, "https://fixture.invalid/download", "/file")
+    assert result["status"] == "success" and env.ssh.guest_files["/file"] == b"fixture"
+    assert visits == ["/download", "/asset"]
+
+
+@pytest.mark.parametrize("code", [204, 206, 304])
+async def test_fetch_incomplete_response_never_replaces_a_guest_file(env, monkeypatch, code):
+    _fixture_http(monkeypatch, lambda req: httpx.Response(code, content=b"partial"))
+    result = await env.tools["proxmox_fetch_url"](NODE, CT, "https://fixture.invalid/asset", "/file")
+    assert result["status"] == "error" and str(code) in result["error"]
+    assert not env.ssh.guest_files
+
+
+@pytest.mark.parametrize("declared", ["invalid", "123", "1"])
+async def test_fetch_declared_length_matches_staged_bytes(env, monkeypatch, declared):
+    _fixture_http(monkeypatch, lambda req: httpx.Response(200, headers={"content-length": declared}, content=b"file"))
+    result = await env.tools["proxmox_fetch_url"](NODE, CT, "https://fixture.invalid/asset", "/file")
+    assert result["status"] == "error" and not env.ssh.guest_files
+    assert not list(env.staging.iterdir())
+
+
+async def test_fetch_total_deadline_applies_to_the_stream(env, monkeypatch):
+    class SlowBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"started"
+            await asyncio.sleep(10)
+
+    monkeypatch.setattr(system, "_FETCH_MAX_TIMEOUT", 0.02, raising=False)
+    _fixture_http(monkeypatch, lambda req: httpx.Response(200, stream=SlowBody()))
+    async with asyncio.timeout(0.5):
+        result = await env.tools["proxmox_fetch_url"](NODE, CT, "https://fixture.invalid/asset", "/file")
+    assert result["status"] == "error" and "timed out" in result["error"]
+    assert not env.ssh.guest_files and not list(env.staging.iterdir())
+
+
+@pytest.mark.parametrize("code", [200, 404])
+async def test_fetch_drops_credentials_and_query_in_results_and_logging(env, monkeypatch, caplog, code):
+    import logging
+
+    transfers.install_access_log_redaction()
+    _fixture_http(monkeypatch, lambda req: httpx.Response(code, content=b"file"))
+    url = "https://operator:private@fixture.invalid/asset?signature=test-signature#test-fragment"
+    with caplog.at_level(logging.INFO, logger="httpx"):
+        result = await env.tools["proxmox_fetch_url"](NODE, CT, url, "/file")
+    assert result["status"] == ("success" if code == 200 else "error")
+    for marker in ("operator:private", "test-signature", "test-fragment"):
+        assert marker not in str(result) and marker not in caplog.text
+    if code == 200:
+        assert result["source_url"] == "https://fixture.invalid/asset"
+
+
+async def test_malformed_url_is_a_normal_error_before_any_http_request(env):
+    result = await env.tools["proxmox_fetch_url"](NODE, CT, "https://[", "/file")
+    assert result["status"] == "error" and not env.ssh.guest_files
+
+
+async def test_fetch_requests_identity_encoding_and_rejects_unsupported_wire_encodings(env, monkeypatch):
+    def handler(request):
+        assert request.headers["accept-encoding"] == "identity"
+        return httpx.Response(200, headers={"content-encoding": "unknown"}, content=b"encoded")
+
+    _fixture_http(monkeypatch, handler)
+    result = await env.tools["proxmox_fetch_url"](NODE, CT, "https://fixture.invalid/asset", "/file")
+    assert result["status"] == "error" and "uncompressed" in result["error"]
+    assert not env.ssh.guest_files and not list(env.staging.iterdir())
+
+
+async def test_fetch_cap_applies_even_without_a_length_header(env, monkeypatch):
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for _ in range(5):
+                yield b"x" * (256 * 1024)
+
+    _fixture_http(monkeypatch, lambda req: httpx.Response(200, stream=Body()))
+    result = await env.tools["proxmox_fetch_url"](NODE, CT, "https://fixture.invalid/asset", "/file")
+    assert result["status"] == "error" and "transfer cap" in result["error"]
+    assert not env.ssh.guest_files and not list(env.staging.iterdir())

@@ -40,6 +40,7 @@ from typing import Any, Awaitable, Callable
 from urllib.parse import quote, urlsplit
 
 import anyio
+import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
@@ -502,11 +503,18 @@ _ACCESS_PATH_RE = re.compile(r'(/(?:transfers/(?:upload|download)|mcp/c|oauth/re
 _ACCESS_QUERY_RE = re.compile(r'\?[^\s"]*')
 
 
+def public_source_url(url: httpx.URL) -> str:
+    stripped = url.copy_with(username="", password="", query=None, fragment=None)
+    return _ACCESS_PATH_RE.sub(r"\1<redacted>", str(stripped))
+
+
 class RedactLinkTokens(logging.Filter):
     """Keep transfer tokens, registration slugs and OAuth queries out of access logs."""
 
     @staticmethod
     def _clean(value: Any) -> Any:
+        if isinstance(value, httpx.URL):
+            return public_source_url(value)
         if isinstance(value, str):
             if value.startswith("/"):
                 value = value.partition("?")[0]
@@ -525,10 +533,10 @@ class RedactLinkTokens(logging.Filter):
 
 
 def install_access_log_redaction() -> None:
-    """Put :class:`RedactLinkTokens` on uvicorn's access logger (idempotent)."""
-    access = logging.getLogger("uvicorn.access")
-    if not any(isinstance(f, RedactLinkTokens) for f in access.filters):
-        access.addFilter(RedactLinkTokens())
+    for name in ("uvicorn.access", "httpx"):
+        access = logging.getLogger(name)
+        if not any(isinstance(f, RedactLinkTokens) for f in access.filters):
+            access.addFilter(RedactLinkTokens())
 
 
 def new_link_id() -> str:

@@ -15,9 +15,10 @@ import uuid
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 from urllib.parse import urlparse
 
+import anyio
 import httpcore
 import httpx
 from mcp.server.mcpserver import MCPServer
@@ -82,6 +83,7 @@ _EXEC_STREAM_LIMIT = 256 * 1024
 #: Ceiling for one guest-to-staging pull (the copy out of a CT alone may take 600 s).
 _PULL_TIMEOUT = 1800.0
 _PUSH_TIMEOUT = 1800.0
+_FETCH_MAX_TIMEOUT = 1800
 
 
 def _prune_exec_sessions() -> None:
@@ -503,6 +505,44 @@ def _fetch_transport() -> httpx.AsyncBaseTransport:
     return transport
 
 
+async def _fetch_to_file(
+    url: httpx.URL, fh: BinaryIO, limit: int, timeout: int,
+) -> dict[str, Any] | None:
+    async with asyncio.timeout(timeout), httpx.AsyncClient(
+        follow_redirects=False, timeout=timeout, headers={"Accept-Encoding": "identity"},
+        event_hooks={"request": [_refuse_local_target]}, transport=_fetch_transport(),
+    ) as http:
+        for _ in range(http.max_redirects + 1):
+            if url.scheme not in ("http", "https") or not url.host:
+                return {"status": "error", "error": "Unsupported redirect target."}
+            async with http.stream("GET", url) as response:
+                if response.next_request is not None:
+                    # automatic redirects buffer the entire intermediate body
+                    url = response.next_request.url
+                    continue
+                if response.status_code != 200:
+                    return {"status": "error", "error": f"File request returned HTTP {response.status_code}."}
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    return {"status": "error", "error": "Request an uncompressed HTTP response from the file server."}
+                declared = response.headers.get("content-length")
+                if declared is not None:
+                    if not re.fullmatch(r"[0-9]{1,20}", declared):
+                        return {"status": "error", "error": "Invalid remote Content-Length."}
+                    if int(declared) > limit:
+                        return {"status": "error", "error": f"Remote file exceeds the {limit} byte transfer cap."}
+
+                received = 0
+                async for chunk in response.aiter_bytes(chunk_size=256 * 1024):
+                    received += len(chunk)
+                    if received > limit:
+                        return {"status": "error", "error": f"Download exceeded the {limit} byte transfer cap."}
+                    await anyio.to_thread.run_sync(fh.write, chunk)
+                if declared is not None and received != int(declared):
+                    return {"status": "error", "error": "Download size differs from the remote Content-Length."}
+                return None
+    return {"status": "error", "error": "Too many HTTP redirects."}
+
+
 def _checksum_from(sum_res: dict[str, Any]) -> tuple[str | None, str | None]:
     code = sum_res.get("exit_code")
     if code == 127:
@@ -641,6 +681,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         )
 
     mint_lock = asyncio.Lock()
+    transfers.install_access_log_redaction()
 
     # The upload-link HTTP route lives outside MCP; hand it the push path.
     transfers.register_pusher(_push_for_link if ssh_client else None)
@@ -1343,8 +1384,9 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
     ) -> dict[str, Any]:
         """Download ``url`` on the BeaconMCP server and write it into a VM/CT.
 
-        The server fetches the file (http/https, redirects followed, capped by
-        ``server.transfers_max_mb``), stages it, then pushes it to ``dest``
+        The server fetches the file (http/https with redirects, identity encoding),
+        capped by ``server.transfers_max_mb`` and a total HTTP ``timeout`` of 1-1800
+        seconds. It stages the file and pushes it to ``dest``
         (absolute path inside the guest) like ``proxmox_upload_file``. Use it
         when the file is reachable by URL, e.g. a release asset or a raw file
         on GitHub. The staged copy is deleted afterwards.
@@ -1359,69 +1401,66 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 "status": "error",
                 "error": "Large-file transfer requires SSH. Add an ssh.hosts[] entry for the Proxmox node (or the VM).",
             }
-        if urlparse(url).scheme not in ("http", "https"):
-            return {"status": "error", "error": "`url` must be an http:// or https:// URL."}
+        try:
+            if not urlparse(url).hostname:
+                raise ValueError
+            source = httpx.URL(url)
+            if source.scheme not in ("http", "https") or not source.host:
+                raise ValueError
+        except (ValueError, httpx.InvalidURL):
+            return {"status": "error", "error": "`url` must be a valid http:// or https:// URL."}
         if not isinstance(dest, str) or not dest.startswith("/") or "\x00" in dest:
             return {"status": "error", "error": "`dest` must be an absolute path inside the guest."}
-        # Check the target before pulling a possibly large file for nothing.
-        _vm_type, err = await _running_guest(client, node, vmid)
+        owner = session_owner()
+        vm_type, err = await _running_guest(client, node, vmid)
         if err is not None:
             return err
 
         max_bytes = client._config.server.transfers_max_mb * 1024 * 1024
         staged = _staging_dir(client) / f"fetch-{uuid.uuid4().hex[:12]}"
         part = staged.with_name(staged.name + ".part")
-        received = 0
-        owns_part = owns_staged = False
+        owned = None
+        published = False
         started = time.monotonic()
         try:
-            async with httpx.AsyncClient(
-                follow_redirects=True, timeout=min(max(timeout, 10), 1800),
-                event_hooks={"request": [_refuse_local_target]},
-                transport=_fetch_transport(),
-            ) as http:
-                async with http.stream("GET", url) as resp:
-                    if resp.status_code >= 400:
-                        return {"status": "error", "error": f"GET {url} returned HTTP {resp.status_code}."}
-                    declared = resp.headers.get("content-length", "")
-                    if declared.isdigit() and int(declared) > max_bytes:
-                        return {
-                            "status": "error",
-                            "error": f"Remote file is {declared} bytes, over the {max_bytes} byte transfer cap.",
-                        }
-                    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    owns_part = True
-                    with os.fdopen(fd, "wb") as fh:
-                        async for chunk in resp.aiter_bytes():
-                            received += len(chunk)
-                            if received > max_bytes:
-                                return {
-                                    "status": "error",
-                                    "error": f"Download exceeded the {max_bytes} byte transfer cap.",
-                                }
-                            fh.write(chunk)
+            fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                owned = os.fstat(fd)
+                error = await _fetch_to_file(source, fh, max_bytes, min(max(timeout, 1), _FETCH_MAX_TIMEOUT))
+                if error:
+                    return error
+                fh.flush()
+                owned = os.fstat(fd)
+            if not os.path.samestat(owned, part.lstat()):
+                return {"status": "error", "error": "Staged file changed before publication."}
+            if session_owner() != owner:
+                raise PermissionError("The request identity changed during the download.")
             transfers.publish_noclobber(part, staged)
-            owns_staged = True
-            part.unlink(missing_ok=True)
-            owns_part = False
+            published = True
+            transfers.unlink_owned(part, owned)
             fetch_s = round(time.monotonic() - started, 2)
             result = await _push_staged(
                 client, ssh_client, node, vmid, staged, dest, verify_checksum,
+                expected_type=vm_type, expected=owned,
             )
-        except httpx.HTTPError as e:
-            return {"status": "error", "error": f"Download of {url} failed: {e}"}
-        except _LocalTargetRefused as e:
-            return {"status": "error", "error": str(e)}
+        except (TimeoutError, httpx.TimeoutException):
+            return {"status": "error", "error": "HTTP file download timed out."}
+        except (httpx.HTTPError, httpx.InvalidURL):
+            return {"status": "error", "error": "HTTP file download failed. Check the URL and the file server."}
+        except _LocalTargetRefused as exc:
+            return {"status": "error", "error": str(exc)}
         except FileExistsError:
             return {"status": "error", "error": "Temporary staging file already exists."}
-        except OSError as e:
-            return {"status": "error", "error": f"Could not stage the download: {e}"}
+        except PermissionError:
+            raise
+        except OSError:
+            return {"status": "error", "error": "Could not stage the download."}
         finally:
-            if owns_part:
-                part.unlink(missing_ok=True)
-            if owns_staged:
-                staged.unlink(missing_ok=True)
-        result["source_url"] = url
+            if owned is not None:
+                transfers.unlink_owned(part, owned)
+                if published:
+                    transfers.unlink_owned(staged, owned)
+        result["source_url"] = transfers.public_source_url(source)
         result["fetch_s"] = fetch_s
         return result
 
