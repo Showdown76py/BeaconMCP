@@ -7,9 +7,11 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from contextvars import Context
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from weakref import WeakValueDictionary
 
 import asyncssh
 
@@ -58,19 +60,21 @@ class SSHExecSession:
 
 _ssh_sessions: dict[str, SSHExecSession] = {}
 _ssh_tasks: set[asyncio.Task[None]] = set()
+_ConnectionKey = tuple[asyncio.AbstractEventLoop, str]
 
 
 @dataclass
 class _CachedConnection:
+    key: _ConnectionKey
     conn: asyncssh.SSHClientConnection
     created_at: float
     last_used: float
     active: int = 0  # callers currently running something on ``conn``
+    timer: asyncio.TimerHandle | None = None
 
 
-_connection_cache: dict[str, _CachedConnection] = {}
-_connection_locks: dict[str, asyncio.Lock] = {}  # one per host name
 _CONNECTION_TTL = 300  # idle seconds before a cached connection is dropped
+_CONNECT_TIMEOUT = 30
 _SSH_SESSION_TTL = 3600  # drop completed sessions older than this
 
 
@@ -216,6 +220,7 @@ async def _connect_to_host(
         "host": spec.host,
         "port": spec.port,
         "username": spec.user,
+        "connect_timeout": _CONNECT_TIMEOUT,
     }
     tofu_client: _TofuClient | None = None
     if policy.mode == "file":
@@ -262,6 +267,17 @@ class SSHClient:
 
     def __init__(self, config: Config) -> None:
         self._config = config
+        self._connection_cache: dict[_ConnectionKey, _CachedConnection] = {}
+        self._connection_locks: WeakValueDictionary[_ConnectionKey, asyncio.Lock] = WeakValueDictionary()
+
+    def _by_address(self, address: str) -> SSHHost | None:
+        matches = [spec for spec in self._config.ssh.hosts if spec.host == address]
+        if len(matches) > 1:
+            raise SSHHostResolutionError(
+                f"Address {address!r} matches multiple SSH hosts. Use a unique "
+                "ssh.hosts[].name or declare the VMID itself as a name."
+            )
+        return matches[0] if matches else None
 
     def resolve(self, identifier: str) -> SSHHost:
         """Resolve an identifier to a declared :class:`SSHHost`.
@@ -277,7 +293,7 @@ class SSHClient:
         or :class:`SSHHostResolutionError` with an actionable message when
         no host matches.
         """
-        if not self._config.ssh or not self._config.ssh.hosts:
+        if not self._config.ssh_available:
             raise SSHNotConfiguredError()
 
         # 1. By declared name
@@ -295,14 +311,13 @@ class SSHClient:
                     "set the template (e.g. '192.168.1.{id}') or reference "
                     "one of the declared host names under ssh.hosts[]."
                 )
-            try:
-                resolved_ip = template.format(id=identifier)
-            except (KeyError, IndexError) as exc:
+            literal = template.replace("{id}", "") if isinstance(template, str) else ""
+            if not isinstance(template, str) or "{id}" not in template or "{" in literal or "}" in literal:
                 raise SSHHostResolutionError(
-                    f"ssh.vmid_to_ip template {template!r} is invalid: {exc}. "
-                    "Use '{id}' as the only placeholder."
-                ) from exc
-            by_addr = self._config.get_ssh_host_by_address(resolved_ip)
+                    "Invalid ssh.vmid_to_ip template. Use '{id}' as the only placeholder."
+                )
+            resolved_ip = template.replace("{id}", identifier)
+            by_addr = self._by_address(resolved_ip)
             if by_addr is not None:
                 return by_addr
             raise SSHHostResolutionError(
@@ -313,7 +328,7 @@ class SSHClient:
             )
 
         # 3. Direct IP/hostname
-        by_addr = self._config.get_ssh_host_by_address(identifier)
+        by_addr = self._by_address(identifier)
         if by_addr is not None:
             return by_addr
 
@@ -334,12 +349,6 @@ class SSHClient:
                 "vmid=..., command=...) instead — it goes through QEMU Guest "
                 "Agent / pct exec and doesn't need SSH."
             )
-        elif identifier.isdigit():
-            hint = (
-                f" Note: {identifier!r} looks like a VMID. To run a command "
-                "inside that guest, prefer proxmox_run(node=..., "
-                f"vmid={identifier}, command=...)."
-            )
         raise SSHHostResolutionError(
             f"Host {identifier!r} is not declared in ssh.hosts[]. Add an "
             "entry (name, host, user, password or key_file) to enable SSH "
@@ -359,9 +368,8 @@ class SSHClient:
     async def _get_connection(self, identifier: str) -> asyncssh.SSHClientConnection:
         """Get or create an SSH connection with caching.
 
-        Cache key is the declared host *name*, so distinct declarations
-        sharing the same address still get distinct cached connections
-        (useful when one address has multiple user accounts).
+        Each client and event loop has its own connections, keyed by
+        declared name so accounts at the same address stay separate.
         """
         return (await self._acquire(identifier, hold=False)).conn
 
@@ -379,38 +387,57 @@ class SSHClient:
             yield entry.conn
         finally:
             entry.active -= 1
-            entry.last_used = time.time()
+            self._touch(entry)
+
+    def _touch(self, entry: _CachedConnection) -> None:
+        entry.last_used = time.monotonic()
+        if entry.timer:
+            entry.timer.cancel()
+            entry.timer = None
+        if entry.active == 0 and self._connection_cache.get(entry.key) is entry:
+            # don't retain the request's bearer token until idle expiry
+            entry.timer = entry.key[0].call_later(
+                _CONNECTION_TTL, self._discard, entry, context=Context(),
+            )
+
+    def _discard(self, entry: _CachedConnection) -> None:
+        if self._connection_cache.get(entry.key) is entry:
+            del self._connection_cache[entry.key]
+        if entry.timer:
+            entry.timer.cancel()
+            entry.timer = None
+        try:
+            entry.conn.close()
+        except Exception:
+            pass
 
     async def _acquire(self, identifier: str, hold: bool) -> _CachedConnection:
         host_spec = self.resolve(identifier)
-        cache_key = host_spec.name
-        lock = _connection_locks.setdefault(cache_key, asyncio.Lock())
+        cache_key = (asyncio.get_running_loop(), host_spec.name)
+        lock = self._connection_locks.setdefault(cache_key, asyncio.Lock())
 
         async with lock:
-            entry = _connection_cache.get(cache_key)
+            entry = self._connection_cache.get(cache_key)
             if entry is not None:
                 try:
                     closed = entry.conn.is_closed()
                 except Exception:
                     closed = True
-                idle = time.time() - entry.last_used > _CONNECTION_TTL
+                idle = time.monotonic() - entry.last_used > _CONNECTION_TTL
                 if not closed and (entry.active > 0 or not idle):
-                    entry.last_used = time.time()
                     if hold:
                         entry.active += 1
+                    self._touch(entry)
                     return entry
-                try:
-                    entry.conn.close()
-                except Exception:
-                    pass
-                del _connection_cache[cache_key]
+                self._discard(entry)
 
             conn = await _connect_to_host(
                 host_spec, host_key_policy(self._config, host_spec),
             )
-            now = time.time()
-            entry = _CachedConnection(conn, now, now, 1 if hold else 0)
-            _connection_cache[cache_key] = entry
+            now = time.monotonic()
+            entry = _CachedConnection(cache_key, conn, now, now, 1 if hold else 0)
+            self._connection_cache[cache_key] = entry
+            self._touch(entry)
             return entry
 
     async def exec_command(self, host: str, command: str, timeout: int = 60) -> dict[str, Any]:
@@ -441,6 +468,7 @@ class SSHClient:
 
     async def exec_command_async(self, host: str, command: str) -> str:
         """Start a long-running command and return an exec_id."""
+        self.resolve(host)
         _prune_ssh_sessions()
         exec_id = uuid.uuid4().hex
         session = SSHExecSession(exec_id=exec_id, host=host, command=command, owner=session_owner())

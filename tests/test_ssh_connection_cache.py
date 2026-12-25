@@ -26,8 +26,6 @@ class FakeConn:
 
 @pytest.fixture
 def harness(monkeypatch):
-    ssh_client._connection_cache.clear()
-    ssh_client._connection_locks.clear()
     conns: list[FakeConn] = []
 
     async def fake_connect(spec, policy):
@@ -38,22 +36,21 @@ def harness(monkeypatch):
 
     monkeypatch.setattr(ssh_client, "_connect_to_host", fake_connect)
     monkeypatch.setattr(ssh_client, "host_key_policy", lambda cfg, spec: None)
-    client = SSHClient.__new__(SSHClient)
-    client._config = None
+    client = SSHClient(None)
     monkeypatch.setattr(client, "resolve", lambda ident: SimpleNamespace(name="h"), raising=False)
     yield client, conns
-    ssh_client._connection_cache.clear()
-    ssh_client._connection_locks.clear()
+    for entry in list(client._connection_cache.values()):
+        client._discard(entry)
 
 
-def _entry(name: str = "h"):
-    return ssh_client._connection_cache[name]
+def _entry(client, name: str = "h"):
+    return client._connection_cache[asyncio.get_running_loop(), name]
 
 
 async def test_recently_used_old_connection_is_reused(harness) -> None:
     client, conns = harness
     first = await client._get_connection("h")
-    _entry().created_at -= 10 * ssh_client._CONNECTION_TTL  # created long ago
+    _entry(client).created_at -= 10 * ssh_client._CONNECTION_TTL  # created long ago
     assert await client._get_connection("h") is first
     assert len(conns) == 1 and not first.closed
 
@@ -61,7 +58,7 @@ async def test_recently_used_old_connection_is_reused(harness) -> None:
 async def test_idle_connection_is_replaced_and_closed(harness) -> None:
     client, conns = harness
     first = await client._get_connection("h")
-    _entry().last_used -= ssh_client._CONNECTION_TTL + 1
+    _entry(client).last_used -= ssh_client._CONNECTION_TTL + 1
     second = await client._get_connection("h")
     assert second is not first
     assert first.closed and not second.closed
@@ -71,13 +68,13 @@ async def test_idle_connection_is_replaced_and_closed(harness) -> None:
 async def test_idle_connection_with_running_command_is_kept(harness) -> None:
     client, conns = harness
     async with client._use_connection("h") as first:
-        _entry().last_used -= ssh_client._CONNECTION_TTL + 1
+        _entry(client).last_used -= ssh_client._CONNECTION_TTL + 1
         again = await client._get_connection("h")
         assert again is first and not first.closed
     assert len(conns) == 1
     # Releasing refreshes last_used, so it is still reusable right after.
     assert await client._get_connection("h") is first
-    assert _entry().active == 0
+    assert _entry(client).active == 0
 
 
 async def test_dead_connection_is_replaced(harness) -> None:
