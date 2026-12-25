@@ -321,6 +321,41 @@ def test_a_stalled_download_expires_and_frees_its_budget(tmp_path: Path) -> None
     assert store.pending_bytes() == 0
 
 
+def test_late_completion_cannot_replace_the_stalled_download_result(tmp_path):
+    clock = FakeClock()
+    store = transfers.DownloadLinkStore(clock=clock)
+    link = _issue(store, tmp_path, ttl=60)
+    assert store.claim(link.token) is link
+    clock.advance(61 + transfers.MAX_TTL)
+    store.sweep()
+    store.finish(link, {"status": "success"})
+    assert store.get(link.link_id).status == "error"
+    assert store.pending_bytes() == 0
+
+
+def test_active_zero_length_download_still_uses_a_slot(tmp_path, monkeypatch):
+    monkeypatch.setattr(transfers, "MAX_PENDING_LINKS", 1)
+    store = transfers.DownloadLinkStore()
+    link = _issue(store, tmp_path, size=0)
+    assert store.claim(link.token) is link
+    try:
+        with pytest.raises(RuntimeError, match="pending download links"):
+            store.check_capacity()
+    finally:
+        store.finish(link, {"status": "success"})
+    store.check_capacity()
+
+
+def test_link_id_collision_cannot_replace_another_staged_file(tmp_path):
+    store = transfers.DownloadLinkStore()
+    first = _issue(store, tmp_path)
+    with pytest.raises(RuntimeError, match="link ID"):
+        _issue(store, tmp_path, link_id=first.link_id)
+    assert store.get(first.link_id) is first
+    assert store.claim(first.token) is first
+    store.finish(first, {"status": "success"})
+
+
 def test_expiry_is_audited_without_the_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     events: list[tuple[str, dict[str, Any]]] = []
     monkeypatch.setattr(audit, "emit", lambda event, **kw: events.append((event, kw)))
@@ -629,8 +664,68 @@ async def test_interrupted_send_spends_the_link_and_cleans_up(make_env) -> None:
 
     status = await env.tools["proxmox_download_link"](link_id=res["link_id"])
     assert status["status"] == "error"
+    assert status["result"]["bytes"] == transfers._SEND_CHUNK
     assert _staged(env) == []
     assert (await env.http.get(res["url"])).status_code == 404
+
+
+@pytest.mark.parametrize("failure", ["first-body", "final-body", "stall"])
+async def test_delivery_success_requires_the_last_send_to_finish(env, failure, monkeypatch):
+    monkeypatch.setattr(transfers, "_SEND_TIMEOUT", 0.02, raising=False)
+    result = await _mint(env)
+    scope = {
+        "type": "http", "method": "GET", "path": httpx.URL(result["url"]).path,
+        "headers": [], "scheme": "https", "asgi": {"spec_version": "2.4"},
+        "client": ("192.0.2.1", 1234), "server": ("fixture.invalid", 443),
+        "http_version": "1.1", "query_string": b"",
+    }
+
+    async def receive():
+        await asyncio.sleep(10)
+
+    async def send(message):
+        if message["type"] != "http.response.body":
+            return
+        if failure == "stall":
+            await asyncio.sleep(10)
+        if failure == "first-body" or not message.get("more_body"):
+            raise OSError("receiver went away")
+
+    try:
+        async with asyncio.timeout(0.5) as deadline:
+            await env.app(scope, receive, send)
+    except Exception:
+        pass
+    assert not deadline.expired()
+    status = await env.tools["proxmox_download_link"](link_id=result["link_id"])
+    assert status["status"] == "error"
+    assert status["result"]["bytes"] == (len(PAYLOAD) if failure == "final-body" else 0)
+    assert not _staged(env)
+    assert transfers.get_download_store().pending_bytes() == 0
+
+
+@pytest.mark.parametrize("change", ["different-file", "changed-size", "symlink"])
+async def test_download_refuses_a_replaced_or_changed_file_without_deleting_a_replacement(env, tmp_path, change):
+    result = await _mint(env)
+    link = transfers.get_download_store().get(result["link_id"])
+    staged = link.staged_path
+    if change == "different-file":
+        replacement = tmp_path / "replacement"
+        replacement.write_bytes(b"x" * len(PAYLOAD))
+        replacement.replace(staged)
+    elif change == "symlink":
+        replacement = tmp_path / "other"
+        replacement.write_bytes(b"x" * len(PAYLOAD))
+        staged.unlink()
+        staged.symlink_to(replacement)
+    else:
+        staged.write_bytes(b"short")
+    assert (await env.http.head(result["url"])).status_code == 404
+    assert (await env.http.get(result["url"])).status_code == 404
+    assert link.status == "error"
+    assert link.result["bytes"] == 0
+    if change != "changed-size":
+        assert staged.read_bytes() == b"x" * len(PAYLOAD)
 
 
 async def test_audit_event_has_no_token(env, monkeypatch: pytest.MonkeyPatch) -> None:

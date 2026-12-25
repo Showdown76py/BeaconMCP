@@ -27,6 +27,7 @@ import logging
 import os
 import re
 import secrets
+import stat
 import sys
 import threading
 import time
@@ -407,6 +408,7 @@ _STAGED_RE = re.compile(r"^dlink-[0-9a-f]{12}(\.part)?$")
 ORPHAN_AGE = 2 * MAX_TTL + 2 * 3600
 
 _SEND_CHUNK = 256 * 1024
+_SEND_TIMEOUT = MAX_TTL
 _MAX_FILENAME = 200
 
 
@@ -422,12 +424,21 @@ class DownloadLink:
     size: int
     sha256: str | None
     expires_at: float
+    _file_info: os.stat_result = field(repr=False)
     created_at: float = field(default_factory=time.time)
     owner: str | None = None
     status: str = "pending"  # pending -> downloading -> success | error | expired
     result: dict[str, Any] | None = None
     finished_at: float | None = None
     _timer: threading.Timer | None = field(default=None, repr=False)
+
+    def matches(self, info: os.stat_result) -> bool:
+        return (
+            stat.S_ISREG(info.st_mode)
+            and os.path.samestat(info, self._file_info)
+            and info.st_size == self.size
+            and info.st_mtime_ns == self._file_info.st_mtime_ns
+        )
 
     def public(self) -> dict[str, Any]:
         """Status view returned to tools. Never includes the token."""
@@ -595,6 +606,10 @@ class DownloadLinkStore:
                 link.result["link_id"] = link.link_id
                 link.finished_at = now
                 self._drop_file(link)
+                audit.emit(
+                    "transfer.download", link_id=link.link_id, node=link.node, vmid=link.vmid,
+                    source=link.source, status="error", bytes=None, ip=None,
+                )
             if (
                 link.finished_at is not None
                 and now - link.finished_at > _RESULT_TTL
@@ -608,7 +623,8 @@ class DownloadLinkStore:
             link._timer.cancel()
             link._timer = None
         try:
-            link.staged_path.unlink(missing_ok=True)
+            if os.path.samestat(link.staged_path.lstat(), link._file_info):
+                link.staged_path.unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -619,7 +635,7 @@ class DownloadLinkStore:
         ]
 
     def _check_count(self) -> None:
-        pending = sum(1 for link in self._held() if link.status == "pending")
+        pending = len(self._held())
         if pending >= MAX_PENDING_LINKS:
             raise RuntimeError(
                 f"Too many pending download links ({pending}). Use or let "
@@ -672,14 +688,24 @@ class DownloadLinkStore:
                     "(server.transfers_max_mb counts every staged file). Use "
                     "or let some expire before minting more."
                 )
+            link_id = link_id or new_link_id()
+            if link_id in self._by_id:
+                raise RuntimeError("Download link ID already in use. Try again.")
+            try:
+                info = staged_path.lstat()
+            except OSError as exc:
+                raise RuntimeError("The staged file is unavailable.") from exc
+            if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+                raise RuntimeError("The staged file changed before the download was issued.")
             link = DownloadLink(
-                link_id=link_id or new_link_id(),
+                link_id=link_id,
                 token=secrets.token_urlsafe(32),
                 node=node,
                 vmid=vmid,
                 source=source,
                 filename=filename,
                 staged_path=staged_path,
+                _file_info=info,
                 size=size,
                 sha256=sha256,
                 expires_at=now + ttl,
@@ -718,12 +744,15 @@ class DownloadLinkStore:
                 link._timer = None
             return link
 
-    def finish(self, link: DownloadLink, result: dict[str, Any]) -> None:
+    def finish(self, link: DownloadLink, result: dict[str, Any]) -> bool:
         with self._lock:
+            if link.status != "downloading":
+                return False
             link.status = "success" if result.get("status") == "success" else "error"
             link.result = result
             link.finished_at = self._clock()
             self._drop_file(link)
+            return True
 
     def sweep(self) -> None:
         """Expire links and delete their files (also run by the link's timer)."""
@@ -766,15 +795,26 @@ class _SettlingResponse(StreamingResponse):
     staged file never outlives the transfer.
     """
 
-    def __init__(self, *args: Any, settle: Callable[[], None], **kwargs: Any) -> None:
+    def __init__(self, *args: Any, settle: Callable[[int, bool], None], **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._settle = settle
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        sent = 0
+        complete = False
+
+        async def send_and_count(message: dict[str, Any]) -> None:
+            nonlocal sent, complete
+            await send(message)
+            if message["type"] == "http.response.body":
+                sent += len(message.get("body", b""))
+                complete = not message.get("more_body", False)
+
         try:
-            await super().__call__(scope, receive, send)
+            with anyio.fail_after(_SEND_TIMEOUT):
+                await super().__call__(scope, receive, send_and_count)
         finally:
-            self._settle()
+            self._settle(sent, complete)
 
 
 def make_download_endpoint(trusted_proxies: tuple[str, ...] = ()):
@@ -795,38 +835,50 @@ def make_download_endpoint(trusted_proxies: tuple[str, ...] = ()):
                 headers={"allow": "GET, HEAD", "cache-control": "no-store"},
             )
         token = request.path_params.get("token", "")
+        store = get_download_store()
         if request.method == "HEAD":
             # Headers only; the token stays valid.
-            peeked = _download_store.peek(token) if token else None
+            peeked = store.peek(token) if token else None
             if peeked is None:
+                return not_found()
+            try:
+                if not peeked.matches(peeked.staged_path.lstat()):
+                    return not_found()
+            except OSError:
                 return not_found()
             return Response(status_code=200, headers=_download_headers(peeked, peeked.size))
 
-        link = _download_store.claim(token) if token else None
+        link = store.claim(token) if token else None
         if link is None:
             return not_found()
 
         ip = client_ip(request, trusted_proxies)
-        state = {"sent": 0, "complete": False}
         fh = None
         try:
-            fh = open(link.staged_path, "rb")  # noqa: SIM115 -- closed by settle()
-            length = os.fstat(fh.fileno()).st_size
+            flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(link.staged_path, flags)
+            try:
+                if link.matches(os.fstat(fd)):
+                    fh = os.fdopen(fd, "rb")
+            finally:
+                if fh is None:
+                    os.close(fd)
         except OSError:
-            length = -1
+            pass
 
-        def settle() -> None:
+        def settle(sent: int, complete: bool) -> None:
             if fh is not None:
                 fh.close()
-            if length >= 0 and state["complete"] and state["sent"] == length:
+            if fh is not None and complete and sent == link.size:
                 result: dict[str, Any] = {"status": "success"}
-            elif length < 0:
-                result = _error("Staged file is gone.")
+            elif fh is None:
+                result = _error("Staged file is missing or changed.")
             else:
                 result = _error("Download interrupted before the whole file was sent.")
-            result["bytes"] = state["sent"]
+            result["bytes"] = sent
             result["link_id"] = link.link_id
-            _download_store.finish(link, result)
+            if not store.finish(link, result):
+                return
             audit.emit(
                 "transfer.download",
                 link_id=link.link_id,
@@ -839,20 +891,20 @@ def make_download_endpoint(trusted_proxies: tuple[str, ...] = ()):
             )
 
         if fh is None:
-            settle()
+            settle(0, False)
             return not_found()
 
         async def body():
-            while True:
-                chunk = await anyio.to_thread.run_sync(fh.read, _SEND_CHUNK)
+            remaining = link.size
+            while remaining:
+                chunk = await anyio.to_thread.run_sync(fh.read, min(remaining, _SEND_CHUNK))
                 if not chunk:
                     break
-                state["sent"] += len(chunk)
+                remaining -= len(chunk)
                 yield chunk
-            state["complete"] = True
 
         return _SettlingResponse(
-            body(), status_code=200, headers=_download_headers(link, length),
+            body(), status_code=200, headers=_download_headers(link, link.size),
             settle=settle,
         )
 
