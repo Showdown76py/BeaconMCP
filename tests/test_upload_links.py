@@ -59,7 +59,7 @@ class FakeProxmox:
                 return {"status": "stopped" if vmid in self.stopped else "running"}
         if path == f"nodes/{node}/qemu/{VM}/status/current":
             return {"status": "running"}
-        return {"error": "not found"}
+        return {"error": "Configuration file does not exist"}
 
 
 class FakeSSH:

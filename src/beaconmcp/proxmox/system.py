@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-import base64
 import asyncio
+import base64
 import hashlib
 import os
 import ipaddress
+import shlex
 import socket
+import threading
 import time
 import uuid
-import shlex
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -20,9 +21,10 @@ from mcp.server.mcpserver import MCPServer
 
 from .. import transfers
 from ..ssh.client import SFTPTooLarge
+from ..ssh.tools import session_to_result, wait_for_session
 from ..utils import session_owner
-from .client import ProxmoxClient
-from .monitoring import storage_inventory
+from .client import NodeNotFoundError, ProxmoxClient
+from .monitoring import guest_status, storage_inventory
 
 
 @dataclass
@@ -37,68 +39,98 @@ class ExecSession:
     stderr: str = ""
     exit_code: int | None = None
     pid: int | None = None
-    started_at: float = field(default_factory=time.time)
+    started_at: float = field(default_factory=time.monotonic)
     owner: str | None = None
+    finished_at: float | None = None
+    error: str | None = None
+    stdout_truncated: bool = False
+    stderr_truncated: bool = False
+    poll_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def finish(self, status: str, error: str | None = None) -> None:
+        self.finished_at = time.monotonic()
+        self.error = error
+        self.status = status
+
+    def result(self) -> dict[str, Any]:
+        elapsed = round((self.finished_at or time.monotonic()) - self.started_at, 1)
+        result = {
+            "exec_id": self.exec_id, "status": self.status,
+            "command": self.command, "elapsed_s": elapsed,
+        }
+        if self.status != "running":
+            result.update(
+                duration_s=elapsed, stdout=self.stdout, stderr=self.stderr,
+                exit_code=self.exit_code, stdout_truncated=self.stdout_truncated,
+                stderr_truncated=self.stderr_truncated,
+            )
+        if self.error:
+            result["error"] = self.error
+        return result
 
 
 _exec_sessions: dict[str, ExecSession] = {}
+_exec_lock = threading.Lock()
 _EXEC_SESSION_TTL = 3600
+_EXEC_SESSION_LIMIT = 128
+_EXEC_TIMEOUT = 600
+_EXEC_STREAM_LIMIT = 256 * 1024
 
 #: Ceiling for one guest-to-staging pull (the copy out of a CT alone may take 600 s).
 _PULL_TIMEOUT = 1800.0
 
 
 def _prune_exec_sessions() -> None:
-    # Runs on executor threads while other threads add sessions: snapshot the
-    # items first, or the dict can change size under the iteration.
-    now = time.time()
-    stale = [
-        eid
-        for eid, s in list(_exec_sessions.items())
-        if s.status != "running" and now - s.started_at > _EXEC_SESSION_TTL
-    ]
-    for eid in stale:
-        _exec_sessions.pop(eid, None)
+    now = time.monotonic()
+    for key, session in list(_exec_sessions.items()):
+        if now - (session.finished_at or session.started_at) > _EXEC_SESSION_TTL:
+            _exec_sessions.pop(key, None)
 
 
-def _detect_guest(client: ProxmoxClient, node: str, vmid: int) -> tuple[str, str] | None:
-    """``(vm_type, status)`` of a guest, e.g. ``("lxc", "running")``."""
-    for vm_type in ("qemu", "lxc"):
-        data = client.get(node, f"nodes/{node}/{vm_type}/{vmid}/status/current")
-        if isinstance(data, dict) and "error" in data:
-            continue
-        if isinstance(data, dict) and data.get("status"):
-            return vm_type, str(data["status"])
-    return None
+def _reserve_session(session: ExecSession) -> bool:
+    with _exec_lock:
+        _prune_exec_sessions()
+        if len(_exec_sessions) >= _EXEC_SESSION_LIMIT:
+            oldest = next((key for key, s in _exec_sessions.items() if s.status != "running"), None)
+            if oldest is None:
+                return False
+            del _exec_sessions[oldest]
+        _exec_sessions[session.exec_id] = session
+        return True
 
 
-def _detect_vm_type(client: ProxmoxClient, node: str, vmid: int) -> str | None:
-    guest = _detect_guest(client, node, vmid)
-    return guest[0] if guest else None
+def _agent_stream(data: dict[str, Any], stream: str) -> tuple[str, bool]:
+    content = data.get(f"{stream}-data", "")
+    if not isinstance(content, str):
+        raise ValueError
+    encoding = data.get(f"{stream}-data-encoding")
+    if encoding == "base64":
+        raw = base64.b64decode(content, validate=True)
+    elif encoding in (None, "utf-8"):
+        raw = content.encode()
+    else:
+        raise ValueError
+    truncated = bool(data.get(f"{stream}-truncated")) or len(raw) > _EXEC_STREAM_LIMIT
+    return raw[:_EXEC_STREAM_LIMIT].decode("utf-8", errors="replace"), truncated
 
 
 async def _running_guest(
-    client: ProxmoxClient, node: str, vmid: int, *, verb: str = "pushed into",
+    client: ProxmoxClient, node: str, vmid: int, *, verb: str | None = "pushed into",
 ) -> tuple[str | None, dict[str, Any] | None]:
-    """Resolve a transfer target: ``(vm_type, None)`` or ``(None, error result)``.
-
-    Files can only be moved in or out of a running guest (``pct push`` and
-    ``pct exec`` refuse a stopped CT, a stopped VM has no SSH), so check it up
-    front rather than after the bytes were transferred. ``verb`` completes the
-    message: "pushed into" for uploads, "pulled from" for downloads.
-    """
-    loop = asyncio.get_running_loop()
-    guest = await loop.run_in_executor(None, _detect_guest, client, node, vmid)
-    if guest is None:
-        return None, {"status": "error", "error": f"VM/CT {vmid} not found on node '{node}'."}
-    vm_type, status = guest
-    if status != "running":
+    try:
+        guest = await asyncio.to_thread(guest_status, client, node, vmid)
+    except NodeNotFoundError as exc:
+        return None, {"status": "error", "error": str(exc)}
+    if "error" in guest:
+        return None, {"status": "error", "error": guest["error"]}
+    if guest["status"] != "running":
+        detail = f" Files can only be {verb} a running guest." if verb else ""
         return None, {
             "status": "error",
-            "error": f"VM/CT {vmid} is {status}: start it first, files can only be {verb} a running guest.",
-            "guest_status": status,
+            "error": f"VM/CT {vmid} is {guest['status']}. Start it first.{detail}",
+            "guest_status": guest["status"],
         }
-    return vm_type, None
+    return guest["type"], None
 
 
 #: Added to an agent/exec error when the guest OS could not be detected, so a
@@ -633,9 +665,9 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         # event loop as-is: each call must go through an executor or one slow
         # node freezes every other request, /health included.
         loop = asyncio.get_running_loop()
-        vm_type = await loop.run_in_executor(None, _detect_vm_type, client, node, vmid)
-        if not vm_type:
-            return {"status": "error", "error": f"VM/CT {vmid} not found on node '{node}'."}
+        vm_type, err = await _running_guest(client, node, vmid, verb=None)
+        if err is not None:
+            return err
             
         if vm_type == "qemu":
             # Pre-flight: refuse oversized files before the guest agent pulls
@@ -684,9 +716,9 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         """
         # Blocking proxmoxer calls go through the executor (see proxmox_read_file).
         loop = asyncio.get_running_loop()
-        vm_type = await loop.run_in_executor(None, _detect_vm_type, client, node, vmid)
-        if not vm_type:
-            return {"status": "error", "error": f"VM/CT {vmid} not found on node '{node}'."}
+        vm_type, err = await _running_guest(client, node, vmid, verb=None)
+        if err is not None:
+            return err
             
         raw = content.encode("utf-8")
         if len(raw) > _FILE_WRITE_MAX_BYTES:
@@ -825,9 +857,9 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         data moves.
         """
         loop = asyncio.get_running_loop()
-        vm_type = await loop.run_in_executor(None, _detect_vm_type, client, node, vmid)
-        if not vm_type:
-            return {"status": "error", "error": f"VM/CT {vmid} not found on node '{node}'."}
+        vm_type, err = await _running_guest(client, node, vmid, verb="pulled from")
+        if err is not None:
+            return err
         cap_mb = client._config.server.transfers_max_mb
         cap_bytes = cap_mb * 1024 * 1024
         max_bytes = cap_bytes if budget is None else max(0, min(cap_bytes, budget))
@@ -1489,81 +1521,79 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             })
         return {"node": node, "interfaces": interfaces}
 
-    def _start_async_qemu(node: str, vmid: int, command: str, owner: str | None) -> dict[str, Any]:
-        _prune_exec_sessions()
-        exec_id = uuid.uuid4().hex
-        session = ExecSession(
-            exec_id=exec_id,
-            node=node,
-            vmid=vmid,
-            vm_type="qemu",
-            command=command,
-            owner=owner,
-        )
-        _exec_sessions[exec_id] = session
-
-        parts, os_hint = _guest_argv(client, node, vmid, command)
-        result = client.post(node, f"nodes/{node}/qemu/{vmid}/agent/exec", command=parts)
+    def _start_async_qemu(session: ExecSession) -> None:
+        node, vmid = session.node, session.vmid
+        try:
+            parts, os_hint = _guest_argv(client, node, vmid, session.command)
+            if session_owner() != session.owner:
+                raise PermissionError
+            result = client.post(node, f"nodes/{node}/qemu/{vmid}/agent/exec", command=parts)
+        except PermissionError:
+            session.finish("failed", "Request authorization expired before command dispatch.")
+            return
+        except Exception:
+            session.finish("failed", "Could not start the guest command. Remote completion is unconfirmed.")
+            return
         if isinstance(result, dict) and "error" in result:
             error = str(result["error"])
             if os_hint:
                 error = f"{error} ({os_hint})"
-            session.status = "failed"
-            session.stderr = error
-            return {"exec_id": exec_id, "status": "failed", "error": error}
-        session.pid = result.get("pid") if isinstance(result, dict) else None
-        return {"exec_id": exec_id, "status": "running"}
+            session.finish("failed", error)
+            return
+        pid = result.get("pid") if isinstance(result, dict) else None
+        if type(pid) is not int or pid <= 0:
+            session.finish("failed", "No valid guest PID returned. Remote completion is unconfirmed.")
+            return
+        session.pid = pid
 
-    def _poll_session(exec_id: str, owner: str | None) -> dict[str, Any]:
-        session = _exec_sessions.get(exec_id)
-        if not session or session.owner != owner:
-            return {"status": "error", "error": f"No command found with exec_id '{exec_id}'."}
-
-        if session.status != "running":
-            return {
-                "exec_id": exec_id,
-                "status": "ok" if session.status == "completed" and session.exit_code == 0 else session.status,
-                "stdout": session.stdout,
-                "stderr": session.stderr,
-                "exit_code": session.exit_code,
-                "command": session.command,
-                "elapsed_s": round(time.time() - session.started_at, 1),
-            }
-
-        if session.vm_type == "qemu" and session.pid is not None:
-            status_data = client.get(
+    def _poll_session(session: ExecSession) -> dict[str, Any]:
+        # guest-exec-status reaps a finished process and its output only once
+        with session.poll_lock:
+            if session.status != "running":
+                return session.result()
+            data = client.get(
                 session.node,
                 f"nodes/{session.node}/qemu/{session.vmid}/agent/exec-status",
                 pid=session.pid,
             )
-            if isinstance(status_data, dict) and status_data.get("exited"):
-                stdout = status_data.get("out-data", "")
-                stderr = status_data.get("err-data", "")
-                if status_data.get("out-data-encoding") == "base64" and stdout:
-                    stdout = base64.b64decode(stdout).decode("utf-8", errors="replace")
-                if status_data.get("err-data-encoding") == "base64" and stderr:
-                    stderr = base64.b64decode(stderr).decode("utf-8", errors="replace")
-                session.status = "completed"
-                session.stdout = stdout
-                session.stderr = stderr
-                session.exit_code = status_data.get("exitcode", -1)
+            exited = data.get("exited") if isinstance(data, dict) and "error" not in data else None
+            if type(exited) in (bool, int) and exited == 1:
+                try:
+                    session.stdout, session.stdout_truncated = _agent_stream(data, "out")
+                    session.stderr, session.stderr_truncated = _agent_stream(data, "err")
+                except ValueError:
+                    session.finish("failed", "The guest returned invalid command output.")
+                    return session.result()
+                code = data.get("exitcode")
+                if "signal" in data:
+                    session.finish("failed", "The guest process terminated on a signal or exception.")
+                elif type(code) is not int:
+                    session.finish("failed", "The guest reported no valid exit code.")
+                else:
+                    session.exit_code = code
+                    if code == 0:
+                        session.finish("ok")
+                    else:
+                        session.finish("failed", f"Guest command exited with status {code}.")
+            elif time.monotonic() - session.started_at >= _EXEC_TIMEOUT:
+                session.finish("timeout", "Guest command monitoring timed out. Remote completion is unconfirmed.")
+            elif type(exited) not in (bool, int) or exited != 0:
+                return {
+                    "status": "error", "exec_id": session.exec_id,
+                    "error": "Guest status unavailable. Retry the poll with this exec_id before running another command.",
+                }
+            return session.result()
 
-        if time.time() - session.started_at > 600:
-            session.status = "timeout"
-
-        elapsed = round(time.time() - session.started_at, 1)
-        if session.status == "running":
-            return {"status": "running", "exec_id": exec_id, "command": session.command, "elapsed_s": elapsed}
-        
-        return {
-            "status": "ok" if session.status == "completed" and session.exit_code == 0 else session.status,
-            "exec_id": exec_id,
-            "command": session.command,
-            "stdout": session.stdout,
-            "stderr": session.stderr,
-            "exit_code": session.exit_code,
-            "duration_s": elapsed,
-        }
+    async def _read_session(session: ExecSession) -> dict[str, Any]:
+        try:
+            if session_owner() != session.owner:
+                return _lost_wait_authorization(session.exec_id)
+            result = await asyncio.to_thread(_poll_session, session)
+            if session_owner() != session.owner:
+                return _lost_wait_authorization(session.exec_id)
+            return result
+        except PermissionError:
+            return _lost_wait_authorization(session.exec_id)
 
     def _lost_wait_authorization(exec_id: str) -> dict[str, Any]:
         return {
@@ -1594,30 +1624,23 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         - **Sync** (default): pass ``node``, ``vmid``, ``command``. Blocks up to ``timeout`` seconds (max 600).
         - **Async start**: pass ``node``, ``vmid``, ``command``, ``wait=False``. Returns immediately.
         - **Poll existing**: pass ``exec_id`` only. Returns the current status/output for that session.
+          Each output stream retains up to 256 KiB. Check ``stdout_truncated`` and ``stderr_truncated``.
         """
-        loop = asyncio.get_running_loop()
-
-        def _format_ssh_result(xid: str, s) -> dict[str, Any]:
-            elapsed = round(time.time() - s.started_at, 1)
-            if s.status == "running":
-                return {"status": "running", "exec_id": xid, "command": s.command, "elapsed_s": elapsed}
-            return {
-                "status": "ok" if s.status == "completed" and s.exit_code == 0 else s.status,
-                "exec_id": xid,
-                "command": s.command,
-                "stdout": s.stdout,
-                "stderr": s.stderr,
-                "exit_code": s.exit_code,
-                "duration_s": elapsed,
-            }
+        def _format_ssh_result(xid: str, session) -> dict[str, Any]:
+            result = session_to_result(xid, session)
+            result.pop("host", None)
+            return result
 
         if exec_id:
-            if exec_id in _exec_sessions:
-                return await loop.run_in_executor(None, _poll_session, exec_id, session_owner())
-            if ssh_client:
-                ssh_sess = ssh_client.get_session(exec_id)
-                if ssh_sess:
-                    return _format_ssh_result(exec_id, ssh_sess)
+            with _exec_lock:
+                _prune_exec_sessions()
+                current = _exec_sessions.get(exec_id)
+            if current and current.owner == session_owner():
+                return await _read_session(current)
+            if ssh_client and not current:
+                ssh_session = ssh_client.get_session(exec_id)
+                if ssh_session:
+                    return _format_ssh_result(exec_id, ssh_session)
             return {"status": "error", "error": f"No command found with exec_id {exec_id!r}."}
 
         if not command:
@@ -1625,68 +1648,57 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         if not node or not vmid:
             return {"status": "error", "error": "`node` and `vmid` are required to start a command."}
 
-        vm_type = await loop.run_in_executor(None, _detect_vm_type, client, node, vmid)
-        if not vm_type:
-            return {"status": "error", "error": f"VM/CT {vmid} not found on node '{node}'."}
-        
-        max_timeout = min(max(timeout, 1), 600)
-        
+        vm_type, err = await _running_guest(client, node, vmid, verb=None)
+        if err is not None:
+            return err
+
+        max_timeout = min(max(timeout, 1), _EXEC_TIMEOUT)
         if vm_type == "lxc":
             if not ssh_client:
                 return {"status": "error", "error": "LXC execution requires SSH access to the Proxmox node, but SSH is not configured."}
             try:
-                # Safe escaping to prevent shell injection (fixing the owner's feedback)
-                escaped_cmd = shlex.quote(command)
-                lxc_cmd = f"pct exec {vmid} -- sh -c {escaped_cmd}"
+                lxc_cmd = f"pct exec {vmid} -- sh -c {shlex.quote(command)}"
                 new_id = await ssh_client.exec_command_async(node, lxc_cmd)
-            except Exception as e:
-                return {"status": "error", "error": str(e)}
-
+            except Exception as exc:
+                return {"status": "error", "error": str(exc)}
             if not wait:
                 return {"status": "running", "exec_id": new_id, "elapsed_s": 0}
-
-            deadline = time.time() + max_timeout
             try:
-                while time.time() < deadline:
-                    session = ssh_client.get_session(new_id)
-                    if session and session.status != "running":
-                        return _format_ssh_result(new_id, session)
-                    await asyncio.sleep(1)
-
-                session = ssh_client.get_session(new_id)
+                ssh_session = await wait_for_session(ssh_client.get_session, new_id, max_timeout)
             except PermissionError:
                 return _lost_wait_authorization(new_id)
-            if session and session.status != "running":
-                return _format_ssh_result(new_id, session)
-            return {
-                "status": "running",
-                "exec_id": new_id,
-                "elapsed_s": int(time.time() - (session.started_at if session else time.time())),
-                "hint": "Command still running. Call proxmox_run(exec_id=...) to poll.",
-            }
+            if ssh_session.status != "running":
+                return _format_ssh_result(new_id, ssh_session)
+            elapsed = int(time.time() - ssh_session.started_at)
         else:
-            started = await loop.run_in_executor(None, _start_async_qemu, node, vmid, command, session_owner())
-            if started.get("status") == "failed":
-                return started
-            new_id = started["exec_id"]
-
+            new_id = uuid.uuid4().hex
+            session = ExecSession(
+                exec_id=new_id, node=node, vmid=vmid,
+                vm_type="qemu", command=command, owner=session_owner(),
+            )
+            if not _reserve_session(session):
+                return {"status": "error", "error": "Guest command session limit reached. Wait for a running command to finish."}
+            await asyncio.to_thread(_start_async_qemu, session)
+            try:
+                if session_owner() != session.owner:
+                    return _lost_wait_authorization(new_id)
+            except PermissionError:
+                return _lost_wait_authorization(new_id)
+            if session.status == "failed":
+                return {"exec_id": new_id, "status": "failed", "error": session.error}
             if not wait:
                 return {"status": "running", "exec_id": new_id, "elapsed_s": 0}
+            try:
+                async with asyncio.timeout(max_timeout):
+                    while True:
+                        result = await _read_session(session)
+                        if result["status"] != "running":
+                            return result
+                        await asyncio.sleep(1)
+            except TimeoutError:
+                elapsed = int(time.monotonic() - session.started_at)
 
-            deadline = time.time() + max_timeout
-            while time.time() < deadline:
-                try:
-                    owner = session_owner()
-                except PermissionError:
-                    return _lost_wait_authorization(new_id)
-                result = await loop.run_in_executor(None, _poll_session, new_id, owner)
-                if result["status"] != "running":
-                    return result
-                await asyncio.sleep(1)
-            
-            return {
-                "status": "running",
-                "exec_id": new_id,
-                "elapsed_s": int(time.time() - _exec_sessions[new_id].started_at),
-                "hint": "Command still running. Call proxmox_run(exec_id=...) to poll.",
-            }
+        return {
+            "status": "running", "exec_id": new_id, "elapsed_s": elapsed,
+            "hint": "Command still running. Call proxmox_run(exec_id=...) to poll.",
+        }

@@ -24,6 +24,7 @@ CLIENT_NAMES = {"client", "proxmox_client"}
 CLIENT_METHODS = {"get", "post", "put", "delete", "api_call"}
 # Sync helpers that issue Proxmox requests themselves.
 BLOCKING_HELPERS = {
+    "guest_status",
     "_detect_vm_type",
     "_qemu_file_size",
     "_start_async_qemu",
