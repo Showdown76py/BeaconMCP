@@ -282,9 +282,12 @@ def _load_session(request: Request, deps: DashboardDeps) -> Session | None:
             if bearer:
                 deps.token_store.revoke(bearer)
             return None
-        sso_session = _is_sso_user(deps, session.client_id)
-        stale_kind = (not deps.builtin_login and not sso_session) or (
-            sso_session and not deps.sso_label
+        client = deps.client_store.get(session.client_id)  # type: ignore[attr-defined]
+        sso_session = bool(client and client.sso_subject)
+        stale_kind = (
+            (client is not None and client.is_connector)
+            or (not deps.builtin_login and not sso_session)
+            or (sso_session and not deps.sso_label)
         )
     if session and stale_kind:
         # auth_mode sso: a session opened with a client secret before the
@@ -323,6 +326,13 @@ def _source_ip(request: Request, deps: DashboardDeps) -> str:
 def _is_sso_user(deps: DashboardDeps, client_id: str) -> bool:
     client = deps.client_store.get(client_id)  # type: ignore[attr-defined]
     return bool(client is not None and client.sso_subject)
+
+
+def _builtin_credentials(deps: DashboardDeps, client_id: str, secret: str) -> bool:
+    client = deps.client_store.get(client_id)  # type: ignore[attr-defined]
+    if client is not None and (client.is_connector or client.is_sso_user):
+        return False
+    return deps.client_store.verify(client_id, secret)  # type: ignore[attr-defined]
 
 
 def _sso_step_up_error(session: Session) -> str | None:
@@ -622,7 +632,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         if not client_id or not client_secret or not totp:
             return _fail("Tous les champs sont requis.")
 
-        if not deps.client_store.verify(client_id, client_secret):  # type: ignore[attr-defined]
+        if not _builtin_credentials(deps, client_id, client_secret):
             return _fail("Invalid credentials.", status=401)
 
         if deps.totp_locked(client_id, _source_ip(request, deps)):
@@ -1271,7 +1281,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         client_secret = str(body.get("client_secret") or "")
         if not client_id or not client_secret:
             return _json({"ok": False, "error": "Missing credentials."}, status=400)
-        if not deps.client_store.verify(client_id, client_secret):  # type: ignore[attr-defined]
+        if not _builtin_credentials(deps, client_id, client_secret):
             return _json({"ok": False, "error": "Invalid credentials."}, status=401)
         try:
             options, state = service.authentication_options(
@@ -1303,7 +1313,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             return _json({"ok": False, "error": "Malformed passkey response."}, status=400)
         # Re-verify the secret: the options call proved it once, but the
         # state token alone must never be enough to mint a session.
-        if not deps.client_store.verify(client_id, client_secret):  # type: ignore[attr-defined]
+        if not _builtin_credentials(deps, client_id, client_secret):
             return _json({"ok": False, "error": "Invalid credentials."}, status=401)
 
         try:

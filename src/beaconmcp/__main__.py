@@ -750,11 +750,9 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         named_token_ttl=named_token_ttl,
         refresh_token_ttl=refresh_token_ttl,
     )
-    # OAuth tokens now survive restarts: drop those of clients deleted while
-    # the server was down. Skipped when no client loaded at all, so an
-    # unreadable clients.json can't wipe the db.
-    known_clients = {c["client_id"] for c in client_store.list_clients()}
-    if known_clients:
+    # a readable empty registry can mean the last client was revoked offline
+    known_clients = client_store.known_client_ids()
+    if known_clients is not None:
         token_store.prune_unknown_clients(known_clients)
     # ...and of clients deleted while it is up: ``beaconmcp auth revoke``
     # rewrites clients.json from another process, the store notices at the
@@ -1756,12 +1754,16 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         client_id = body.get("client_id", "")
         client_secret = body.get("client_secret", "")
 
-        if not client_store.verify(client_id, client_secret):
+        await asyncio.to_thread(client_store.read_current)
+        if not client_store.verify(client_id, client_secret) or client_store.identity_for(client_id) is None:
             auth_events.inc(kind="token", outcome="invalid_client")
             audit.emit("auth.token.fail", client_id=client_id, reason="invalid_client")
             return JSONResponse({"error": "invalid_client"}, status_code=401)
 
         if grant_type == "client_credentials":
+            client = client_store.get(client_id)
+            if client is None or client.is_connector or client.is_sso_user:
+                return JSONResponse({"error": "unauthorized_client"}, status_code=400)
             # 2FA mandatory on every client_credentials exchange (design choice:
             # no non-interactive escape hatch, the operator must re-type a TOTP
             # code at every 24 h token refresh).
@@ -1996,10 +1998,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             client_id = token_store.validate_for_request(bearer)
         except auth.TokenStoreUnavailable as exc:
             return await _auth_unavailable(request, exc)
-        # A bearer of a client revoked from the CLI dies with the client:
-        # ``exists`` re-reads clients.json when it changed on disk, which
-        # also prunes the client's tokens via ``on_clients_removed``.
-        if client_id and not client_store.exists(client_id):
+        if client_id and client_store.identity_for(client_id) is None:
             client_id = None
         if not client_id:
             return JSONResponse(

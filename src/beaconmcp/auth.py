@@ -20,6 +20,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import secrets
 import sqlite3
@@ -269,6 +270,10 @@ class Client:
     def is_open_dcr(self) -> bool:
         return self.registration_source == OPEN_DCR_SOURCE
 
+    @property
+    def is_connector(self) -> bool:
+        return self.owner_client_id is not None or self.is_open_dcr
+
 
 # registration_source of clients created by the open POST /oauth/register
 OPEN_DCR_SOURCE = "dcr"
@@ -279,7 +284,7 @@ OPEN_DCR_UNBOUND_MAX = 200
 
 
 class ClientRegistryUnavailable(OSError):
-    """The previously loaded client registry disappeared; restore it before writing."""
+    """The registry cannot be read or changed safely."""
 
 
 class OpenDcrFull(Exception):
@@ -471,24 +476,21 @@ class ClientStore:
             return None
         return (st.st_mtime_ns, st.st_size, st.st_ino)
 
-    def _maybe_reload(self) -> None:
-        """Re-read ``clients.json`` if another process rewrote it."""
+    def _maybe_reload(self, *, require_current: bool = False) -> None:
         sig = self._stat_sig()
-        if sig is None or sig == self._disk_sig:
-            # Unchanged, or file gone: keep what we have. A missing file is
-            # not "no clients" -- it is more likely a broken deploy, and
-            # dropping every client (and their tokens) on it would be worse.
+        if not require_current and (sig is None or sig == self._disk_sig):
             return
         with self._lock:
-            if sig == self._disk_sig:
+            if not require_current and sig == self._disk_sig:
                 return
             before = set(self._clients)
             try:
-                self._load()
-            except (json.JSONDecodeError, OSError):
-                # Half-written or broken file: keep serving the current set
-                # rather than nothing, and don't retry until it changes again.
-                self._disk_sig = sig
+                if not self._load() and require_current:
+                    raise ClientRegistryUnavailable("client registry missing")
+            except OSError as exc:
+                if require_current:
+                    raise ClientRegistryUnavailable("client registry unavailable") from exc
+                # never mark a failed read current or a transient error hides revocations
                 return
             removed = before - set(self._clients)
             callback = self.on_clients_removed if removed else None
@@ -500,6 +502,15 @@ class ClientStore:
         if callback is not None:
             callback(set(self._clients))
 
+    def read_current(self) -> None:
+        """Require a readable registry before issuing fresh credentials."""
+        self._maybe_reload(require_current=True)
+
+    def known_client_ids(self) -> set[str] | None:
+        """A missing file at startup must not be mistaken for an empty registry."""
+        self._maybe_reload()
+        return set(self._clients) if self._disk_sig is not None else None
+
     def _load(self) -> bool:
         sig = self._stat_sig(strict=True)
         if sig is None:
@@ -507,13 +518,11 @@ class ClientStore:
             # in-memory clients and last observed disk signature.
             return False
         try:
-            data = json.loads(self._path.read_text())
-        except json.JSONDecodeError as e:
-            _logger.error(
-                "%s is not valid JSON (%s). Fix or delete it before restarting.",
-                self._path, e,
-            )
-            raise
+            data = json.loads(self._path.read_text(encoding="utf-8"))
+        except (ValueError, RecursionError) as exc:
+            raise ClientRegistryUnavailable("invalid registry JSON") from exc
+        if not isinstance(data, dict) or not isinstance(data.get("clients"), list):
+            raise ClientRegistryUnavailable("invalid registry format")
 
         # Clients missing totp_secret predate the 2FA migration and are
         # implicitly revoked UNLESS they have an owner_client_id (a derived
@@ -522,9 +531,25 @@ class ClientStore:
         # dynamic rows.
         revoked: list[str] = []
         clients: dict[str, Client] = {}
-        for c in data.get("clients", []):
+        seen: set[str] = set()
+        for c in data["clients"]:
+            if not isinstance(c, dict):
+                raise ClientRegistryUnavailable("invalid client record")
+            client_id = c.get("client_id")
+            if not isinstance(client_id, str) or not client_id or client_id in seen:
+                raise ClientRegistryUnavailable("missing or duplicate client id")
+            seen.add(client_id)
+            for key in ("owner_client_id", "totp_secret", "sso_subject", "registration_source",
+                        "logo_uri", "client_uri"):
+                if c.get(key) is not None and not isinstance(c[key], str):
+                    raise ClientRegistryUnavailable(f"invalid client {key}")
             has_secret = bool(c.get("totp_secret"))
             has_owner = bool(c.get("owner_client_id"))
+            if has_secret:
+                try:
+                    pyotp.TOTP(c["totp_secret"]).byte_secret()
+                except ValueError as exc:
+                    raise ClientRegistryUnavailable("invalid TOTP seed") from exc
             # sso users and open dcr clients never had a seed, that's not pre-2FA
             no_seed_by_design = bool(c.get("sso_subject")) or (
                 c.get("registration_source") == OPEN_DCR_SOURCE
@@ -532,23 +557,36 @@ class ClientStore:
             if not has_secret and not has_owner and not no_seed_by_design:
                 revoked.append(f"{c.get('client_id', '?')} ({c.get('name', '?')})")
                 continue
-            try:
-                clients[c["client_id"]] = Client(
-                    client_id=c["client_id"],
-                    client_secret_hash=c["client_secret_hash"],
-                    name=c["name"],
-                    created_at=c["created_at"],
-                    totp_secret=c.get("totp_secret", ""),
-                    owner_client_id=c.get("owner_client_id"),
-                    registration_source=c.get("registration_source"),
-                    logo_uri=c.get("logo_uri"),
-                    client_uri=c.get("client_uri"),
-                    sso_subject=c.get("sso_subject"),
-                    redirect_uris=tuple(c["redirect_uris"]) if c.get("redirect_uris") is not None else None,
-                    last_totp_step=c.get("last_totp_step"),
-                )
-            except (KeyError, TypeError):
-                revoked.append(f"{c.get('client_id', '?')} ({c.get('name', '?')})")
+            created = c.get("created_at")
+            redirects = c.get("redirect_uris")
+            counter = c.get("last_totp_step")
+            digest = c.get("client_secret_hash")
+            if (
+                not isinstance(c.get("name"), str)
+                or not isinstance(digest, str) or not digest.isascii()
+                or type(created) not in (int, float)
+                or (isinstance(created, float) and not math.isfinite(created))
+                or (counter is not None and (type(counter) is not int or counter < 0))
+                or (redirects is not None and (
+                    not isinstance(redirects, list)
+                    or not all(isinstance(uri, str) for uri in redirects)
+                ))
+            ):
+                raise ClientRegistryUnavailable("invalid client record")
+            clients[client_id] = Client(
+                client_id=client_id,
+                client_secret_hash=digest,
+                name=c["name"],
+                created_at=created,
+                totp_secret=c.get("totp_secret") or "",
+                owner_client_id=c.get("owner_client_id"),
+                registration_source=c.get("registration_source"),
+                logo_uri=c.get("logo_uri"),
+                client_uri=c.get("client_uri"),
+                sso_subject=c.get("sso_subject"),
+                redirect_uris=tuple(redirects) if redirects is not None else None,
+                last_totp_step=counter,
+            )
 
         self._clients = clients
         self._disk_sig = sig
@@ -791,7 +829,8 @@ class ClientStore:
         ``owner_client_id``'s seed. The owner MUST already exist.
         """
         with self._transaction():
-            if owner_client_id not in self._clients:
+            owner = self._clients.get(owner_client_id)
+            if owner is None or owner.is_connector:
                 raise ValueError(f"unknown owner_client_id: {owner_client_id!r}")
             client_id = "beaconmcp_" + secrets.token_hex(8)
             client_secret = "sk_" + secrets.token_hex(32)
@@ -813,6 +852,22 @@ class ClientStore:
     def get(self, client_id: str) -> Client | None:
         self._maybe_reload()
         return self._clients.get(client_id)
+
+    def identity_for(self, client_id: str) -> str | None:
+        """Resolve the policy owner without merging connector sessions."""
+        self._maybe_reload()
+        clients = self._clients
+        client = clients.get(client_id)
+        if client is None:
+            return None
+        if not client.is_connector:
+            return client_id
+        if not client.owner_client_id:
+            return None
+        owner = clients.get(client.owner_client_id)
+        if owner is None or owner.is_connector or (client.is_open_dcr and not owner.is_sso_user):
+            return None
+        return owner.client_id
 
     def ensure_sso_user(self, subject: str, name: str) -> str:
         """hidden client of the sso account ``subject`` ("<issuer>#<sub>"),
@@ -888,7 +943,10 @@ class ClientStore:
         with self._transaction():
             client = self._clients.get(client_id)
             owner = self._clients.get(owner_client_id)
-            if client is None or owner is None or not client.is_open_dcr:
+            if (
+                client is None or not client.is_open_dcr or owner is None
+                or owner.is_connector or not owner.is_sso_user
+            ):
                 return False
             if client.owner_client_id is None:
                 client.owner_client_id = owner_client_id
