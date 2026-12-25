@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 import threading
 from pathlib import Path
 
@@ -19,23 +20,43 @@ def db_path() -> Path:
     return Path(override) if override else DEFAULT_DB_PATH
 
 
-_LATEST_VERSION = 7
+_LATEST_VERSION = 8
+
+
+def _apply_schema(conn: sqlite3.Connection, script: str) -> None:
+    # executescript would commit the first half of a failed migration
+    sql = ""
+    for line in script.splitlines(keepends=True):
+        sql += line
+        if sqlite3.complete_statement(sql):
+            conn.execute(sql)
+            sql = ""
+    if sql.strip():
+        raise ValueError("incomplete dashboard schema")
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        _upgrade(conn)
+
+
+def _upgrade(conn: sqlite3.Connection) -> None:
     cur = conn.execute("PRAGMA user_version")
     version = cur.fetchone()[0]
-    if version >= _LATEST_VERSION:
+    if version > _LATEST_VERSION:
+        raise RuntimeError("Dashboard database is newer than this BeaconMCP version")
+    if version == _LATEST_VERSION:
         return
 
     if version < 1:
-        conn.executescript(
+        _apply_schema(conn,
             """
             CREATE TABLE IF NOT EXISTS sessions (
               session_id            TEXT PRIMARY KEY,
               client_id             TEXT NOT NULL,
               client_secret_enc     BLOB NOT NULL,
-              mcp_bearer            TEXT,
+              mcp_bearer            BLOB,
               mcp_bearer_expires_at REAL,
               created_at            REAL NOT NULL,
               last_seen_at          REAL NOT NULL,
@@ -101,7 +122,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # row per client. The ledger is the source of truth (used for the
         # rolling 7-day window); the session row avoids a GROUP BY scan
         # on every pre-turn budget check.
-        conn.executescript(
+        _apply_schema(conn,
             """
             CREATE TABLE IF NOT EXISTS usage_events (
               id               TEXT PRIMARY KEY,
@@ -131,7 +152,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # OAuth Dynamic Client Registration bootstrap slugs: one row per
         # single-use URL minted from the dashboard for a client that needs
         # DCR (e.g. ChatGPT). See ``dashboard.dyn_reg`` for the lifecycle.
-        conn.executescript(
+        _apply_schema(conn,
             """
             CREATE TABLE IF NOT EXISTS oauth_dynamic_slugs (
               slug                 TEXT PRIMARY KEY,
@@ -153,7 +174,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         # nothing here is secret (a public key is public), but the table
         # still lives in the 0600 dashboard database because knowing which
         # credentials a client owns is useful to an attacker.
-        conn.executescript(
+        _apply_schema(conn,
             """
             CREATE TABLE IF NOT EXISTS passkeys (
               credential_id  TEXT PRIMARY KEY,
@@ -199,8 +220,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
         if cols and "auth_time" not in cols:
             conn.execute("ALTER TABLE sessions ADD COLUMN auth_time REAL")
 
+    if version < 8 and conn.execute("PRAGMA table_info(sessions)").fetchone():
+        # v7 used the primary key as a browser credential
+        conn.execute("DELETE FROM sessions")
+
     conn.execute(f"PRAGMA user_version = {_LATEST_VERSION}")
-    conn.commit()
 
 
 class Database:
@@ -213,52 +237,55 @@ class Database:
 
     def __init__(self, path: Path | None = None) -> None:
         self._path = path or db_path()
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+        self._path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         self._local = threading.local()
-        # Run migrations once, on the init thread.
-        with self._connect() as conn:
+        conn = self._connect()
+        try:
             _migrate(conn)
-        self._restrict_permissions()
+        finally:
+            conn.close()
 
     def _restrict_permissions(self) -> None:
-        """Make the database owner-only (0600), like clients.json / tokens.db.
-
-        This file holds live dashboard session rows: the AES-encrypted
-        client_secret *and* the MCP bearer token in plaintext. sqlite3
-        creates it with the process umask (0644 on a default Debian box),
-        so any local user could read a bearer straight out of it and drive
-        the MCP API. WAL mode also produces ``-wal`` / ``-shm`` sidecars
-        that hold recently-written pages; they get the same treatment.
-        Best-effort: a chmod failure (e.g. a network filesystem) must not
-        stop the server from booting.
-        """
-        for candidate in (
-            self._path,
-            self._path.with_name(self._path.name + "-wal"),
-            self._path.with_name(self._path.name + "-shm"),
-        ):
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            path = self._path.with_name(self._path.name + suffix)
+            # closing a second descriptor could release sqlite's process locks
             try:
-                if candidate.exists():
-                    os.chmod(candidate, 0o600)
-            except OSError:
-                pass
+                info = path.lstat()
+            except FileNotFoundError:
+                if suffix:
+                    continue
+                try:
+                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                except FileExistsError:
+                    info = path.lstat()
+                else:
+                    os.close(fd)
+                    continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise OSError("dashboard files must be private regular files")
+            if stat.S_IMODE(info.st_mode) != 0o600:
+                try:
+                    os.chmod(path, 0o600, follow_symlinks=False)
+                except FileNotFoundError:
+                    if not suffix:
+                        raise
 
     def _connect(self) -> sqlite3.Connection:
+        self._restrict_permissions()
         conn = sqlite3.connect(
             str(self._path),
             isolation_level=None,  # autocommit; we manage transactions explicitly
             check_same_thread=False,
         )
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode = WAL")
-        conn.execute("PRAGMA synchronous = NORMAL")
-        conn.execute("PRAGMA foreign_keys = ON")
-        # Re-assert 0600 here too: enabling WAL (re-)creates the -wal/-shm
-        # sidecars with the process umask on every fresh connection, so a
-        # one-shot chmod in __init__ would miss the ones a later worker
-        # thread creates.
-        self._restrict_permissions()
-        return conn
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA foreign_keys = ON")
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     def conn(self) -> sqlite3.Connection:
         existing = getattr(self._local, "conn", None)

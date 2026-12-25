@@ -134,7 +134,7 @@ async def test_preexisting_connector_dashboard_session_is_dropped(tmp_path, monk
         bearer_ttl_seconds=ttl, user_agent="fixture",
     )
     async with _browser(app) as browser:
-        browser.cookies.set("beaconmcp_session", old.session_id)
+        browser.cookies.set("beaconmcp_session", old.cookie)
         response = await browser.get("/app/tokens")
         assert response.status_code == 302 and response.headers["location"].startswith("/app/login")
     assert sessions.load(old.session_id) is None

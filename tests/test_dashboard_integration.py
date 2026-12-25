@@ -735,3 +735,17 @@ def test_malformed_csrf_cookie_is_replaced_on_login_page(client):
     issued = response.cookies.get(CSRF_COOKIE)
     assert issued and issued != "malformed"
     assert client.post("/app/login", data=_login_form(issued)).status_code == 303
+
+
+def test_dashboard_selector_cannot_be_used_as_a_cookie(client, deps):
+    client.post("/app/login", data=_login_form(_csrf(client)))
+    cookie = client.cookies.get(SESSION_COOKIE)
+    session = deps.session_store.list_for_client("beaconmcp_test")[0]
+    assert session.session_id != cookie
+    assert deps.session_store.id_from_cookie(cookie) == session.session_id
+    client.cookies.clear()
+    client.cookies.set(SESSION_COOKIE, session.session_id)
+    denied = client.get("/app/chat")
+    assert denied.status_code == 302 and denied.headers["location"].startswith("/app/login")
+    client.cookies.set(SESSION_COOKIE, cookie)
+    assert client.get("/app/chat").status_code == 200

@@ -1,19 +1,17 @@
-"""Server-side session store for the dashboard.
-
-The cookie carries only an opaque session id. SQLite stores the current
-MCP bearer in a private file. The client secret uses AES-256-GCM with
-``BEACONMCP_SESSION_KEY``.
-"""
+"""Browser cookies are random secrets. Only their digests belong in SQLite."""
 
 from __future__ import annotations
 
 import base64
+import hashlib
 import os
 import secrets
+import sqlite3
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional
 
+from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from .db import Database
@@ -53,13 +51,13 @@ def load_session_key(configured: str | None = None) -> bytes:
 class Session:
     session_id: str
     client_id: str
-    mcp_bearer: Optional[str]
+    mcp_bearer: Optional[str] = field(repr=False)
     mcp_bearer_expires_at: Optional[float]
     created_at: float
     last_seen_at: float
     expires_at: float
-    # sso sessions: IdP auth_time of the sign-in. None for builtin sessions
     auth_time: Optional[float] = None
+    cookie: str = field(default="", repr=False)
 
     def is_expired(self, now: float | None = None) -> bool:
         return (time.time() if now is None else now) >= self.expires_at
@@ -71,7 +69,6 @@ class Session:
 
 
 class SessionStore:
-    """SQLite-backed session store with encrypted client_secret payload."""
 
     def __init__(self, db: Database, key: bytes | None = None) -> None:
         self._db = db
@@ -80,20 +77,26 @@ class SessionStore:
             raise ValueError("session key must be 32 bytes")
         self._aes = AESGCM(self._key)
 
-    # --- encryption helpers ------------------------------------------------
+    @staticmethod
+    def id_from_cookie(cookie: str | None) -> str:
+        if not cookie or len(cookie) != 43 or not cookie.isascii():
+            return ""
+        return hashlib.sha256(cookie.encode("ascii")).hexdigest()
 
-    def _encrypt(self, plaintext: str) -> bytes:
+    def _encrypt(self, value: str, kind: str, session_id: str, client_id: str) -> bytes:
         nonce = os.urandom(12)
-        ct = self._aes.encrypt(nonce, plaintext.encode("utf-8"), None)
-        return nonce + ct
+        aad = f"{kind}:{session_id}:{client_id}".encode()
+        return nonce + self._aes.encrypt(nonce, value.encode(), aad)
 
-    def _decrypt(self, blob: bytes) -> str:
-        if len(blob) < 12 + 16:  # nonce + at least the GCM tag
-            raise ValueError("session ciphertext too short")
-        nonce, ct = blob[:12], blob[12:]
-        return self._aes.decrypt(nonce, ct, None).decode("utf-8")
-
-    # --- public API --------------------------------------------------------
+    def _decrypt(self, row: sqlite3.Row, kind: str) -> str | None:
+        blob = row[kind]
+        if not isinstance(blob, bytes) or len(blob) < 28:
+            return None
+        aad = f"{kind}:{row['session_id']}:{row['client_id']}".encode()
+        try:
+            return self._aes.decrypt(blob[:12], blob[12:], aad).decode()
+        except (InvalidTag, UnicodeDecodeError):
+            return None
 
     def create(
         self,
@@ -106,11 +109,13 @@ class SessionStore:
         auth_time: float | None = None,
     ) -> Session:
         """Create and persist a new session, returning it."""
-        session_id = secrets.token_urlsafe(32)
+        cookie = secrets.token_urlsafe(32)
+        session_id = self.id_from_cookie(cookie)
         now = time.time()
         bearer_expires = now + bearer_ttl_seconds
         expires = now + SESSION_TTL_SECONDS
-        enc = self._encrypt(client_secret)
+        enc = self._encrypt(client_secret, "client_secret_enc", session_id, client_id)
+        bearer = self._encrypt(mcp_bearer, "mcp_bearer", session_id, client_id)
 
         self._db.conn().execute(
             """
@@ -124,7 +129,7 @@ class SessionStore:
                 session_id,
                 client_id,
                 enc,
-                mcp_bearer,
+                bearer,
                 bearer_expires,
                 now,
                 now,
@@ -136,6 +141,7 @@ class SessionStore:
 
         return Session(
             session_id=session_id,
+            cookie=cookie,
             client_id=client_id,
             mcp_bearer=mcp_bearer,
             mcp_bearer_expires_at=bearer_expires,
@@ -158,49 +164,58 @@ class SessionStore:
         ).fetchone()
         if row is None:
             return None
-        session = Session(
+        if not include_expired and row["expires_at"] <= time.time():
+            self.delete(session_id)
+            return None
+        return self._session(row)
+
+    def _session(self, row: sqlite3.Row) -> Session | None:
+        bearer = self._decrypt(row, "mcp_bearer")
+        if bearer is None:
+            return None
+        return Session(
             session_id=row["session_id"],
             client_id=row["client_id"],
-            mcp_bearer=row["mcp_bearer"],
+            mcp_bearer=bearer,
             mcp_bearer_expires_at=row["mcp_bearer_expires_at"],
             created_at=row["created_at"],
             last_seen_at=row["last_seen_at"],
             expires_at=row["expires_at"],
             auth_time=row["auth_time"],
         )
-        if not include_expired and session.is_expired():
-            self.delete(session_id)
-            return None
-        return session
 
     def get_client_secret(self, session_id: str) -> str | None:
         row = self._db.conn().execute(
-            "SELECT client_secret_enc FROM sessions WHERE session_id = ? AND expires_at > ?",
+            "SELECT session_id, client_id, client_secret_enc FROM sessions "
+            "WHERE session_id = ? AND expires_at > ?",
             (session_id, time.time()),
         ).fetchone()
-        if row is None:
-            return None
-        try:
-            return self._decrypt(row["client_secret_enc"])
-        except Exception:  # noqa: BLE001
-            # Wrong key, corrupted blob, or anything else: pretend it does
-            # not exist so callers force a fresh login.
-            return None
+        return self._decrypt(row, "client_secret_enc") if row else None
 
     def update_bearer(
         self, session_id: str, *, mcp_bearer: str, bearer_ttl_seconds: int,
         expected_bearer: object = _UNSET,
     ) -> bool:
+        conn = self._db.conn()
+        row = conn.execute(
+            "SELECT session_id, client_id, mcp_bearer FROM sessions WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        previous = self._decrypt(row, "mcp_bearer")
+        if previous is None or (expected_bearer is not _UNSET and previous != expected_bearer):
+            return False
+        bearer = self._encrypt(mcp_bearer, "mcp_bearer", session_id, row["client_id"])
         now = time.time()
-        changed = self._db.conn().execute(
+        changed = conn.execute(
             """
             UPDATE sessions
                SET mcp_bearer = ?, mcp_bearer_expires_at = ?, last_seen_at = ?
-             WHERE session_id = ? AND expires_at > ?
-               AND (? OR mcp_bearer IS ?)
+             WHERE session_id = ? AND expires_at > ? AND mcp_bearer = ? AND client_id = ?
             """,
-            (mcp_bearer, now + bearer_ttl_seconds, now, session_id, now,
-             expected_bearer is _UNSET, None if expected_bearer is _UNSET else expected_bearer),
+            (bearer, now + bearer_ttl_seconds, now, session_id, now,
+             row["mcp_bearer"], row["client_id"]),
         )
         return changed.rowcount == 1
 
@@ -215,13 +230,13 @@ class SessionStore:
         with self._db.conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT client_id, mcp_bearer FROM sessions WHERE session_id = ?",
+                "SELECT session_id, client_id, mcp_bearer FROM sessions WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
             if row is None:
                 return None
             conn.execute("DELETE FROM sessions WHERE session_id = ?", (session_id,))
-            return row["client_id"], row["mcp_bearer"]
+            return row["client_id"], self._decrypt(row, "mcp_bearer")
 
     def delete(self, session_id: str) -> str | None:
         retired = self.retire(session_id)
@@ -232,11 +247,11 @@ class SessionStore:
         with self._db.conn() as conn:
             conn.execute("BEGIN IMMEDIATE")
             rows = conn.execute(
-                "SELECT mcp_bearer FROM sessions WHERE client_id = ?",
+                "SELECT session_id, client_id, mcp_bearer FROM sessions WHERE client_id = ?",
                 (client_id,),
             ).fetchall()
             conn.execute("DELETE FROM sessions WHERE client_id = ?", (client_id,))
-            return [row["mcp_bearer"] for row in rows if row["mcp_bearer"]]
+            return [value for row in rows if (value := self._decrypt(row, "mcp_bearer"))]
 
     def list_for_client(self, client_id: str) -> list[Session]:
         rows = self._db.conn().execute(
@@ -248,19 +263,7 @@ class SessionStore:
             """,
             (client_id, time.time()),
         ).fetchall()
-        return [
-            Session(
-                session_id=r["session_id"],
-                client_id=r["client_id"],
-                mcp_bearer=r["mcp_bearer"],
-                mcp_bearer_expires_at=r["mcp_bearer_expires_at"],
-                created_at=r["created_at"],
-                last_seen_at=r["last_seen_at"],
-                expires_at=r["expires_at"],
-                auth_time=r["auth_time"],
-            )
-            for r in rows
-        ]
+        return [session for row in rows if (session := self._session(row)) is not None]
 
     def cleanup_expired(self) -> int:
         cur = self._db.conn().execute(

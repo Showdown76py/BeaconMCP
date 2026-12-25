@@ -394,7 +394,7 @@ async def test_sso_mode_drops_builtin_dashboard_sessions(
         bearer_ttl_seconds=3600, user_agent="t",
     )
     async with _browser(app) as b:
-        b.cookies.set("beaconmcp_session", old.session_id)
+        b.cookies.set("beaconmcp_session", old.cookie)
         r = await b.get("/app/tokens")
     assert r.status_code == 302 and r.headers["location"].startswith("/app/login")
     assert store.load(old.session_id) is None
@@ -516,7 +516,8 @@ async def test_sso_sign_in_replaces_the_previous_session(
         second = b.cookies.get("beaconmcp_session")
     assert first and second and first != second
     store = _sessions(tmp_path)
-    assert store.load(first) is None and store.load(second) is not None
+    assert store.load(store.id_from_cookie(first)) is None
+    assert store.load(store.id_from_cookie(second)) is not None
 
 
 async def test_stale_bearer_renews_without_max_age_and_errors_show(
@@ -527,7 +528,8 @@ async def test_stale_bearer_renews_without_max_age_and_errors_show(
     async with _browser(app) as b:
         await _idp_round_trip(b, idp, "/app/sso", {})
         sid = b.cookies.get("beaconmcp_session")
-        _sessions(tmp_path).update_bearer(sid, mcp_bearer="gone", bearer_ttl_seconds=-1)
+        store = _sessions(tmp_path)
+        assert store.update_bearer(store.id_from_cookie(sid), mcp_bearer="gone", bearer_ttl_seconds=-1)
 
         refresh = await b.get("/app/refresh", params={"next": "/app/tokens"})
         assert refresh.status_code == 302
@@ -554,7 +556,7 @@ async def test_sso_session_dropped_when_sso_identity_is_off(
         bearer_ttl_seconds=-1, user_agent="t",
     )
     async with _browser(app) as b:
-        b.cookies.set("beaconmcp_session", old.session_id)
+        b.cookies.set("beaconmcp_session", old.cookie)
         first = await b.get("/app/refresh")
         login = await b.get("/app/login")
     assert first.status_code == 302 and first.headers["location"] == "/app/login"

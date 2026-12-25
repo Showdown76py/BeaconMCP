@@ -292,7 +292,7 @@ def _retire_session(deps: DashboardDeps, session_id: str) -> None:
 
 
 def _load_session(request: Request, deps: DashboardDeps) -> Session | None:
-    session_id = request.cookies.get(SESSION_COOKIE)
+    session_id = deps.session_store.id_from_cookie(request.cookies.get(SESSION_COOKIE))
     if not session_id:
         return None
     session = deps.session_store.load(session_id, include_expired=True)
@@ -560,7 +560,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         Shared by the TOTP login and the passkey login so the two paths
         cannot drift on cookie flags or bearer lifetime.
         """
-        previous = replaces or request.cookies.get(SESSION_COOKIE)
+        previous = replaces or deps.session_store.id_from_cookie(request.cookies.get(SESSION_COOKIE))
         if previous:
             _retire_session(deps, previous)
         bearer, ttl = deps.token_store.issue(client_id)  # type: ignore[attr-defined]
@@ -589,7 +589,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         else:
             response = RedirectResponse(next_url, status_code=303)
         _set_session_cookie(
-            response, session.session_id, secure, lax=bool(deps.sso_label),
+            response, session.cookie, secure, lax=bool(deps.sso_label),
         )
         _set_csrf_cookie(response, secure, new_csrf)
         _apply_security_headers(response)
@@ -721,7 +721,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             request,
             next_url=next_url,
             reauth=request.query_params.get("reauth") == "1",
-            replaces=request.cookies.get(SESSION_COOKIE) or "",
+            replaces=deps.session_store.id_from_cookie(request.cookies.get(SESSION_COOKIE)),
         )
 
     def _sso_finish(
@@ -859,7 +859,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
     async def logout(request: Request) -> Response:
         if not await csrf.verify(request):
             return _expired_form(request, logout=True)
-        session_id = request.cookies.get(SESSION_COOKIE)
+        session_id = deps.session_store.id_from_cookie(request.cookies.get(SESSION_COOKIE))
         if session_id:
             _retire_session(deps, session_id)
         response = RedirectResponse("/app/login", status_code=303)
