@@ -49,6 +49,14 @@ class PVENode:
     token_secret: str
 
 
+def is_redfish_id(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value not in (".", "..")
+        and re.fullmatch(r"[a-zA-Z0-9._~:@!$&'()*+,=-]+", value) is not None
+    )
+
+
 @dataclass
 class BMCDevice:
     id: str
@@ -56,8 +64,25 @@ class BMCDevice:
     host: str
     user: str
     password: str
-    jump_host: str | None = None  # Proxmox node name, or None for direct access
-    verify_tls: bool = False  # Enable/disable strict TLS validation for HTTPS APIs
+    jump_host: str | None = None
+    verify_tls: bool = False
+    system_id: str | None = None
+
+    def __post_init__(self) -> None:
+        key = f"bmc.devices[{self.id}]"
+        if self.jump_host is not None:
+            if self.type != "hp_ilo":
+                raise ConfigError(f"{key}.jump_host is only supported by hp_ilo.")
+            if not isinstance(self.jump_host, str) or not self.jump_host.strip():
+                raise ConfigError(f"{key}.jump_host must name an SSH host.")
+        if self.system_id is not None:
+            if self.type not in ("redfish", "idrac", "supermicro"):
+                raise ConfigError(f"{key}.system_id requires a Redfish device.")
+            if not is_redfish_id(self.system_id):
+                raise ConfigError(
+                    f"{key}.system_id must be a single Redfish identifier. "
+                    "Quote numeric IDs to preserve leading zeros."
+                )
 
 
 @dataclass
@@ -385,9 +410,7 @@ class Config:
             return config.server.clients_file.expanduser()
         path = cls._resolve_config_path(None)
         if path is not None:
-            raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            if not isinstance(raw, dict):
-                raise ConfigError("Expected configuration and server mappings")
+            raw = _read_yaml(path)
             server = raw.get("server")
             if server is None:
                 server = {}
@@ -404,11 +427,7 @@ class Config:
 
     @classmethod
     def _from_yaml(cls, path: Path) -> Config:
-        with open(path) as f:
-            raw = yaml.safe_load(f) or {}
-        if not isinstance(raw, dict):
-            raise ConfigError(f"{path}: top-level YAML must be a mapping.")
-        resolved = _resolve_env_refs(raw, path=path)
+        resolved = _resolve_env_refs(_read_yaml(path), path=path)
         return cls._build(resolved, source_path=path)
 
     @classmethod
@@ -476,8 +495,7 @@ class Config:
 
         infra_path = Path(os.environ.get("INFRA_YAML_PATH", "infrastructure.yaml"))
         if infra_path.exists():
-            with open(infra_path) as f:
-                raw["infrastructure"] = yaml.safe_load(f) or {}
+            raw["infrastructure"] = _read_yaml(infra_path, check_version=False)
 
         return cls._build(raw)
 
@@ -515,6 +533,7 @@ class Config:
                     user=_required(d, "user", f"bmc.devices[{device_id}]"),
                     password=_required(d, "password", f"bmc.devices[{device_id}]"),
                     jump_host=d.get("jump_host"),
+                    system_id=d.get("system_id"),
                     # Was declared on the dataclass but never read from the
                     # YAML, so `verify_tls: true` silently did nothing and
                     # every Redfish call went out with certificate
@@ -959,6 +978,7 @@ class Config:
                         "user": d.user,
                         "password": mask(d.password),
                         "jump_host": d.jump_host,
+                        "system_id": d.system_id,
                         "verify_tls": d.verify_tls,
                     }
                     for d in self.bmc_devices
@@ -1012,7 +1032,67 @@ class ConfigError(Exception):
     pass
 
 
-_ENV_REF = re.compile(r"^\$\{([A-Z_][A-Z0-9_]*)\}$")
+class _ConfigLoader(yaml.SafeLoader):
+    def construct_document(self, node: yaml.Node) -> Any:
+        # inspect the original keys before safe loader expands merge aliases
+        ancestors = set()
+        remaining = 100_000
+
+        def visit(item: yaml.Node) -> None:
+            nonlocal remaining
+            remaining -= 1
+            if remaining < 0 or len(ancestors) > 64:
+                raise ConfigError("configuration is too large or deeply nested")
+            if item in ancestors:
+                raise ConfigError("recursive YAML references are not supported")
+            ancestors.add(item)
+            if isinstance(item, yaml.MappingNode):
+                keys = set()
+                for key, value in item.value:
+                    if not isinstance(key, yaml.ScalarNode):
+                        raise ConfigError(f"expected a scalar key on line {key.start_mark.line + 1}")
+                    name = "<<" if key.tag == "tag:yaml.org,2002:merge" else self.construct_object(key)
+                    if name in keys:
+                        raise ConfigError(f"duplicate YAML key on line {key.start_mark.line + 1}")
+                    keys.add(name)
+                    visit(value)
+            elif isinstance(item, yaml.SequenceNode):
+                for child in item.value:
+                    visit(child)
+            ancestors.remove(item)
+
+        visit(node)
+        return super().construct_document(node)
+
+
+def parse_config_yaml(text: str, *, check_version: bool = True) -> dict:
+    try:
+        raw = yaml.load(text, Loader=_ConfigLoader)
+    except yaml.YAMLError as exc:
+        # parser messages can quote the offending secret and adjacent lines
+        mark = getattr(exc, "problem_mark", None)
+        where = f" at line {mark.line + 1}, column {mark.column + 1}" if mark else ""
+        raise ConfigError(f"invalid YAML{where}") from None
+    except (RecursionError, ValueError, OverflowError, TypeError):
+        raise ConfigError("invalid or deeply nested YAML") from None
+    if not isinstance(raw, dict):
+        raise ConfigError("top-level YAML must be a mapping")
+    version = raw.get("version", 1)
+    if check_version and not (type(version) is int and version == 1 or version == "1"):
+        raise ConfigError("unsupported configuration version, expected version 1")
+    return raw
+
+
+def _read_yaml(path: Path, *, check_version: bool = True) -> dict:
+    try:
+        return parse_config_yaml(path.read_text(encoding="utf-8"), check_version=check_version)
+    except (OSError, UnicodeError):
+        raise ConfigError(f"could not read {path} as UTF-8") from None
+    except ConfigError as exc:
+        raise ConfigError(f"{path}: {exc}") from None
+
+
+_ENV_REF = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
 
 _CLOUDFLARE_PROXY_CIDRS: tuple[str, ...] = (
     # Snapshot from https://www.cloudflare.com/ips/
@@ -1050,6 +1130,12 @@ def _resolve_env_refs(
     full dotted path to the offending leaf for debuggability.
     """
     if isinstance(value, dict):
+        if _crumbs == ("server", "oidc"):
+            enabled = _resolve_env_refs(
+                value.get("enabled", False), path=path, _crumbs=(*_crumbs, "enabled"),
+            )
+            if not _bool(enabled, "server.oidc.enabled"):
+                return {"enabled": False}
         return {
             k: _resolve_env_refs(v, path=path, _crumbs=_crumbs + (str(k),))
             for k, v in value.items()

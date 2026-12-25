@@ -504,9 +504,8 @@ def load_yaml_into_draft(path: Path) -> ConfigDraft:
     # combined with the wizard overwriting on save — wiped users'
     # configs. run_wizard() now catches and refuses to start.
     source = path.read_text(encoding="utf-8")
-    raw = yaml.safe_load(source) or {}
-    if not isinstance(raw, dict):
-        raise ValueError("configuration must be a mapping")
+    from .config import parse_config_yaml
+    raw = parse_config_yaml(source)
 
     server = raw.get("server") or {}
     if isinstance(server, dict):
