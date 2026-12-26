@@ -181,6 +181,21 @@ def test_docker_instructions_do_not_mention_pip():
     assert not any("pip install" in s for s in steps)
 
 
+def test_unknown_installation_does_not_recommend_the_fresh_installer(tmp_path):
+    install = _install(tmp_path)
+    install.kind = "unknown"
+    install.root = None
+    steps = updates.check_for_update(install=install).instructions
+    assert any("docs/updates.md" in step for step in steps)
+    assert all("install.sh" not in step for step in steps)
+
+
+def test_pasted_update_stops_on_a_failed_step(tmp_path):
+    script = updates._manual_script(["(false && true)", "echo should-not-run"])
+    result = subprocess.run(["sh", "-c", "\n".join(script)], cwd=tmp_path, text=True, capture_output=True)
+    assert result.returncode != 0 and not result.stdout
+
+
 def test_pip_instructions_point_at_the_git_url():
     install = Installation(
         kind="pip", root=None, python="/usr/bin/python3", venv=None,

@@ -523,7 +523,7 @@ def manual_instructions(
             git_steps = [f"git merge --ff-only --no-overwrite-ignore {target.sha}"]
             if require_signed:
                 verification = _verification_command(target)
-                git_steps[0] = shlex.join(["git", *verification]) + " && " + git_steps[0]
+                git_steps[0] = "(" + shlex.join(["git", *verification]) + " && " + git_steps[0] + ")"
         elif release_tag:
             git_steps = ["git fetch --tags origin", f"git merge --ff-only --no-overwrite-ignore {shlex.quote(release_tag)}"]
         else:
@@ -555,8 +555,15 @@ def manual_instructions(
         return steps
     return [
         "# Could not determine how BeaconMCP was installed here.",
-        "# Re-run the installer from a checkout: bash deploy/install.sh",
+        "# Back up the configuration and state, then review docs/updates.md for an existing installation.",
     ]
+
+
+def _manual_script(steps: list[str]) -> list[str]:
+    # stop a pasted block on failure without changing the operator's shell options
+    if not any(not step.startswith("#") for step in steps):
+        return steps
+    return ["(", "set -e", *steps, ")"]
 
 
 def _self_update_blockers(install: Installation, root: Path | None) -> list[str]:
@@ -869,7 +876,7 @@ def _check_uncached(
         version=current_version(),
         install_kind=install.kind,
         instructions=(
-            manual_instructions(install)
+            _manual_script(manual_instructions(install))
             if install.kind != "git" and settings.channel == "branch" and not settings.require_signed
             else []
         ),
@@ -931,9 +938,9 @@ def _check_uncached(
     if not info.available:
         return info
 
-    info.instructions = manual_instructions(
+    info.instructions = _manual_script(manual_instructions(
         install, target=target, require_signed=settings.require_signed, config_path=config_path,
-    )
+    ))
     code, log, _ = _git(
         root, "log", "--no-merges", "--max-count=20",
         "--pretty=format:%h\x1f%s\x1f%aI", f"HEAD..{target.sha}",
