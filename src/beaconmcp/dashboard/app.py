@@ -1524,6 +1524,9 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             "chat.html",
             request,
             deps,
+            console_view="chat",
+            role=_role(session),
+            server_version=__version__,
             client_id=session.client_id,
             client_name=(
                 deps.client_store.get_name(session.client_id)  # type: ignore[attr-defined]
@@ -1741,7 +1744,18 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         if not uri.startswith("ui://"):
             return _json({"error": "invalid_uri"}, status=400)
 
-        from . import mcp_bridge  # local: keeps the mcp import off test paths
+        from ..proxmox.panel import CLUSTER_PANEL_URI, LOGS_PANEL_URI, VM_PANEL_URI
+        from . import mcp_bridge
+
+        bundled = {
+            CLUSTER_PANEL_URI: "cluster_overview_interactive",
+            LOGS_PANEL_URI: "proxmox_logs_panel",
+            VM_PANEL_URI: "proxmox_vm_panel",
+        }
+        if uri not in bundled:
+            return _json({"error": "resource_unavailable"}, status=502)
+        if not allows(_role(session), bundled[uri]):
+            return _role_denied(session, "panel")
 
         mcp_url = _local_mcp_url(deps)
         html = mcp_bridge.cache_get(mcp_url, uri)

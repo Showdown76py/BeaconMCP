@@ -1,196 +1,170 @@
 {% extends "base.html" %}
-{% block title %}Chat · BeaconMCP{% endblock %}
-{% block body_class %}chat-page{% endblock %}
+{% from "icons.html" import icon %}
+{% block title %}Assistant · BeaconMCP{% endblock %}
+{% block body_class %}console-page chat-page{% endblock %}
 {% block head %}
 <meta name="csrf-token" content="{{ csrf_token }}">
+<link rel="stylesheet" href="/app/static/chat.css?v={{ asset_v }}">
 {% endblock %}
+
+{% macro heading(id, title) %}
+<header class="section-head">
+  <h2 id="{{ id }}">{{ title }}</h2>
+  <button type="button" class="btn close" data-dismiss aria-label="Close">{{ icon('close') }}</button>
+</header>
+{% endmacro %}
+{% macro starter(text) %}
+<button type="button" class="starter" data-prompt="{{ text }}">{{ text }}{{ icon('arrow') }}</button>
+{% endmacro %}
+
 {% block body %}
-<svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg">
-  <symbol id="i-plus" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></symbol>
-  <symbol id="i-send" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></symbol>
-  <symbol id="i-stop" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="1.5"/></symbol>
-  <symbol id="i-menu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
-  <symbol id="i-x" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M6 18 18 6"/></symbol>
-  <symbol id="i-chev-d" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></symbol>
-  <symbol id="i-chev-r" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></symbol>
-  <symbol id="i-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12l5 5L20 7"/></symbol>
-  <symbol id="i-warn" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 2 21h20L12 3zm0 6v5m0 3v.5"/></symbol>
-  <symbol id="i-shield" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 4 6v6c0 5 3.5 8 8 9 4.5-1 8-4 8-9V6l-8-3z"/></symbol>
-  <symbol id="i-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v1"/></symbol>
-  <symbol id="i-regen" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 4v6h-6M4 20v-6h6"/><path d="M20 10a8 8 0 0 0-14.47-3M4 14a8 8 0 0 0 14.47 3"/></symbol>
-  <symbol id="i-more" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></symbol>
-  <symbol id="i-edit" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 1 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></symbol>
-  <symbol id="i-trash" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
-  <symbol id="i-logout" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l5-5-5-5M15 12H4"/></symbol>
-  <symbol id="i-key" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="14" r="4"/><path d="m10 11 10-10m-2 2 2 2m-4 2 2 2"/></symbol>
-  <symbol id="i-sparkles" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 13.9 8.1 19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></symbol>
-  <symbol id="i-clock" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
-  <symbol id="i-cpu" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></symbol>
-  <symbol id="i-server" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="7" rx="1.5"/><rect x="3" y="13" width="18" height="7" rx="1.5"/><path d="M7 7.5h.01M7 16.5h.01"/></symbol>
-  <symbol id="i-terminal" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h5"/></symbol>
-  <symbol id="i-bolt" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 3 14h7l-1 8 10-12h-7l1-8z"/></symbol>
-  <symbol id="i-gauge" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 14a4 4 0 1 0 4-4"/><path d="M12 2a10 10 0 0 1 10 10"/><path d="M2 12a10 10 0 0 1 4.5-8.36"/><path d="M12 14v-2"/></symbol>
-  <symbol id="i-expand" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3H3v6M15 3h6v6M9 21H3v-6M15 21h6v-6"/></symbol>
-</svg>
-
-<div class="chat-root"
-     data-client-id="{{ client_id }}"
-     data-client-name="{{ client_name }}"
-     data-default-model="{{ default_model }}"
-     data-default-effort="{{ default_effort }}"
-     data-valid-models='{{ valid_models|tojson }}'
-     data-valid-efforts='{{ valid_efforts|tojson }}'>
-
-  <aside class="sidebar" id="sidebar" aria-label="Conversations">
-    <div class="sidebar-head">
-      <div class="brand">BeaconMCP</div>
-      <button id="close-sidebar" class="topbar-btn mobile-only" aria-label="Close menu">
-        <svg width="18" height="18"><use href="#i-x"/></svg>
-      </button>
+{% include "console_nav.html" %}
+<main class="chat-root" id="console-view" tabindex="-1" data-version="{{ server_version }}"
+      data-default-model="{{ default_model }}" data-default-effort="{{ default_effort }}">
+  <header class="console-header">
+    <h1>Assistant</h1>
+    <div class="chat-actions">
+      <button type="button" class="btn" id="open-history" aria-haspopup="dialog">{{ icon('history') }} History</button>
+      <button type="button" class="btn" id="new-chat">{{ icon('add') }} New<span class="wide-name"> chat</span></button>
+    </div>
+  </header>
+  <noscript><p class="notice">Chat needs JavaScript to stream replies and review actions. You can still <a href="/app/tokens">manage API access</a>.</p></noscript>
+  <div class="chat-room" id="chat-room" hidden>
+    <div class="timeline" id="timeline" tabindex="0" role="region" aria-label="Current conversation">
+      <div class="chat-width">
+        <section id="chat-start" aria-labelledby="start-title">
+          <h2 id="start-title">What should we check?</h2>
+          <p>Gemini receives your messages and tool results. Keep credentials out of chat.</p>
+          <div class="starters" aria-label="Suggested questions">
+            {% if console.nodes %}
+            {{ starter("Which guests are running on each node?") }}
+            {{ starter("Show failed tasks and explain what to check next.") }}
+            {% endif %}
+            {% if console.hosts and role == 'admin' %}
+            {{ starter("List my SSH sessions and flag unfinished commands.") }}
+            {% endif %}
+            {% if console.devices %}
+            {{ starter("Check power and sensor readings on my controllers.") }}
+            {% endif %}
+            {% if not console.nodes %}
+            {{ starter("What can I check with my current access?") }}
+            {% endif %}
+          </div>
+        </section>
+        <section id="messages" aria-labelledby="conv-title" hidden>
+          <h2 id="conv-title">New chat</h2>
+          <div id="thread"></div>
+        </section>
+      </div>
     </div>
 
-    <button id="new-chat" class="new-chat-btn" type="button">
-      <svg width="14" height="14"><use href="#i-plus"/></svg>
-      <span>New chat</span>
-    </button>
-
-    <a href="/app/overview" class="sidebar-cta" style="margin-top: 10px;">
-      <div class="sidebar-cta-icon">
-        <svg width="14" height="14"><use href="#i-server"/></svg>
-      </div>
-      <div class="sidebar-cta-text">
-        <span class="sidebar-cta-title">Status Overview</span>
-      </div>
-    </a>
-
-    <a href="/app/usage" class="sidebar-cta" style="margin-top: 10px;">
-      <div class="sidebar-cta-icon">
-        <svg width="14" height="14"><use href="#i-cpu"/></svg>
-      </div>
-      <div class="sidebar-cta-text">
-        <span class="sidebar-cta-title">Usage & Cost</span>
-      </div>
-    </a>
-
-    <a href="/app/tokens" class="sidebar-cta" style="margin-top: 10px;">
-      <div class="sidebar-cta-icon">
-        <svg width="14" height="14"><use href="#i-key"/></svg>
-      </div>
-      <div class="sidebar-cta-text">
-        <span class="sidebar-cta-title">API tokens</span>
-        <span class="sidebar-cta-sub">Connect Assistant, Cursor, and more</span>
-      </div>
-      <svg class="sidebar-cta-chev" width="13" height="13"><use href="#i-chev-r"/></svg>
-    </a>
-
-    <div class="sidebar-section">Recent</div>
-    <nav id="conv-list" class="conv-list" aria-label="Conversations"></nav>
-
-    <div class="sidebar-foot">
-      <div class="client-chip">
-        <div class="client-avatar" id="client-avatar">?</div>
-        <div class="client-info">
-          <span class="client-name">{{ client_name }}</span>
-          <span class="client-role">OAuth client</span>
+    <footer class="chat-width composer">
+      <span class="sr-only" role="status" id="chat-announcement"></span>
+      <p class="chat-status" role="status" id="chat-status"></p>
+      <div class="notice" role="alert" id="chat-error" hidden></div>
+      <form id="composer" autocomplete="off">
+        <div id="context" hidden>
+          <button type="button" id="review-context" class="text-action" aria-haspopup="dialog">Review panel context</button>
+          <button type="button" id="clear-context" class="text-action">Remove</button>
         </div>
-        <form method="POST" action="/app/logout" style="display:contents">
-          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-          <button type="submit" class="client-logout" aria-label="Sign out">
-            <svg width="15" height="15"><use href="#i-logout"/></svg>
+        <label class="sr-only" for="composer-input">Message</label>
+        <textarea id="composer-input" rows="2" maxlength="32768" required
+                  placeholder="Ask about your infrastructure…" aria-describedby="chat-help"></textarea>
+        <div class="composer-controls">
+          <button type="button" class="model-picker" id="open-options" aria-haspopup="dialog">
+            {{ icon('settings') }} <span id="model-label">Model settings</span>
           </button>
-        </form>
-      </div>
-    </div>
-  </aside>
-
-  <main class="main">
-    <header class="topbar">
-      <button id="open-sidebar" class="topbar-btn mobile-only" aria-label="Open menu">
-        <svg width="18" height="18"><use href="#i-menu"/></svg>
-      </button>
-      <h1 id="conv-title">New chat</h1>
-      <button id="conv-menu" class="topbar-btn" aria-label="Options" hidden>
-        <svg width="18" height="18"><use href="#i-more"/></svg>
-      </button>
-    </header>
-
-    <section class="messages" id="messages" aria-live="polite"></section>
-
-    <footer class="composer">
-      <div class="composer-inner">
-        <div class="composer-tools">
-          <div class="model-picker" id="model-picker">
-            <button type="button" class="model-chip" id="model-chip" aria-expanded="false" aria-haspopup="listbox">
-              <span class="model-chip-name" id="model-chip-name">—</span>
-              <svg class="chev" width="12" height="12"><use href="#i-chev-d"/></svg>
-            </button>
-          </div>
-        </div>
-
-        <div class="composer-box">
-          <textarea id="composer-input" class="composer-text" rows="1"
-                    placeholder="Ask BeaconMCP to check a node, migrate a VM, or diagnose a BMC…"
-                    aria-label="Message"></textarea>
-          <div class="composer-row">
-            <button class="composer-send" id="composer-send" disabled aria-label="Send">
-              <svg width="15" height="15"><use href="#i-send"/></svg>
-            </button>
-          </div>
-        </div>
-
-        <div class="composer-hint" id="composer-hint" hidden>
-          <button type="button" class="usage-win" id="usage-5h" hidden>
-            <span class="usage-win-label">5h</span>
-            <span id="usage-5h-value">—</span>
+          <button type="submit" class="btn btn-primary" id="composer-send" disabled aria-label="Send message">
+            {{ icon('send') }} Send
           </button>
-          <button type="button" class="usage-win" id="usage-week" hidden>
-            <span class="usage-win-label">7d</span>
-            <span id="usage-week-value">—</span>
-          </button>
-          <span id="composer-hint-text" style="opacity:0.7"></span>
+          <button type="button" class="btn btn-danger" id="stop-turn" hidden>Stop reply</button>
         </div>
+      </form>
+      <div class="chat-meta">
+        <span id="chat-help">Review actions carefully. <a href="/app/settings">{{ role|capitalize }} access</a></span>
+        <button type="button" class="text-action" id="open-usage" aria-haspopup="dialog">Usage &amp; cost</button>
       </div>
     </footer>
-  </main>
+  </div>
+</main>
 
-  <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
-
-  <div class="backdrop" id="usage-backdrop" hidden></div>
-  <div class="modal" id="usage-modal" role="dialog" aria-modal="true" aria-labelledby="usage-modal-title" hidden tabindex="-1">
-    <div class="modal-head">
-      <svg width="16" height="16" aria-hidden="true"><use href="#i-gauge"/></svg>
-      <h2 id="usage-modal-title">Usage limits</h2>
-      <button class="modal-close" id="usage-modal-close" aria-label="Close">
-        <svg width="15" height="15"><use href="#i-x"/></svg>
-      </button>
+<dialog class="chat-dialog" id="history" aria-labelledby="history-title">
+  {{ heading("history-title", "Chat history") }}
+  <label for="find-chat">Search recent conversations</label>
+  <input id="find-chat" type="search" autocomplete="off" placeholder="Search by title" autofocus>
+  <p id="history-info" role="status"></p>
+  <ul id="conv-list"></ul>
+</dialog>
+<dialog class="chat-dialog" id="edit-chat" aria-labelledby="edit-title">
+  {{ heading("edit-title", "Edit conversation") }}
+  <form id="edit-form">
+    <label for="rename">Title</label>
+    <input id="rename" maxlength="100" required autofocus>
+    <p id="edit-error" role="alert"></p>
+    <div class="chat-actions">
+      <button type="button" class="btn btn-danger" id="delete-chat">Delete…</button>
+      <button class="btn btn-primary">Save title</button>
     </div>
-    <div class="modal-body">
-      <div class="usage-section" id="usage-section-5h">
-        <div class="usage-section-head">
-          <h3>Current 5h session</h3>
-          <span class="usage-pct" id="usage-modal-5h-pct">—</span>
-        </div>
-        <div class="usage-section-sub" id="usage-modal-5h-reset">—</div>
-        <div class="usage-bar-bg"><div class="usage-bar-fill" id="usage-modal-5h-fill" style="width:0%"></div></div>
-      </div>
-      <div class="usage-section" id="usage-section-week">
-        <div class="usage-section-head">
-          <h3>Rolling 7-day window</h3>
-          <span class="usage-pct" id="usage-modal-week-pct">—</span>
-        </div>
-        <div class="usage-section-sub">Sum over the last 7 days</div>
-        <div class="usage-bar-bg"><div class="usage-bar-fill" id="usage-modal-week-fill" style="width:0%"></div></div>
-      </div>
-    </div>
-    <div class="modal-foot">
-      <span id="usage-modal-updated">—</span>
-      <button class="btn" id="usage-modal-refresh" type="button" aria-label="Refresh">
-        <svg width="12" height="12"><use href="#i-regen"/></svg>
-        <span>Refresh</span>
-      </button>
+  </form>
+</dialog>
+<dialog class="chat-dialog" id="delete-review" aria-labelledby="delete-title">
+  {{ heading("delete-title", "Delete conversation?") }}
+  <p id="delete-name"></p>
+  <p>This permanently removes the messages. It leaves tasks and usage records intact.</p>
+  <p id="delete-error" role="alert"></p>
+  <div class="chat-actions"><button type="button" class="btn" data-dismiss autofocus>Cancel</button>
+    <button type="button" class="btn btn-danger" id="confirm-delete">Delete conversation</button></div>
+</dialog>
+<dialog class="chat-dialog" id="options" aria-labelledby="options-title">
+  {{ heading("options-title", "Assistant settings") }}
+  <p>{{ client_name }} · <code>{{ client_id }}</code></p>
+  <form id="options-form">
+    <label for="model">Gemini model</label>
+    <select id="model">
+      {% for model in valid_models %}<option value="{{ model }}">{{ model }}</option>{% endfor %}
+    </select>
+    <label for="effort">Thinking effort</label>
+    <select id="effort">
+      {% for effort in valid_efforts %}<option value="{{ effort }}">{{ effort|capitalize }}</option>{% endfor %}
+    </select>
+    <p>Higher effort can increase time and cost. The model may set a minimum.</p>
+    <label class="check" for="allow-search"><input type="checkbox" id="allow-search"> Allow Google Search for the next message</label>
+    <p>Search queries may include infrastructure details. Additional provider fees can apply.</p>
+    <p id="options-error" role="alert"></p>
+    <div class="chat-actions"><button type="button" class="btn" data-dismiss>Cancel</button>
+      <button class="btn btn-primary">Apply</button></div>
+  </form>
+</dialog>
+<dialog class="chat-dialog" id="chat-usage" aria-labelledby="usage-title">
+  {{ heading("usage-title", "Usage & cost") }}
+  <p>Estimated token cost at standard rates. Provider discounts and search charges are excluded.</p>
+  <dl class="facts" id="usage-facts"></dl>
+  <p id="usage-time" role="status"></p>
+  <div class="chat-actions"><a href="/app/usage">Usage details</a>
+    <button class="btn" type="button" id="refresh-usage">{{ icon('refresh') }} Refresh</button></div>
+</dialog>
+<dialog class="chat-dialog" id="context-review" aria-labelledby="context-heading">
+  {{ heading("context-heading", "Panel context") }}
+  <p>This information will accompany your next message to Gemini.</p>
+  <pre id="context-preview"></pre>
+  <button class="btn" data-dismiss>Close</button>
+</dialog>
+<dialog class="chat-dialog review" id="action-review" aria-labelledby="review-title" aria-describedby="review-question review-impact">
+  <h2 id="review-title">Review action</h2>
+  <p id="review-question"></p>
+  <p id="review-impact"></p>
+  <code id="review-tool"></code>
+  <pre id="review-arguments" tabindex="0"></pre>
+  <div class="review-foot">
+    <span id="review-time"></span>
+    <div class="chat-actions">
+      <button type="button" class="btn" id="reject" autofocus>Reject</button>
+      <button type="button" class="btn btn-danger" id="approve">Approve once</button>
     </div>
   </div>
-</div>
-
-<script type="module" src="/app/static/chat.js?v={{ asset_v }}"></script>
+  <p id="review-error" role="alert"></p>
+</dialog>
+<script defer src="/app/static/chat_render.js?v={{ asset_v }}"></script>
+<script defer src="/app/static/panel_host.js?v={{ asset_v }}"></script>
+<script defer src="/app/static/chat.js?v={{ asset_v }}"></script>
 {% endblock %}

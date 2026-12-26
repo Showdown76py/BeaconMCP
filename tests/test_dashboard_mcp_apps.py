@@ -855,3 +855,19 @@ def test_restricted_identity_cannot_bypass_role_through_dashboard(client, deps, 
     settings = client.get("/app/settings").text
     assert "Observer" in settings
     assert "check-update" not in settings
+
+
+def test_cached_panel_is_still_checked_against_the_current_role(client, deps, stub_mcp):
+    from beaconmcp.access import AccessPolicy
+
+    _login(client)
+    uri = "ui://beaconmcp/logs-panel.html"
+    mcp_bridge.cache_put("http://127.0.0.1:8420/mcp", uri, PANEL_HTML)
+    deps.access = AccessPolicy(default_role="observer", clients={})
+    try:
+        denied = client.get("/app/api/mcp/panel", params={"uri": uri})
+        assert denied.status_code == 403
+        assert denied.json()["error"] == "role_required"
+        assert client.get("/app/api/mcp/panel", params={"uri": PANEL_URI}).status_code == 200
+    finally:
+        mcp_bridge.cache_clear()
