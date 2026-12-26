@@ -8,6 +8,7 @@ import threading
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from typing import Any, TypeVar
 
 from proxmoxer import ProxmoxAPI, ResourceException
@@ -17,6 +18,7 @@ from requests.exceptions import ConnectionError, ConnectTimeout, SSLError, Timeo
 from urllib3.exceptions import ConnectTimeoutError, NewConnectionError
 
 from ..config import Config
+from ..utils import InactiveRequest, session_owner
 
 _logger = logging.getLogger("beaconmcp.proxmox")
 
@@ -49,7 +51,9 @@ def parallel_map(fn: Callable[[_T], _R], items: list[_T]) -> list[_R]:
     if len(items) <= 1:
         return [fn(item) for item in items]
     with ThreadPoolExecutor(max_workers=min(MAX_PARALLEL, len(items))) as pool:
-        return list(pool.map(fn, items))
+        # each queued worker needs its own copy of the request grant
+        jobs = [pool.submit(copy_context().run, fn, item) for item in items]
+        return [job.result() for job in jobs]
 
 
 class UnsafePathSegmentError(ValueError):
@@ -187,6 +191,8 @@ class ProxmoxClient:
         for attempt in range(_RETRY_ATTEMPTS):
             try:
                 conn = self._get_connection(node_name)
+                if method != "get":
+                    session_owner()
                 # string notation handles ids like "get" that shadow client methods
                 result = getattr(conn("/".join(parts)), method)(**kwargs)
                 if isinstance(result, dict) and isinstance(result.get("errors"), bytes):
@@ -194,6 +200,8 @@ class ProxmoxClient:
                 return result
             except NodeNotFoundError:
                 raise
+            except InactiveRequest as exc:
+                return exc.as_error()
             except ResourceException as exc:
                 return {"error": f"Proxmox API error on '{node_name}': {_api_error(exc)}"}
             except TooManyRedirects:

@@ -733,11 +733,6 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
 
         For containers use proxmox_download_file or proxmox_download_link over SSH.
         """
-        # Every Proxmox call below is a blocking proxmoxer request (5 s timeout,
-        # retried). This tool is async, so server._metric_tool runs it on the
-        # event loop as-is: each call must go through an executor or one slow
-        # node freezes every other request, /health included.
-        loop = asyncio.get_running_loop()
         vm_type, err = await _running_guest(client, node, vmid, verb=None)
         if err is not None:
             return err
@@ -746,9 +741,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             # Pre-flight: refuse oversized files before the guest agent pulls
             # the whole thing into memory. Best-effort -- if the guest has no
             # `stat` we fall through to the post-read guard below.
-            size = await loop.run_in_executor(
-                None, _qemu_file_size, client, node, vmid, path,
-            )
+            size = await asyncio.to_thread(_qemu_file_size, client, node, vmid, path)
             if size is not None and size > _FILE_READ_MAX_BYTES:
                 return {
                     "status": "error",
@@ -757,9 +750,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                         "limit. Use proxmox_download_file for large files."
                     ),
                 }
-            data = await loop.run_in_executor(
-                None, _agent_read_bytes, client, node, vmid, path,
-            )
+            data = await asyncio.to_thread(_agent_read_bytes, client, node, vmid, path)
             if isinstance(data, dict):
                 return data
             if len(data) > _FILE_READ_MAX_BYTES:
@@ -786,8 +777,6 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
 
         For containers use proxmox_upload_file or proxmox_upload_link over SSH.
         """
-        # Blocking proxmoxer calls go through the executor (see proxmox_read_file).
-        loop = asyncio.get_running_loop()
         vm_type, err = await _running_guest(client, node, vmid, verb=None)
         if err is not None:
             return err
@@ -807,12 +796,9 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             # (encode=1) it would be encoded a second time and the guest
             # would get the base64 text instead of the file.
             encoded = base64.b64encode(raw).decode("ascii")
-            result = await loop.run_in_executor(
-                None,
-                lambda: client.post(
-                    node, f"nodes/{node}/qemu/{vmid}/agent/file-write",
-                    file=path, content=encoded, encode=0,
-                ),
+            result = await asyncio.to_thread(
+                client.post, node, f"nodes/{node}/qemu/{vmid}/agent/file-write",
+                file=path, content=encoded, encode=0,
             )
             if isinstance(result, dict) and "error" in result:
                 return {"status": "error", "error": result["error"]}

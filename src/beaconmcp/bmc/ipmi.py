@@ -9,6 +9,7 @@ import re
 from typing import Any
 
 from ..config import BMCDevice, Config
+from ..utils import InactiveRequest, session_owner
 from .base import controller_endpoint
 
 _TIMEOUT = 30
@@ -52,7 +53,11 @@ class GenericIPMIBackend:
     async def _run(self, *extra: str) -> dict[str, Any]:
         try:
             async with asyncio.timeout(_TIMEOUT), self._slots:
+                if extra[:2] == ("chassis", "power") and extra[-1] != "status":
+                    await asyncio.to_thread(session_owner)
                 return await self._execute(*extra)
+        except InactiveRequest as exc:
+            return exc.as_error()
         except FileNotFoundError:
             return {
                 "error": "ipmitool is not installed on this host.",

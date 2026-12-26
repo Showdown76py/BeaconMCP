@@ -128,6 +128,14 @@ def parse_since(value: Any, now: float | None = None) -> int | None:
     )
 
 
+class InactiveRequest(PermissionError):
+    def as_error(self) -> dict[str, str]:
+        return {
+            "code": "authorization_expired",
+            "error": "Request authorization expired or was revoked before dispatch.",
+        }
+
+
 def session_owner() -> str | None:
     """Get the verified request principal; None is reserved for local callers."""
     from .access import current_grant
@@ -136,7 +144,7 @@ def session_owner() -> str | None:
     grant = current_grant.get()
     if grant is not None:
         if not grant.active():
-            raise PermissionError("The request identity is no longer valid.")
+            raise InactiveRequest("The request identity is no longer valid.")
         if grant.client_id == grant.owner_id and not grant.client_id.startswith("~"):
             return grant.client_id
         # reserve ~ for a bounded key over both IDs, including imported IDs with separators
@@ -146,5 +154,5 @@ def session_owner() -> str | None:
 
     owner = current_client_id()
     if owner is None and current_bearer_token.get() is not None:
-        raise PermissionError("The request identity is no longer valid.")
+        raise InactiveRequest("The request identity is no longer valid.")
     return owner

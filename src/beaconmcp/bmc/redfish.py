@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from ..config import BMCDevice, Config, is_redfish_id
+from ..utils import InactiveRequest, session_owner
 from .base import connection_error_code
 
 _SYSTEMS = "/redfish/v1/Systems"
@@ -219,10 +220,11 @@ def _created(entry: dict) -> float:
 
 
 class RedfishBackend:
+    type = "redfish"
+
     def __init__(self, device: BMCDevice, config: Config) -> None:
         self.device = device
         self.id = device.id
-        self.type = device.type
         self._url = _origin(device.host)
         self._auth = (device.user, device.password)
         self._verify = self.verify_tls = device.verify_tls
@@ -413,6 +415,10 @@ class RedfishBackend:
             or reset_type not in allowed
         ):
             return _error("unsupported")
+        try:
+            await asyncio.to_thread(session_owner)
+        except InactiveRequest as exc:
+            return exc.as_error()
         response = await self._request("POST", target, json={"ResetType": reset_type})
         if "error" in response:
             return response

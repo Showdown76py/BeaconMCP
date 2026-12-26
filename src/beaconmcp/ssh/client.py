@@ -595,6 +595,7 @@ class SSHClient:
         owned = False
         try:
             async with self._use_connection(host) as conn, conn.start_sftp_client() as sftp:
+                await asyncio.to_thread(session_owner)
                 await sftp.mkdir(directory, asyncssh.SFTPAttrs(permissions=0o700))
                 owned = True
             yield path
@@ -617,7 +618,7 @@ class SSHClient:
                 )):
                     raise OSError("Staged file changed before upload.")
                 remaining = info.st_size
-                session_owner()
+                await asyncio.to_thread(session_owner)
                 async with sftp.open(remote_path, "wb", attrs=asyncssh.SFTPAttrs(permissions=0o600)) as dst:
                     while remaining:
                         chunk = await anyio.to_thread.run_sync(src.read, min(remaining, _SFTP_PUT_CHUNK))
@@ -644,6 +645,7 @@ class SSHClient:
         if max_bytes is not None and max_bytes < 0:
             raise ValueError("SFTP byte limit must be non-negative.")
         async with self._use_connection(host) as conn, conn.start_sftp_client() as sftp:
+            await asyncio.to_thread(session_owner)
             if max_bytes is None:
                 await sftp.get(remote_path, local_path)
                 return

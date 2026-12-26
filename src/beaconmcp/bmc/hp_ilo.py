@@ -15,6 +15,7 @@ import hpilo
 
 from ..config import BMCDevice, Config
 from ..ssh.client import _connect_to_host, host_key_policy
+from ..utils import InactiveRequest, session_owner
 from .base import BMCTunnelError, connection_error_code, controller_endpoint
 
 _OPERATION_TIMEOUT = 30
@@ -91,6 +92,8 @@ def _session(*, power: bool = False):
                         await self._close_tunnel()
             except BMCTunnelError:
                 raise
+            except InactiveRequest as exc:
+                return exc.as_error()
             except Exception as exc:
                 result = _failure(exc)
                 if power:
@@ -157,6 +160,8 @@ class HPILOBackend:
         tls = _IloTLS(self._host, self.verify_tls)
 
         def invoke():
+            if method in ("set_host_power", "press_pwr_btn", "reset_server"):
+                session_owner()
             # auto detection launches hponcfg for localhost
             ilo = hpilo.Ilo(
                 host,
