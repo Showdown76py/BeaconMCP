@@ -148,6 +148,7 @@ def validate_examples(source: str, data: dict[str, Any]) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shape", choices=SHAPES, default="full")
+    parser.add_argument("--profile", choices=("default", "extended"), default="default")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--json", action="store_true", help="print full SDK schemas, resources and role listings")
     mode.add_argument("--write", action="store_true", help="refresh the tables in docs/tools.md")
@@ -160,7 +161,9 @@ def main() -> None:
     sys.path.insert(0, str(ROOT / "src"))
     with tempfile.TemporaryDirectory() as temp:
         path = Path(temp) / "fixture.yaml"
-        path.write_text(yaml.safe_dump(sample(args.shape)), encoding="utf-8")
+        example = sample(args.shape)
+        example["server"] = {"confirm_profile": args.profile}
+        path.write_text(yaml.safe_dump(example), encoding="utf-8")
         os.environ.clear()
         os.environ.update(HOME=temp, BEACONMCP_CONFIG=str(path), PYTHON_DOTENV_DISABLED="1")
         data = asyncio.run(inspect_registry())

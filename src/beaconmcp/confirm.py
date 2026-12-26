@@ -438,7 +438,8 @@ def add_confirm_param(
     The SDK only runs resolvers for params in the signature and keeps them out
     of the input schema. The wrapper pops it and passes it as ``answer``.
     """
-    sig = inspect.signature(func)
+    # a custom __signature__ bypasses sdk evaluation of deferred return types
+    sig = inspect.signature(func, eval_str=True)
     params = list(sig.parameters.values())
     arg_names = [p.name for p in params if p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)]
     annotation = Annotated[

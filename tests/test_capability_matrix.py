@@ -96,3 +96,38 @@ def test_public_reference_matches_sdk_registry(tmp_path):
         text=True, capture_output=True, timeout=30, cwd=tmp_path,
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_confirmation_profile_preserves_tool_schemas(tmp_path):
+    def schemas(profile):
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--profile", profile, "--json"],
+            check=True, capture_output=True, text=True, timeout=30, cwd=tmp_path,
+        )
+        return {
+            tool["name"]: (tool["inputSchema"], tool.get("outputSchema"))
+            for tool in json.loads(result.stdout)["tools"]
+        }
+
+    default = schemas("default")
+    assert default == schemas("extended")
+    for name, (_, output) in default.items():
+        assert "result" not in (output or {}).get("required", []), name
+
+
+async def test_guarded_tool_returns_the_same_error_in_both_channels(stack):
+    from test_mcp_http_stack import _body, _client, _handshake, _rpc
+    from beaconmcp.outcomes import tool_outcome
+
+    app = stack["app"]
+    async with app.router.lifespan_context(app), _client(app) as client:
+        headers = await _handshake(client, stack["token"])
+        response = await client.post("/mcp", headers=headers, json=_rpc("tools/call", 2, {
+            "name": "proxmox_vm_create",
+            "arguments": {"node": "lab", "vmid": 0, "vm_type": "invalid"},
+        }))
+    wire = _body(response)["result"]
+    structured = wire["structuredContent"]
+    assert "Invalid vm_type" in structured["error"]
+    assert structured == json.loads(wire["content"][0]["text"])
+    assert tool_outcome(structured) == "error"
