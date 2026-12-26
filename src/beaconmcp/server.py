@@ -25,7 +25,7 @@ from .security.tools import register_security_tools
 from .ssh.client import SSHClient
 from .ssh.tools import register_ssh_tools
 
-from functools import partial, wraps
+from functools import wraps
 import time
 from . import access, audit, confirm
 from .auth import current_client_id
@@ -189,15 +189,24 @@ def _metric_tool(*args, **kwargs):
                     status = "confirm_unavailable"
                     raise
                 _require_access(tool_name, f_kwargs)
-                if grant and not await anyio.to_thread.run_sync(grant.active):
-                    status = "revoked"
-                    raise ToolError("This session is no longer active. Sign in again.")
+
+                def check_session():
+                    nonlocal status
+                    if grant and not grant.active():
+                        status = "revoked"
+                        raise ToolError("This session is no longer active. Sign in again.")
+
                 if is_coro:
+                    if grant:
+                        await anyio.to_thread.run_sync(check_session)
                     result = await func(*f_args, **f_kwargs)
                 else:
-                    result = await anyio.to_thread.run_sync(
-                        partial(func, *f_args, **f_kwargs)
-                    )
+                    def invoke():
+                        # a request can be revoked while waiting for a worker
+                        check_session()
+                        return func(*f_args, **f_kwargs)
+
+                    result = await anyio.to_thread.run_sync(invoke)
                 status = tool_outcome(result)
                 return result
             except anyio.get_cancelled_exc_class():

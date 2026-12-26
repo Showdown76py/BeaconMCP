@@ -7,8 +7,9 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from mcp import types
 
-from beaconmcp.access import AccessPolicy, Consent
+from beaconmcp.access import AccessPolicy, Consent, current_grant
 from test_mcp_http_stack import _body, _build_stack, _client, _handshake, _headers, _rpc
+from test_update_confirmation_transport import REVIEWED_SHA, UPDATE, fixtures as fixtures
 
 
 async def _call(client, token, mode, tool, args, *, forms=False, **retry):
@@ -151,3 +152,31 @@ async def test_direct_credentials_stay_with_their_issuing_owner(tmp_path, monkey
         registry.write_text(json.dumps(data))
         after = await _call(client, token, "2026-07-28", "ssh_list_sessions", {})
     assert after.status_code == 401
+
+
+@pytest.mark.parametrize("mode", ["legacy", "2026-07-28"])
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_worker_rechecks_session_when_queued_tool_starts(
+    tmp_path, monkeypatch, fixtures, mode, revoke,
+):
+    stack = _build_stack(tmp_path, monkeypatch)
+    from beaconmcp import auth, server
+
+    app, token = stack["app"], stack["token"]
+    run_sync = server.anyio.to_thread.run_sync
+    queued = []
+
+    async def delayed(function, *args, **kwargs):
+        grant = current_grant.get()
+        if grant and function is not grant.active and not queued:
+            queued.append(grant.client_id)
+            if revoke:
+                auth._active_token_store.revoke(token)
+        return await run_sync(function, *args, **kwargs)
+
+    monkeypatch.setattr(server.anyio.to_thread, "run_sync", delayed)
+    async with app.router.lifespan_context(app), _client(app) as client:
+        response = await _call(client, token, mode, UPDATE, {"expected_sha": REVIEWED_SHA, "confirm": True})
+    assert queued == [stack["client_id"]]
+    assert len(fixtures["applied"]) == (0 if revoke else 1)
+    assert _body(response)["result"]["isError"] is revoke
