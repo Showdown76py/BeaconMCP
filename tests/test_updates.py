@@ -1141,7 +1141,7 @@ def _exe(path: Path, body: str) -> Path:
 
 def _run_watchdog(
     tmp_path, checkout, from_sha, to_sha, probe_body, *, settle="0", show_body="echo MainPID=1; echo NRestarts=0\n",
-    restart_body="exit 0\n", pip_body="exit 0\n",
+    restart_body="exit 0\n", pip_body="exit 0\n", original_branch=None,
 ):
     """Run _WATCHDOG_SCRIPT with fake systemctl, pip and health probe.
 
@@ -1165,12 +1165,15 @@ def _run_watchdog(
     # the shell reads only the exit status
     probe = _exe(bindir / "fake-python", probe_body)
     status = checkout / updates.STATUS_FILE
+    if original_branch is None:
+        original_branch = subprocess.check_output(["git", "branch", "--show-current"], cwd=checkout, text=True).strip()
     proc = subprocess.run(
         ["/bin/sh", "-c", updates._WATCHDOG_SCRIPT, "beaconmcp-update",
          "0", "beaconmcp", "http://127.0.0.1:1/health", str(checkout),
          from_sha, to_sha, str(probe), str(status), "3", settle, str(pip)],
         capture_output=True, text=True, timeout=60,
-        env={**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}"},
+        env={**os.environ, "PATH": f"{bindir}:{os.environ['PATH']}",
+             "_BEACONMCP_WATCHDOG_HEAD": f"branch:{original_branch}"},
     )
     return proc, log.read_text() if log.exists() else "", updates.last_update_status(checkout)
 
@@ -1759,6 +1762,75 @@ def test_rollback_preserves_ignored_state_and_branch(
     assert _head(checkout) == (after if collision else before)
     branch = subprocess.check_output(["git", "branch", "--show-current"], cwd=checkout, text=True)
     assert branch.strip() == ("" if detached else "operator/review")
+
+
+@pytest.mark.parametrize("stage", ["fetch", "startup"])
+def test_a_branch_switch_at_the_same_commit_stops_the_update(
+    checkout, upstream, monkeypatch, stub_side_effects, stage,
+):
+    _advance(upstream, "target")
+    before = _head(checkout)
+    original = updates._resolve_target
+
+    def change_branch():
+        _run("git", "switch", "-c", "operator/review", cwd=checkout)
+
+    def fetch(*args):
+        reply = original(*args)
+        if stage == "fetch":
+            change_branch()
+        return reply
+
+    def run(cmd, cwd, timeout, env=None):
+        if "check-startup" in cmd:
+            change_branch()
+            return 1, "failed to start"
+        return 0, ""
+
+    monkeypatch.setattr(updates, "_resolve_target", fetch)
+    monkeypatch.setattr(updates, "_run", run)
+    result = updates.apply_update(install=_under_systemd(checkout))
+    assert not result.ok and result.code == "checkout_changed"
+    assert not result.rolled_back and not result.restart_scheduled
+    assert _head(checkout) == (before if stage == "fetch" else _head(upstream))
+
+
+def test_watchdog_leaves_a_different_branch_at_the_same_commit_alone(
+    checkout, upstream, tmp_path,
+):
+    before = _head(checkout)
+    _advance(upstream, "target")
+    _run("git", "pull", "--ff-only", cwd=checkout)
+    after = _head(checkout)
+    _run("git", "switch", "-c", "operator/review", cwd=checkout)
+    proc, calls, status = _run_watchdog(
+        tmp_path, checkout, before, after, "exit 0\n", restart_body="exit 1\n", original_branch="main",
+    )
+    assert proc.returncode != 0 and not calls
+    assert status["outcome"] == "superseded" and _head(checkout) == after
+
+
+@pytest.mark.parametrize("detached", [False, True])
+def test_watchdog_receives_the_original_branch(checkout, upstream, monkeypatch, detached):
+    _advance(upstream, "target")
+    if detached:
+        _run("git", "switch", "--detach", cwd=checkout)
+    else:
+        _run("git", "switch", "-c", "operator/review", cwd=checkout)
+    scheduled = []
+
+    def run(cmd, cwd, timeout, env=None):
+        if cmd[0] == "systemd-run":
+            scheduled.append(cmd)
+        return 0, ""
+
+    updates.configure(health_url="http://127.0.0.1:8420/health")
+    monkeypatch.setattr(updates, "_run", run)
+    monkeypatch.setattr(updates.shutil, "which", lambda name: f"/usr/bin/{name}")
+    result = updates.apply_update(install=_under_systemd(checkout))
+    assert result.ok and result.restart_mode == "watched"
+    head = "" if detached else "operator/review"
+    assert f"--setenv=_BEACONMCP_WATCHDOG_HEAD=branch:{head}" in scheduled[0]
 
 
 def test_watchdog_failed_restart_recovers_old_checkout(tmp_path, checkout, upstream):

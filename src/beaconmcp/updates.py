@@ -305,9 +305,14 @@ def working_tree_dirty(root: Path) -> bool:
     return code != 0 or bool(out)
 
 
-def _checkout_matches(root: Path, expected: str) -> bool:
+def _checkout_branch(root: Path) -> str | None:
+    code, branch, _ = _git(root, "branch", "--show-current")
+    return branch if code == 0 else None
+
+
+def _checkout_matches(root: Path, expected: str, branch: str) -> bool:
     code, head, _ = _git(root, "rev-parse", "HEAD")
-    return code == 0 and head == expected and not working_tree_dirty(root)
+    return code == 0 and head == expected and _checkout_branch(root) == branch and not working_tree_dirty(root)
 
 
 # ---------------------------------------------------------------------------
@@ -1110,14 +1115,14 @@ write_status() {
   return 1
 }
 expect_head() {
-  if ! head=$(git -C "$root" rev-parse HEAD); then
+  if ! head=$(git -C "$root" rev-parse HEAD) || ! branch=$(git -C "$root" branch --show-current); then
     write_status rollback_failed
     log "could not verify the checkout; inspect it manually"
     exit 1
   fi
-  if [ "$head" != "$1" ]; then
+  if [ "$head" != "$1" ] || [ "branch:$branch" != "$_BEACONMCP_WATCHDOG_HEAD" ]; then
     write_status superseded
-    log "the checkout is no longer at $1 (another update ran); leaving it alone"
+    log "the branch or commit changed, leaving the checkout alone"
     exit 1
   fi
 }
@@ -1126,7 +1131,7 @@ healthy() {
 }
 ident() {
   values=$(systemctl show -p MainPID -p NRestarts "$service" 2>/dev/null) || return 1
-  pid= restarts=
+  pid='' restarts=''
   while IFS= read -r line; do
     case "$line" in
       MainPID=*)
@@ -1187,7 +1192,6 @@ fi
 expect_head "$to"
 # reset --keep can silently replace ignored state created after the update
 restore_checkout() {
-  branch=$(git -C "$root" branch --show-current) || return 128
   expect_head "$to"
   if [ -n "$branch" ]; then
     git -C "$root" checkout --no-overwrite-ignore -B "$branch" "$from"
@@ -1219,7 +1223,8 @@ if restore_checkout; then
   else
     pip_install "$@" install -e .
   fi
-  if [ "$?" -eq 0 ]; then
+  install_status=$?
+  if [ "$install_status" -eq 0 ]; then
     rollback_dependencies_restored=true
   else
     rollback_dependencies_restored=false
@@ -1271,6 +1276,7 @@ class _Watchdog:
     pip: list[str]
     wait_seconds: int = HEALTH_WAIT_SECONDS
     settle_seconds: int = _SETTLE_SECONDS
+    branch: str = ""
 
 
 def _write_status(root: Path, payload: dict[str, Any]) -> bool:
@@ -1320,6 +1326,7 @@ def _schedule_restart(
             "systemd-run", "--quiet", "--collect",
             f"--unit=beaconmcp-update-{time.time_ns()}",
             "--setenv=GIT_TERMINAL_PROMPT=0",
+            f"--setenv=_BEACONMCP_WATCHDOG_HEAD=branch:{watchdog.branch}",
             "/bin/sh", "-c", _WATCHDOG_SCRIPT, "beaconmcp-update",
             str(int(delay)), service, watchdog.health_url, str(watchdog.root),
             watchdog.from_sha, watchdog.to_sha, watchdog.python,
@@ -1452,7 +1459,8 @@ def _apply_update_locked(
     result.steps.append(UpdateStep("preflight", True, "git checkout is clean"))
 
     code, from_ref, _ = _git(root, "rev-parse", "HEAD")
-    if code != 0 or not valid_revision(from_ref):
+    branch = _checkout_branch(root)
+    if code != 0 or not valid_revision(from_ref) or branch is None:
         result.message = "Could not read the current revision."
         result.steps.append(UpdateStep("read-head", False, result.message))
         return result
@@ -1502,7 +1510,7 @@ def _apply_update_locked(
                 "host trusts (features.updates.require_signed). Nothing was changed."
             )
             return result
-    if not _checkout_matches(root, from_ref):
+    if not _checkout_matches(root, from_ref, branch):
         return checkout_changed("before the update")
     ahead, behind = counts
     if behind == 0:
@@ -1519,13 +1527,13 @@ def _apply_update_locked(
     to_sha = target.sha
     code, out, err = _git(root, "merge", "--ff-only", "--no-overwrite-ignore", to_sha)
     if code != 0:
-        if not _checkout_matches(root, from_ref):
+        if not _checkout_matches(root, from_ref, branch):
             return checkout_changed("during the fast-forward")
         detail = _failure_detail(err or out)
         result.message = f"Could not fast-forward to {target.name}: {detail}. Nothing was changed."
         result.steps.append(UpdateStep("git-update", False, detail))
         return result
-    if not _checkout_matches(root, to_sha):
+    if not _checkout_matches(root, to_sha, branch):
         return checkout_changed("after the fast-forward")
     result.to_ref = to_sha[:12]
     result.steps.append(
@@ -1533,14 +1541,13 @@ def _apply_update_locked(
     )
 
     def _rollback(reason: str) -> UpdateResult:
-        code, branch, _ = _git(root, "branch", "--show-current")
-        if code or not _checkout_matches(root, to_sha):
+        if not _checkout_matches(root, to_sha, branch):
             return checkout_changed("before rollback")
         # reset --keep overwrites ignored files on paths being restored
         position = ("-B", branch) if branch else ("--detach",)
         code, out, err = _git(root, "checkout", "--no-overwrite-ignore", *position, from_ref)
         rolled = code == 0
-        if rolled and not _checkout_matches(root, from_ref):
+        if rolled and not _checkout_matches(root, from_ref, branch):
             return checkout_changed("during rollback")
         result.rolled_back = rolled
         result.steps.append(
@@ -1557,7 +1564,7 @@ def _apply_update_locked(
                 _pip_install_command(install, root), root, _PIP_TIMEOUT,
                 env=_pip_install_env(root),
             )
-            if not _checkout_matches(root, from_ref):
+            if not _checkout_matches(root, from_ref, branch):
                 return checkout_changed("during dependency restoration")
             deps_ok = pip_code == 0
             result.steps.append(UpdateStep(
@@ -1586,7 +1593,7 @@ def _apply_update_locked(
         detail = _failure_detail(out)
         result.steps.append(UpdateStep("pip-install", False, detail))
         return _rollback(f"Dependency install failed: {detail}.")
-    if not _checkout_matches(root, to_sha):
+    if not _checkout_matches(root, to_sha, branch):
         return checkout_changed("during dependency installation")
     pinned = (root / CONSTRAINTS_FILE).is_file()
     result.steps.append(UpdateStep(
@@ -1610,7 +1617,7 @@ def _apply_update_locked(
     result.steps.append(UpdateStep("check-startup", True, "config loads and the server builds"))
 
     result.drift = config_drift(root, to_sha, config_path)
-    if not _checkout_matches(root, to_sha):
+    if not _checkout_matches(root, to_sha, branch):
         return checkout_changed("during startup validation")
     result.ok = True
 
@@ -1624,7 +1631,7 @@ def _apply_update_locked(
             watchdog = _Watchdog(
                 health_url=health_url, root=root,
                 from_sha=from_ref, to_sha=to_sha, python=install.python,
-                pip=_pip_command(install),
+                pip=_pip_command(install), branch=branch,
             )
         # a fast watchdog can finish before the scheduling command returns
         status = {
