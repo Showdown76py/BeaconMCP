@@ -7,6 +7,7 @@ before the tool runs. When it doesn't, the tool runs as it always did unless
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import re
 from collections.abc import Callable, Collection, Mapping
@@ -59,6 +60,31 @@ class _Confirm(BaseModel):
 
 
 _LINE_BREAK = " ⏎ "
+_DIALOG_TIMEOUT = 300
+_BMC_POWER = frozenset({"bmc_power_on", "bmc_power_off", "bmc_power_reset"})
+_bmc_targets: Collection[str] = ()
+
+
+def set_bmc_targets(devices: Collection[str]) -> None:
+    global _bmc_targets
+    _bmc_targets = devices
+
+
+def bind_bmc_target(
+    tool: str, arguments: dict, *, devices: Collection[str] | None = None,
+) -> dict:
+    """Resolve the target before the dashboard or MCP asks for approval."""
+    if tool not in _BMC_POWER:
+        return arguments
+    device_id = arguments.get("device_id")
+    if device_id is not None:
+        if not isinstance(device_id, str) or not device_id or (devices is not None and device_id not in devices):
+            raise ToolError("Unknown device_id. Use bmc_list_devices to choose the target.")
+        return arguments
+    available = _bmc_targets if devices is None else devices
+    if len(available) != 1:
+        raise ToolError("An explicit device_id is required. Choose a target with bmc_list_devices.")
+    return {**arguments, "device_id": next(iter(available))}
 
 
 def _flat(text: Any) -> str:
@@ -428,6 +454,21 @@ def add_confirm_param(
     wrapper.__annotations__ = {**getattr(wrapper, "__annotations__", {}), RESOLVE_KW: annotation}
 
 
+def _update_arguments(ctx: Any) -> Mapping[str, Any] | None:
+    try:
+        request = ctx.request_context
+        params = request.params
+        if (
+            request.method != "tools/call" or request.request_id is None
+            or not isinstance(params, Mapping) or params.get("name") != "beaconmcp_self_update"
+        ):
+            return None
+        arguments = params.get("arguments", {})
+        return arguments if isinstance(arguments, Mapping) else None
+    except (AttributeError, ValueError, LookupError):
+        return None
+
+
 def _legacy_update_arguments_without_backchannel(ctx: Any) -> Mapping[str, Any] | None:
     """Recognize a self-update request whose legacy dialog is impossible *before* asking.
 
@@ -439,7 +480,6 @@ def _legacy_update_arguments_without_backchannel(ctx: Any) -> Mapping[str, Any] 
     try:
         request = ctx.request_context
         version = ctx.protocol_version
-        params = request.params
         # In MCP 2.3 ServerSession.can_send_request can also be false after
         # an otherwise capable request channel has closed. The transport's
         # own flag is structural. Until the SDK exposes it on ServerSession,
@@ -453,16 +493,25 @@ def _legacy_update_arguments_without_backchannel(ctx: Any) -> Mapping[str, Any] 
             or _uses_input_required(ctx)
             or request.session.can_send_request is not False
             or getattr(transport, "can_send_request", None) is not False
-            or request.method != "tools/call"
-            or request.request_id is None
-            or not isinstance(params, Mapping)
-            or params.get("name") != "beaconmcp_self_update"
         ):
             return None
-        arguments = params.get("arguments", {})
-        return arguments if isinstance(arguments, Mapping) else None
+        return _update_arguments(ctx)
     except (AttributeError, ValueError, LookupError):
         return None
+
+
+def _declared_update(arguments: Mapping[str, Any] | None, kwargs: dict, method: str) -> dict:
+    if kwargs.get("confirm") is not True:
+        return {**kwargs, "confirm": False}
+    # SDK bool validation can coerce strings and integers before dispatch
+    if arguments is None or arguments.get("confirm") is not True:
+        audit.emit("tool.confirm.unavailable", tool="beaconmcp_self_update", error="missing explicit boolean confirmation")
+        raise ConfirmationUnavailable(
+            "beaconmcp_self_update requires an explicit boolean confirm=True "
+            "without a dialog. Nothing was run."
+        )
+    audit.emit("tool.confirm.declared", tool="beaconmcp_self_update", method=method)
+    return kwargs
 
 
 async def confirm_destructive(
@@ -480,7 +529,9 @@ async def confirm_destructive(
     """
     if isinstance(answer, AcceptedElicitation) and answer.data is _NO_ANSWER:
         answer = None
-    if not _needs_confirmation(tool, kwargs, tools):
+    if answer is None and not _needs_confirmation(tool, kwargs, tools):
+        if tool == "beaconmcp_self_update":
+            return _declared_update(_update_arguments(ctx), kwargs, "profile")
         return kwargs
     has_context = True
     if ctx is None:
@@ -498,6 +549,8 @@ async def confirm_destructive(
                 f"{tool} needs a confirmation but this client cannot show a "
                 "confirmation and server.confirm_strict is on. Nothing was run."
             )
+        if tool == "beaconmcp_self_update":
+            return _declared_update(_update_arguments(ctx), kwargs, "no_form")
         return kwargs
     if tool == "beaconmcp_self_update" and answer is None:
         arguments = _legacy_update_arguments_without_backchannel(ctx)
@@ -508,26 +561,15 @@ async def confirm_destructive(
                     f"{tool} needs a confirmation but this client cannot show a "
                     "confirmation and server.confirm_strict is on. Nothing was run."
                 )
-            if kwargs.get("confirm") is not True:
-                # Let the maintenance tool return its read-only preview.
-                return {**kwargs, "confirm": False}
-            # Inspect the original JSON value: the SDK's bool validation may
-            # coerce strings. Only a literal true on this exact call counts.
-            if arguments.get("confirm") is not True:
-                audit.emit("tool.confirm.unavailable", tool=tool, error="missing explicit boolean confirmation")
-                raise ConfirmationUnavailable(
-                    f"{tool} requires an explicit boolean confirm=True when "
-                    "the client cannot display a dialog. Nothing was run."
-                )
-            # This is the existing non-strict chat-confirmation contract, not
-            # an elicitation approval or a cryptographic proof of user intent.
-            audit.emit("tool.confirm.declared", tool=tool, method="no_backchannel")
-            return kwargs
+            return _declared_update(arguments, kwargs, "no_backchannel")
     try:
         if answer is not None:
             result = answer
         else:
-            result = await ctx.elicit(message=_message(tool, kwargs), schema=_Confirm)
+            async with asyncio.timeout(_DIALOG_TIMEOUT) as deadline:
+                result = await ctx.elicit(message=_message(tool, kwargs), schema=_Confirm)
+            if deadline.expired():
+                raise TimeoutError
     except Exception as exc:  # noqa: BLE001 -- transport, timeout, client error
         audit.emit("tool.confirm.unavailable", tool=tool, error=type(exc).__name__)
         raise ConfirmationUnavailable(
@@ -535,8 +577,10 @@ async def confirm_destructive(
             f"({exc.__class__.__name__}). Nothing was run."
         ) from exc
     data = getattr(result, "data", None)
-    if getattr(result, "action", "") != "accept" or getattr(data, "confirm", False) is not True:
-        audit.emit("tool.confirm.declined", tool=tool)
+    action = getattr(result, "action", "")
+    if action != "accept" or getattr(data, "confirm", False) is not True:
+        reason = action if action in ("cancel", "decline") else "unconfirmed"
+        audit.emit("tool.confirm.declined", tool=tool, reason=reason)
         raise ConfirmationDeclined("Cancelled by the user.")
     audit.emit("tool.confirm.ok", tool=tool)
     if tool == "beaconmcp_self_update":

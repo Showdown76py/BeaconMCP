@@ -139,6 +139,7 @@ class BeaconServer(MCPServer):
     async def call_tool(self, name: str, arguments: dict, context=None):
         # check before sdk resolvers can start a confirmation
         _require_access(name, arguments)
+        arguments = confirm.bind_bmc_target(name, arguments, devices=bmc_registry)
         return await super().call_tool(name, arguments, context)
 
 
@@ -172,6 +173,7 @@ _orig_tool = mcp.tool
 _CTX_KW = "_beacon_ctx"
 
 _confirm_strict = bool(config.server.confirm_strict)
+confirm.set_bmc_targets(bmc_registry.keys())
 _confirm_tools = confirm.set_active_tools(
     config.server.confirm_tools, profile=config.server.confirm_profile,
 )
