@@ -1948,15 +1948,19 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
-    def _request_identity(bearer: str) -> tuple[str, str] | None:
+    def _request_identity(bearer: str) -> tuple[str, access.Consent] | None:
         identity = token_store.authorization(bearer)
         if identity is None:
             return None
         client, consent = identity
         owner = client_store.identity_for(client, require_current=True)
-        if not owner or (consent is not None and not consent.permits(_consent_for(owner))):
+        if not owner:
             return None
-        return client, owner
+        current = _consent_for(owner)
+        if consent is not None and not consent.permits(current):
+            return None
+        # queued writes must still have the role that authorized the request
+        return client, current
 
     registration_paths = (
         "/.well-known/oauth-protected-resource/mcp/c/",
@@ -2065,7 +2069,8 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
         from mcp.server.auth.provider import AccessToken as MCPAccessToken
 
-        client_id, owner_id = identity
+        client_id, current = identity
+        owner_id = current.owner_id
         request.scope["user"] = AuthenticatedUser(MCPAccessToken(
             token=bearer, client_id=client_id, subject=owner_id, scopes=[],
         ))
