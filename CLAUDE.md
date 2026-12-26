@@ -1,62 +1,40 @@
-# BeaconMCP
+# Working on BeaconMCP
 
-Remote MCP server for managing any Proxmox VE cluster together with its BMC-managed hardware (HP iLO, IPMI). Runs over HTTP with OAuth 2.1 + TOTP. Topology is described in a single YAML file; secrets are referenced through `${ENV_VAR}` placeholders.
+Start with the [local test setup](docs/tests.md). Use a new checkout and
+synthetic configuration. Never load a real `.env`, client registry, keyring
+or server database into tests. The default [SDK scenarios](tests/test_integration.py)
+exercise the server in memory. Running `doctor` or opting into a lab read
+contacts configured systems.
 
-## Quick Start
+## Where a request goes
 
-```bash
-pip install -e .
-cp beaconmcp.yaml.example beaconmcp.yaml   # Describe your infrastructure
-cp .env.example .env                       # Fill in the referenced secrets
-beaconmcp validate-config                  # Dry-run the loader, secrets masked
-beaconmcp auth create --name "x"           # Create an OAuth client
-beaconmcp serve                            # Start HTTP server on :8420
-```
+| Responsibility | Start here |
+| --- | --- |
+| CLI, HTTP assembly, state paths and startup validation | [entry point](src/beaconmcp/__main__.py), [configuration](src/beaconmcp/config.py) |
+| Sign-in, grants, revocation and roles | [auth](src/beaconmcp/auth.py), [OIDC](src/beaconmcp/oidc.py), [access](src/beaconmcp/access.py) |
+| Tool registration, dispatch and confirmations | [server](src/beaconmcp/server.py), [confirmation](src/beaconmcp/confirm.py), [outcomes](src/beaconmcp/outcomes.py) |
+| Target selection and execution | [Proxmox](src/beaconmcp/proxmox), [SSH](src/beaconmcp/ssh), [controllers](src/beaconmcp/bmc), [transfers](src/beaconmcp/transfers.py) |
+| Pages, streaming, MCP panels and state | [dashboard](src/beaconmcp/dashboard), [embedded resources](src/beaconmcp/proxmox/apps) |
+| Source updates and service lifecycle | [updates](src/beaconmcp/updates.py), [deployment files](deploy) |
 
-## Project Structure
+## Change a contract
 
-```
-src/beaconmcp/
-  __main__.py         CLI: serve + auth + validate-config
-  server.py           MCPServer (`mcp.server.mcpserver`), registers every tool module
-  config.py           YAML loader with ${ENV} resolver + legacy env fallback
-  auth.py             OAuth 2.1 client credentials (ClientStore + TokenStore)
-  proxmox/
-    client.py         proxmoxer wrapper (API-token auth, N-node aware)
-    monitoring.py     6 tools: list_nodes, node_status, list_vms, vm_status, get_logs, get_tasks
-    vms.py            7 tools: vm_start/stop/restart/create/clone/migrate/config
-    system.py         5 tools: storage_status, network_config, exec_command (sync+async+get_result)
-  ssh/
-    client.py         asyncssh wrapper with configurable VMID->IP template
-    tools.py          4 tools: ssh_exec_command (sync+async+get_result), ssh_list_sessions
-  bmc/
-    base.py           BMCClient Protocol + shared exceptions + stub base class
-    hp_ilo.py         HPILOBackend (python-hpilo, optional SSH jump tunnel)
-    ipmi.py           GenericIPMIBackend (shells out to ipmitool)
-    idrac.py          IDRACStubBackend (TODO)
-    supermicro.py     SupermicroStubBackend (TODO)
-    registry.py       build_registry(config) -> {device_id: BMCClient}
-    tools.py          8 tools: bmc_list_devices + 7 action tools (device_id param)
-  dashboard/          Optional web panel: /app/login, /app/chat, /app/tokens
-beaconmcp.yaml.example  Template describing the full config schema
-deploy/
-  install.sh          One-command install script
-  beaconmcp.service   systemd unit file
-```
+1. Reproduce the behavior on a fixture. Include a denied request and a
+   partial response where relevant. Check the effect at the service boundary.
+2. Keep owner and client identity distinct through dispatch, approval and
+   cleanup. A recognizable name or logo gives a client no additional rights.
+3. For an MCP change, check discovery, schema, annotations, permissions,
+   approval text, structured results and the effect on both protocol paths.
+   Keep [the tool reference](docs/tools.md) in sync with the real registry.
+4. For a persistence change, test upgrades on populated files, a second
+   startup and recovery from an interrupted write. Document when older code
+   needs a pre-upgrade backup.
+5. For a console change, follow the [design system](docs/design-system.md).
+   Exercise narrow screens, keyboard navigation, failure feedback and
+   server-rendered sign-in. Test panels separately from their host.
+6. Run targeted checks, then the suite and package comparison in the
+   [test guide](docs/tests.md). Keep reports free of private data.
 
-## Configuration
-
-Two files:
-
-- **`beaconmcp.yaml`** — topology and feature flags. Resolution order: `--config` flag → `BEACONMCP_CONFIG` env → `./beaconmcp.yaml` → `/etc/beaconmcp/config.yaml`.
-- **`.env`** — secrets referenced by the YAML via `${VAR}`.
-
-Legacy `PVE*_*`, `ILO_*`, `SSH_*` env vars still work when no YAML is found (deprecated; removed in 2.1).
-
-## Auth
-
-OAuth 2.1 client credentials + mandatory TOTP. Manage with `beaconmcp auth create/list/revoke`.
-
-## Design Spec
-
-See `docs/superpowers/specs/2026-04-16-beaconmcp-design.md`.
+Use concise Conventional Commits. Write short English comments only when a
+decision is hard to infer from the code. Keep credentials, generated builds
+and local test artifacts out of commits.
