@@ -32,11 +32,13 @@ def tool_outcome(result: Any) -> str:
 
     if state is not None and not isinstance(state, str) or status is not None and not isinstance(status, str):
         return "unknown"
+    if state == "requested":
+        return "pending"
     if state in ("pending", "running", "warning"):
         return state
     if state == "succeeded":
         return "ok"
-    if status in ("pending", "running"):
+    if status in ("pending", "running", "warning"):
         return status
     if status == "unknown" or (result.get("upid") and state is None):
         return "unknown"
