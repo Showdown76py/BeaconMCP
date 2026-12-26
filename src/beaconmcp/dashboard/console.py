@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from ..bmc.diagnostics import power_snapshot
 from ..config import Config
 from ..proxmox.client import valid_upid
+from ..ssh.client import host_key_policy
 from ..tool_annotations import TOOL_ANNOTATIONS, configured
 
 
@@ -20,6 +21,7 @@ class ConsoleConfig:
     strict: bool = False
     tls_unverified: tuple[str, ...] = ()
     tools: frozenset[str] | None = None
+    ssh_trust: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_config(cls, config: Config) -> ConsoleConfig:
@@ -29,9 +31,12 @@ class ConsoleConfig:
             device.id for device in config.bmc_devices
             if device.type != "ipmi" and not device.verify_tls
         )
+        ssh_trust = {
+            host.name: host_key_policy(config, host).mode
+            for host in config.ssh.hosts
+        } if config.ssh_available else {}
         return cls(
-            nodes=nodes,
-            hosts=tuple(h.name for h in config.ssh.hosts) if config.ssh_available else (),
+            nodes=nodes, hosts=tuple(ssh_trust), ssh_trust=ssh_trust,
             devices=tuple((d.id, d.type) for d in config.bmc_devices),
             profile="custom" if config.server.confirm_tools is not None else config.server.confirm_profile,
             strict=config.server.confirm_strict,

@@ -262,9 +262,9 @@ details[open] > summary { margin-bottom: .625rem }
 .track label { display: grid; gap: .375rem; min-width: 0; font-weight: 560 }
 .track label + label { flex: 1 1 14rem }
 .track input { font: .875rem var(--mono) }
-.host-list, .tool-names, .device-list { list-style: none; padding: 0 }
-.host-list, .tool-names { display: flex; gap: .5rem 1rem; flex-wrap: wrap }
-.host-list li, .tool-names li { color: var(--fg-mid); background: var(--bg-soft); border-radius: .375rem; padding: .375rem .625rem }
+.tool-names, .device-list { list-style: none; padding: 0 }
+.tool-names { display: flex; gap: .5rem 1rem; flex-wrap: wrap }
+.tool-names li { color: var(--fg-mid); background: var(--bg-soft); border-radius: .375rem; padding: .375rem .625rem }
 .device-list li { display: flex; align-items: center; border-top: 1px solid var(--border); padding-block: .875rem; gap: .625rem 1.25rem; flex-wrap: wrap }
 .device-list strong { margin-right: .5rem }
 .device-list output { margin-left: auto; max-width: 56ch; color: var(--fg-mid); font-size: .875rem }

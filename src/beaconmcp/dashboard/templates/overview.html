@@ -58,8 +58,17 @@
   <div class="section-head">
     <h2 id="ssh-heading">SSH hosts</h2>{% if can_list_sessions %}<a href="/app/operations#sessions">View sessions</a>{% endif %}
   </div>
-  <p class="console-muted">These hosts are configured. Opening this page does not connect to them.</p>
-  <ul class="host-list">{% for host in console.hosts %}<li>{{ host }}</li>{% endfor %}</ul>
+  <p class="console-muted">Host key policy from the server configuration. Opening this page does not connect to these hosts.</p>
+  {% set policies = {"tofu": "Trust on first use", "file": "Configured known hosts", "system": "Service account known hosts", "any": "Host key verification disabled"} %}
+  <dl class="facts">
+    {% for host in console.hosts %}
+    {% set policy = console.ssh_trust.get(host) %}
+    <dt>{{ host }}</dt><dd>{{ policies.get(policy, "Policy unavailable") }}</dd>
+    {% endfor %}
+  </dl>
+  {% if "any" in console.ssh_trust.values() %}
+    <p class="notice error">A host accepts any server key. Configure verified known hosts before sending credentials.</p>
+  {% endif %}
 </section>
 {% endif %}
 {% if console.devices %}
@@ -86,7 +95,12 @@
   <summary>Diagnose missing equipment</summary>
   <dl class="facts">
     {% if console.nodes %}<dt>Proxmox</dt><dd>Refresh once. Check node names, API reachability, certificate trust and inventory permissions before retrying an operation.</dd>{% endif %}
-    {% if console.hosts %}<dt>SSH</dt><dd>Check the configured name and user. Verify any changed host key through a trusted channel before updating known hosts.</dd>{% endif %}
+    {% if console.hosts %}
+    <dt>SSH</dt><dd>Check the configured host name and user. Verify host keys through a trusted channel before adding or replacing them.</dd>
+    {% if role == "admin" %}
+    <dt>Live checks</dt><dd>With permission, run <code>beaconmcp doctor</code> as the service user. It contacts all enabled targets, runs <code>echo OK</code> over SSH and can pin new host keys on first use.</dd>
+    {% endif %}
+    {% endif %}
     {% if console.devices %}<dt>Controllers</dt><dd>Check the device ID, hardware driver, management network and jump host. Confirm certificate trust before using Redfish or iLO.</dd>{% endif %}
     <dt>Configuration</dt><dd>Run <code>beaconmcp validate-config</code> as the service user with the active configuration. <a href="/app/settings">Review server settings</a>.</dd>
   </dl>

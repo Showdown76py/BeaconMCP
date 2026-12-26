@@ -942,3 +942,26 @@ def test_login_only_redirects_to_user_facing_views(client, deps, destination):
     })
     assert result.status_code == 303
     assert result.headers["location"] == "/app/overview"
+
+
+@pytest.mark.parametrize("option,label", [
+    ({}, "Trust on first use"),
+    ({"known_hosts": "/private/sample-path"}, "Configured known hosts"),
+    ({"strict_host_key_checking": True}, "Service account known hosts"),
+    ({"strict_host_key_checking": False}, "Host key verification disabled"),
+])
+def test_overview_explains_ssh_trust_without_probing(client, deps, stub_mcp, option, label):
+    from beaconmcp.config import Config
+    from beaconmcp.dashboard.console import ConsoleConfig
+
+    host = {"name": "edge-lab", "host": "192.0.2.21", "user": "sample-login", "password": "sample-pass"}
+    config = Config._build({"version": 1, "ssh": {**option, "hosts": [host]}})
+    deps.console = ConsoleConfig.from_config(config)
+    _login(client)
+    response = client.get("/app/overview")
+    assert response.status_code == 200
+    assert "edge-lab" in response.text and label in response.text
+    assert "beaconmcp doctor" in response.text and "echo OK" in response.text
+    for private in ["192.0.2.21", "sample-login", "sample-pass", "sample-path"]:
+        assert private not in response.text and private not in repr(deps.console)
+    assert not stub_mcp.calls
