@@ -1185,8 +1185,16 @@ else
   log "service restart failed; rolling back to $from"
 fi
 expect_head "$to"
-# --keep preserves unrelated working-tree edits, but resets the index. Do not
-# discard staged changes, including ones whose working-tree contents differ.
+# reset --keep can silently replace ignored state created after the update
+restore_checkout() {
+  branch=$(git -C "$root" branch --show-current) || return 128
+  expect_head "$to"
+  if [ -n "$branch" ]; then
+    git -C "$root" checkout --no-overwrite-ignore -B "$branch" "$from"
+  else
+    git -C "$root" checkout --no-overwrite-ignore --detach "$from"
+  fi
+}
 if git -C "$root" diff --cached --quiet --; then
   :
 else
@@ -1200,8 +1208,7 @@ else
   fi
   exit 1
 fi
-expect_head "$to"
-if git -C "$root" reset --keep "$from"; then
+if restore_checkout; then
   expect_head "$from"
   cd "$root" || { write_status rollback_failed; exit 1; }
   # -c does not reach pip's isolated build env (hatchling pin): pip >= 25.3
@@ -1240,14 +1247,12 @@ if git -C "$root" reset --keep "$from"; then
     log "rolled back to $from, but it does not answer either"
   fi
 else
-  # A conflicting edit (or untracked file in the way) can make --keep refuse.
-  # Distinguish that from a Git error; never retry with a destructive reset.
-  if changes=$(git -C "$root" status --porcelain) && [ -n "$changes" ]; then
+  if [ "$?" -eq 1 ] && changes=$(git -C "$root" status --porcelain --ignored=matching) && [ -n "$changes" ]; then
     write_status rollback_dirty
-    log "git reset --keep refused with local changes; inspect the checkout manually"
+    log "checkout refused with local changes, inspect the files manually"
   else
     write_status rollback_failed
-    log "git reset to $from failed; fix the checkout by hand"
+    log "returning to $from failed, inspect the checkout manually"
   fi
 fi
 exit 1
@@ -1528,9 +1533,12 @@ def _apply_update_locked(
     )
 
     def _rollback(reason: str) -> UpdateResult:
-        if not _checkout_matches(root, to_sha):
+        code, branch, _ = _git(root, "branch", "--show-current")
+        if code or not _checkout_matches(root, to_sha):
             return checkout_changed("before rollback")
-        code, out, err = _git(root, "reset", "--keep", from_ref)
+        # reset --keep overwrites ignored files on paths being restored
+        position = ("-B", branch) if branch else ("--detach",)
+        code, out, err = _git(root, "checkout", "--no-overwrite-ignore", *position, from_ref)
         rolled = code == 0
         if rolled and not _checkout_matches(root, from_ref):
             return checkout_changed("during rollback")

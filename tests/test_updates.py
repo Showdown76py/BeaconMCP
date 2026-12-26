@@ -1712,6 +1712,55 @@ def test_watchdog_preserves_new_tracked_edits(tmp_path, checkout, upstream):
     assert "pip install" not in calls
 
 
+@pytest.mark.parametrize("detached", [True, False])
+@pytest.mark.parametrize("phase", ["startup", "watchdog"])
+@pytest.mark.parametrize("collision", [True, False])
+def test_rollback_preserves_ignored_state_and_branch(
+    tmp_path, checkout, upstream, monkeypatch, detached, phase, collision,
+):
+    before = _head(checkout)
+    if detached:
+        _run("git", "switch", "--detach", cwd=checkout)
+    else:
+        _run("git", "switch", "-c", "operator/review", cwd=checkout)
+
+    path = "beaconmcp.yaml.example"
+    _run("git", "rm", path, cwd=upstream)
+    _advance(upstream, "stop tracking a file", {".gitignore": path + "\nlocal-state\n"})
+    after = _head(upstream)
+    state = checkout / (path if collision else "local-state")
+
+    if phase == "startup":
+        def run(cmd, cwd, timeout, env=None):
+            if "check-startup" in cmd:
+                state.write_text("new state")
+                return 1, "failed to start"
+            return 0, ""
+
+        monkeypatch.setattr(updates, "_run", run)
+        result = updates.apply_update(install=_install(checkout))
+        assert not result.ok
+        rolled_back = result.rolled_back
+    else:
+        _run("git", "fetch", "origin", "main", cwd=checkout)
+        _run("git", "merge", "--ff-only", after, cwd=checkout)
+        state.write_text("new state")
+        proc, calls, status = _run_watchdog(
+            tmp_path, checkout, before, after, "exit 0\n",
+            restart_body=f'[ "$(git -C {checkout} rev-parse HEAD)" = "{before}" ]\n',
+        )
+        assert proc.returncode != 0
+        assert status["outcome"] == ("rollback_dirty" if collision else "rolled_back")
+        rolled_back = status["outcome"] == "rolled_back"
+        assert ("pip install" in calls) is not collision
+
+    assert state.read_text() == "new state"
+    assert rolled_back is not collision
+    assert _head(checkout) == (after if collision else before)
+    branch = subprocess.check_output(["git", "branch", "--show-current"], cwd=checkout, text=True)
+    assert branch.strip() == ("" if detached else "operator/review")
+
+
 def test_watchdog_failed_restart_recovers_old_checkout(tmp_path, checkout, upstream):
     before = _head(checkout)
     _advance(upstream, "updated")
