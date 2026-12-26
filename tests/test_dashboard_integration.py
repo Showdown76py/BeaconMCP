@@ -134,12 +134,7 @@ def client(deps):
 
 @pytest.fixture()
 def tokens_only_client(tmp_path):
-    """A fixture mirroring ``deps``/``client`` but with engine=None.
-
-    Exercises the tokens-only mode of the dashboard: no Gemini key set,
-    so ``/app/chat`` redirects to ``/app/tokens`` and post-login lands
-    there directly.
-    """
+    # embeddings without console or chat still land on tokens
     db = Database(tmp_path / "dashboard-tokens-only.db")
     session_store = SessionStore(db, key=os.urandom(32))
     failures: dict[str, tuple[int, float]] = {}

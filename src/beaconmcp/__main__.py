@@ -178,10 +178,9 @@ def _build_unauthorized_body(headers, *, error: str) -> dict:
 
 
 def main():
-    parser = argparse.ArgumentParser(description="BeaconMCP - Proxmox MCP Server")
+    parser = argparse.ArgumentParser(description="MCP server and web console for Proxmox VE, SSH and management controllers")
     sub = parser.add_subparsers(dest="command")
 
-    # --- serve (default) ---
     doctor_parser = sub.add_parser("doctor", help="Check Proxmox version, SSH echo (may pin host keys) and BMC power")
     doctor_parser.add_argument(
         "--config", type=Path, default=None,
@@ -202,7 +201,6 @@ def main():
         help="HTTP bind address (default: BEACONMCP_HOST, then server.host, then 0.0.0.0)",
     )
 
-    # --- validate-config ---
     validate_parser = sub.add_parser(
         "validate-config", help="Parse and print the resolved config (secrets redacted)"
     )
@@ -211,7 +209,6 @@ def main():
         help="Path to beaconmcp.yaml (overrides BEACONMCP_CONFIG and the default search)",
     )
 
-    # --- check-startup (self-update gate) ---
     check_parser = sub.add_parser(
         "check-startup",
         help="Load the config and build the whole server without serving it "
@@ -222,7 +219,6 @@ def main():
         help="Path to beaconmcp.yaml (overrides BEACONMCP_CONFIG and the default search)",
     )
 
-    # --- init (interactive TUI wizard) ---
     init_parser = sub.add_parser(
         "init",
         help="Interactive editor for beaconmcp.yaml (requires the wizard extra)",
@@ -241,7 +237,6 @@ def main():
              "(the existing file is only overwritten when you save)",
     )
 
-    # --- auth ---
     auth_parser = sub.add_parser("auth", help="Manage OAuth client credentials")
     auth_sub = auth_parser.add_subparsers(dest="auth_command", required=True)
 
