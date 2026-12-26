@@ -1035,7 +1035,7 @@ class Config:
                     {
                         "name": n.name,
                         "host": n.host,
-                        "token_id": n.token_id,
+                        "token_id": mask(n.token_id),
                         "token_secret": mask(n.token_secret),
                     }
                     for n in self.pve_nodes

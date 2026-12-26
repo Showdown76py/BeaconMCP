@@ -205,7 +205,7 @@ def main():
     sub = parser.add_subparsers(dest="command")
 
     # --- serve (default) ---
-    doctor_parser = sub.add_parser("doctor", help="Test connectivity to configured infrastructure")
+    doctor_parser = sub.add_parser("doctor", help="Check Proxmox version, SSH echo (may pin host keys) and BMC power")
     doctor_parser.add_argument(
         "--config", type=Path, default=None,
         help="Path to beaconmcp.yaml (overrides BEACONMCP_CONFIG and the default search)",
@@ -335,91 +335,100 @@ def _cmd_init(args):
 
 
 
+def _valid_pve_token_id(identifier: str) -> bool:
+    account, _, token = identifier.partition("!")
+    user, _, realm = account.rpartition("@")
+    return bool(user and realm and token and "!" not in token and not any(c.isspace() for c in identifier))
+
+
 def _cmd_doctor(args):
     import asyncio
+    import re
+    from collections import Counter
+
+    from .bmc import build_registry, diagnose_device
     from .config import Config
-    from .proxmox.client import ProxmoxClient
-    from .ssh.client import SSHClient
-    from .bmc import build_registry
-
-    print("BeaconMCP Doctor - Preflight Check\n")
-    try:
-        cfg = Config.load(config_path=getattr(args, "config", None))
-        print("✓ Config loaded successfully.")
-    except Exception as exc:
-        print(f"✗ Config failed to load: {exc}")
-        sys.exit(1)
-
-    print(f"\nProxmox Nodes ({len(cfg.pve_nodes)}):")
-    if cfg.pve_nodes:
-        proxmox_client = ProxmoxClient(cfg)
-        for node in cfg.pve_nodes:
-            try:
-                status = proxmox_client.get(node.name, "version")
-                if isinstance(status, dict) and "version" in status:
-                    print(f"  ✓ {node.name}: Reachable (PVE {status['version']})")
-                else:
-                    print(f"  ✗ {node.name}: Unexpected response {status}")
-            except Exception as exc:
-                print(f"  ✗ {node.name}: Unreachable ({exc})")
-    else:
-        print("  - No Proxmox nodes configured.")
-
-    print(f"\nSSH Hosts ({len(cfg.ssh.hosts) if cfg.ssh else 0}):")
-    if cfg.ssh_available:
-        ssh_client = SSHClient(cfg)
-
-        async def check_ssh() -> None:
-            for host in cfg.ssh.hosts:
-                try:
-                    result = await ssh_client.exec_command(host.name, "echo OK", timeout=5)
-                    if result.get("error"):
-                        print(f"  ✗ {host.name}: Failed ({result['error']})")
-                    elif result.get("exit_code") == 0:
-                        print(f"  ✓ {host.name}: Reachable")
-                    else:
-                        print(f"  ✗ {host.name}: Failed ({result.get('stderr', '').strip() or result})")
-                except Exception as exc:
-                    print(f"  ✗ {host.name}: Unreachable ({exc})")
-
-        asyncio.run(check_ssh())
-    else:
-        print("  - No explicit SSH hosts configured.")
-
-    print(f"\nBMC Devices ({len(cfg.bmc_devices)}):")
-    if cfg.bmc_devices:
-        registry = build_registry(cfg)
-
-        async def check_bmc() -> None:
-            for device in cfg.bmc_devices:
-                client = registry.get(device.id)
-                if not client:
-                    print(f"  ✗ {device.id}: Backend not initialized")
-                    continue
-                try:
-                    health = await client.health()
-                    summary = health.get("overall_health") or health.get("health") or "reachable"
-                    print(f"  ✓ {device.id}: Reachable ({summary})")
-                except Exception as exc:
-                    print(f"  ✗ {device.id}: Unreachable ({exc})")
-
-        asyncio.run(check_bmc())
-    else:
-        print("  - No BMC devices configured.")
-
-    # Only the library half can be checked here: credential storage depends
-    # on the running server's database, which doctor does not open.
-    print("\nPasskeys (WebAuthn):")
     from .dashboard.passkeys import webauthn_installed
+    from .proxmox.client import ProxmoxClient
+    from .ssh.client import SSHClient, host_key_policy
 
+    cfg = Config.load(config_path=args.config).effective()
+    counts = Counter()
+
+    def report(status: str, label: str, message: str) -> None:
+        counts[status] += 1
+        print(f"{status.upper():7} {label}: {message}")
+
+    print("BeaconMCP connectivity checks")
+    if error := _dashboard_key_error(cfg):
+        report("error", "Dashboard", error)
+    if cfg.features.dashboard.enabled and cfg.features.dashboard.mcp_mode == "remote":
+        report("warning", "Dashboard", "Chat requires local MCP mode.")
+
+    if cfg.pve_nodes:
+        proxmox = ProxmoxClient(cfg)
+        for node in cfg.pve_nodes:
+            label = f"Proxmox {node.name}"
+            if not _valid_pve_token_id(node.token_id):
+                report("error", label, "Expected token_id in user@realm!name format.")
+                continue
+            try:
+                reply = proxmox.get(node.name, "version")
+            except Exception:
+                reply = None
+            version = reply.get("version") if isinstance(reply, dict) and "error" not in reply else None
+            if not isinstance(version, str) or not re.fullmatch(r"[0-9]{1,4}(?:[.-][0-9]{1,6}){1,4}", version):
+                report("error", label, "No valid version response. Check API address, TLS and credentials.")
+            elif cfg.verify_ssl is False:
+                report("warning", label, f"PVE {version} responded without certificate verification.")
+            else:
+                report("ok", label, f"PVE {version} responded.")
+
+    async def check_remote() -> None:
+        if cfg.ssh_available:
+            client = SSHClient(cfg)
+            for host in cfg.ssh.hosts:
+                label = f"SSH {host.name}"
+                mode = host_key_policy(cfg, host).mode
+                if mode == "tofu":
+                    print(f"        {label} pins new host keys on first use.")
+                try:
+                    async with asyncio.timeout(10):
+                        reply = await client.exec_command(host.name, "echo OK", timeout=5)
+                    success = (
+                        isinstance(reply, dict) and "error" not in reply and reply.get("exit_code") == 0
+                        and isinstance(reply.get("stdout"), str) and reply["stdout"].strip() == "OK"
+                    )
+                except Exception:
+                    success = False
+                if not success:
+                    report("error", label, "No successful echo. Check the host key, login and shell access.")
+                elif mode == "any":
+                    report("warning", label, "Echo succeeded without verifying the SSH host key.")
+                else:
+                    report("ok", label, "Echo succeeded.")
+        elif cfg.ssh:
+            print("        SSH disabled. Skipping configured hosts.")
+
+        if cfg.bmc_devices:
+            registry = build_registry(cfg)
+            for device in cfg.bmc_devices:
+                result = await diagnose_device(registry, device.id, timeout=8.0)
+                label = f"BMC {device.id}"
+                state = result["power_status"]
+                prefix = f"power {state}. " if state != "unknown" else ""
+                report(result["status"], label, prefix + result["message"])
+                if result["suggestion"]:
+                    print("        " + result["suggestion"])
+
+    asyncio.run(check_remote())
     if webauthn_installed():
-        print("  ✓ 'webauthn' package importable.")
-        print("    Browsers additionally require HTTPS or a loopback host.")
+        report("ok", "Passkeys", "webauthn installed. Browser support also requires HTTPS or loopback.")
     else:
-        print("  ✗ 'webauthn' package is missing - login pages offer TOTP only.")
-        print("    Fix with: pip install 'webauthn>=2,<4'  (or reinstall BeaconMCP)")
-
-    print("\nPreflight check complete.")
+        report("warning", "Passkeys", "webauthn missing. From a reviewed checkout run python -m pip install -c constraints.txt .")
+    print(f"{counts['ok']} passed, {counts['warning']} warnings, {counts['error']} failed.")
+    if counts["error"]:
+        sys.exit(1)
 
 
 def _dashboard_key_error(cfg) -> str | None:
@@ -444,7 +453,13 @@ def _cmd_validate_config(args):
     cfg = Config.load(config_path=args.config).effective()
     if error := _dashboard_key_error(cfg):
         print(f"WARNING: {error}", file=sys.stderr)
-    if cfg.features.dashboard.mcp_mode == "remote":
+    if any(not _valid_pve_token_id(node.token_id) for node in cfg.pve_nodes):
+        print("WARNING: Proxmox token_id must use user@realm!name format.", file=sys.stderr)
+    if (cfg.pve_nodes and cfg.verify_ssl is False) or any(
+        not device.verify_tls and device.type != "ipmi" for device in cfg.bmc_devices
+    ):
+        print("WARNING: TLS certificate checks are disabled on some infrastructure endpoints.", file=sys.stderr)
+    if cfg.features.dashboard.enabled and cfg.features.dashboard.mcp_mode == "remote":
         print("WARNING: dashboard chat requires local MCP mode.", file=sys.stderr)
 
     print(yaml.safe_dump(cfg.redacted(), sort_keys=False, allow_unicode=True))
