@@ -298,6 +298,57 @@ def test_conflicting_inventory_metadata_invalidates_bulk_resolution(cluster, row
     cluster.post.assert_not_called()
 
 
+@pytest.mark.parametrize("metadata", [{"errors": ["sync"]}, {"node": "other"}, {"partial": True}])
+def test_identity_and_errors_survive_a_guest_config_projection(cluster, metadata):
+    cluster.responses["node-a", "nodes/node-a/qemu/101/status/current"] = {
+        "status": "running", "vmid": 101,
+    }
+    cluster.responses["node-a", "nodes/node-a/qemu/101/config"] = {
+        "description": "stale", **metadata,
+    }
+    projected = registered(cluster)["proxmox_vm_status"]("node-a", 101, ["config_summary"])
+    assert projected["config_error"] and "config_summary" not in projected
+
+
+@pytest.mark.parametrize("metadata", [{"errors": ["sync"]}, {"node": "other"}, {"partial": True}])
+def test_incomplete_node_status_is_not_an_authoritative_reading(cluster, metadata):
+    cluster.responses["node-a", "nodes/node-a/status"] = {"cpu": 0.2, **metadata}
+    result = registered(cluster)["proxmox_node_status"]("node-a", fields=["cpu_pct"])
+    assert result["error"] and "cpu_pct" not in result
+
+
+@pytest.mark.parametrize("scope", ["row", "detail"])
+@pytest.mark.parametrize("metadata", [{"errors": ["sync"]}, {"node": "other"}, {"partial": True}])
+def test_partial_or_misdirected_pool_data_preserves_other_sources(cluster, scope, metadata):
+    data = {"used": 5, "total": 10, **metadata}
+    if scope == "row":
+        cluster.responses["node-a", "nodes/node-a/storage"][1].update(data)
+    else:
+        cluster.responses["node-a", "nodes/node-a/storage/nfs/status"] = data
+    result = registered(cluster)["proxmox_storage_status"]("node-a")["storage"]
+    local, remote = result["node-a"]
+    assert local["usage_pct"] == 0
+    assert remote["error"] and remote["usage_pct"] is None
+    assert remote["used_gb"] is remote["total_gb"] is None
+    if scope == "row":
+        assert ("node-a", "nodes/node-a/storage/nfs/status") not in cluster.calls
+
+
+def test_conflicting_pool_status_cannot_fill_in_missing_metrics(cluster):
+    cluster.responses["node-a", "nodes/node-a/storage/nfs/status"] = {
+        "storage": "other", "used": 5, "total": 10,
+    }
+    result = registered(cluster)["proxmox_storage_status"]("node-a")["storage"]
+    remote = result["node-a"][1]
+    assert remote["error"] and remote["usage_pct"] is None
+
+
+def test_duplicate_self_report_never_confirms_node_health(cluster):
+    cluster.responses["node-a", "nodes"].append({"node": "node-a", "status": "offline"})
+    result = registered(cluster)["proxmox_list_nodes"](fields=["status"])["nodes"]
+    assert result[0]["error"] and result[0]["status"] == "unknown"
+
+
 def test_storage_fallback_never_nests_thread_pools():
     from threading import Lock
     from time import sleep

@@ -9,7 +9,7 @@ from ..audit import _redact
 from ..confirm import _falsy
 from ..utils import filter_fields
 from .client import ProxmoxClient, valid_segment
-from .monitoring import guest_id, guest_status, metric
+from .monitoring import guest_config, guest_id, guest_status, metric
 from .tasks import submission
 
 
@@ -212,11 +212,9 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         vm_type = guest["type"]
 
         if updates is None:
-            data = client.get(node, f"nodes/{node}/{vm_type}/{vmid}/config")
-            if isinstance(data, dict) and "error" in data:
+            data = guest_config(client, node, vm_type, vmid)
+            if "error" in data:
                 return data
-            if not isinstance(data, dict):
-                return {"error": "Invalid guest configuration."}
             return {
                 "vmid": vmid,
                 "node": node,

@@ -266,3 +266,38 @@ def test_snapshot_preview_is_read_free(action, client, tools):
     client.get.assert_not_called()
     client.post.assert_not_called()
     client.delete.assert_not_called()
+
+
+@pytest.mark.parametrize("markers", [
+    {"errors": {"vmid": "stale"}}, {"partial": True}, {"error": "does not exist"},
+])
+def test_incomplete_positive_guest_status_cannot_route_a_write(markers, client, tools):
+    client.get.side_effect = [
+        {"status": "running", "vmid": 100, **markers},
+        {"status": "running", "vmid": 100},
+    ]
+    assert tools["proxmox_vm_stop"]("node-a", 100)["error"]
+    client.get.assert_called_once()
+    client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("markers", [{"errors": ["stale"]}, {"partial": True}])
+def test_incomplete_guest_row_blocks_the_entire_batch(markers, client, tools):
+    client.get.side_effect = lambda n, path: (
+        [{"vmid": 100}, {"vmid": 200, **markers}] if path.endswith("/qemu") else []
+    )
+    result = tools["vm_bulk_action"]([100], "stop")
+    assert result["ok"] == 0 and result["results"][0]["error"]
+    client.post.assert_not_called()
+
+
+@pytest.mark.parametrize("markers", [
+    {"vmid": 101}, {"node": "other"}, {"type": "lxc"}, {"errors": ["stale"]}, {"partial": True},
+])
+def test_config_projection_refuses_an_unverified_guest(markers, client, tools):
+    client.get.side_effect = [
+        {"status": "running", "vmid": 100},
+        {"cores": 4, "description": "another guest", **markers},
+    ]
+    result = tools["proxmox_vm_config"]("node-a", 100, fields=["description"])
+    assert result["error"] and "another guest" not in str(result)

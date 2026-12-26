@@ -29,6 +29,16 @@ def _rows(rows: list[dict[str, Any]], fields: list[str] | None) -> list[dict[str
     return [row if "error" in row else filter_fields(row, fields) for row in rows]
 
 
+def _verified(data: Any, node: str) -> bool:
+    return (
+        isinstance(data, dict)
+        and "error" not in data
+        and not data.get("errors")
+        and not data.get("partial")
+        and data.get("node", node) == node
+    )
+
+
 def node_summaries(client: ProxmoxClient, *, include_peers: bool = False) -> list[dict[str, Any]]:
     nodes = client.configured_nodes
     results = {}
@@ -44,6 +54,11 @@ def node_summaries(client: ProxmoxClient, *, include_peers: bool = False) -> lis
             if name != source and (not include_peers or name in nodes):
                 continue
             target = results if name == source else peers
+            if not _verified(row, name) or (name == source and name in results):
+                target[name] = {
+                    "name": name, "status": "unknown", "error": "Incomplete or conflicting node inventory.",
+                }
+                continue
             target[name] = {
                 "name": name,
                 "status": row.get("status") or "unknown",
@@ -63,10 +78,10 @@ def node_summaries(client: ProxmoxClient, *, include_peers: bool = False) -> lis
 
 def node_status(client: ProxmoxClient, node: str) -> dict[str, Any]:
     data = client.get(node, f"nodes/{node}/status")
-    if not isinstance(data, dict) or not data:
+    if isinstance(data, dict) and data.get("error"):
+        return {"error": data["error"]}
+    if not data or not _verified(data, node):
         return {"error": "Invalid Proxmox node status."}
-    if "error" in data:
-        return data
     cpu = data.get("cpuinfo")
     result = {
         "node": node,
@@ -91,22 +106,36 @@ def guest_id(value: Any) -> int | None:
     return value if type(value) is int and 100 <= value <= 999_999_999 else None
 
 
+def _guest_matches(data: Any, node: str, kind: str, vmid: int) -> bool:
+    return (
+        _verified(data, node)
+        and data.get("type", kind) == kind
+        and guest_id(data.get("vmid", vmid)) == vmid
+    )
+
+
+def guest_config(client: ProxmoxClient, node: str, kind: str, vmid: int) -> dict[str, Any]:
+    data = client.get(node, f"nodes/{node}/{kind}/{vmid}/config")
+    if isinstance(data, dict) and data.get("error"):
+        return {"error": data["error"]}
+    if not _guest_matches(data, node, kind, vmid):
+        return {"error": "Invalid guest configuration."}
+    return data
+
+
 def guest_status(client: ProxmoxClient, node: str, vmid: int) -> dict[str, Any]:
     if guest_id(vmid) is None:
         return {"error": "Use a Proxmox VMID between 100 and 999999999."}
     for kind in ("qemu", "lxc"):
         data = client.get(node, f"nodes/{node}/{kind}/{vmid}/status/current")
         if isinstance(data, dict) and "error" in data:
-            if "does not exist" in str(data["error"]).lower():
+            if len(data) == 1 and "does not exist" in str(data["error"]).lower():
                 continue
-            return data
+            return {"error": data["error"] or "Invalid guest status."}
         if (
-            not isinstance(data, dict)
+            not _guest_matches(data, node, kind, vmid)
             or not isinstance(data.get("status"), str)
-            or not data["status"]
-            or guest_id(data.get("vmid", vmid)) != vmid
-            or data.get("node", node) != node
-            or data.get("type", kind) != kind
+            or not data["status"].strip()
         ):
             return {"error": f"Could not verify {kind} {vmid} on node '{node}'."}
         return {**data, "type": kind}
@@ -141,10 +170,7 @@ def guest_inventory(client: ProxmoxClient, nodes: list[str]) -> dict[str, list[d
             continue
         for vm in data:
             vmid = guest_id(vm.get("vmid")) if isinstance(vm, dict) else None
-            if (
-                vmid is None or "error" in vm
-                or vm.get("node", node) != node or vm.get("type", kind) != kind
-            ):
+            if vmid is None or not _guest_matches(vm, node, kind, vmid):
                 entries.append({"type": kind, "error": "Invalid guest in inventory."})
                 continue
             disk = vm.get("disk")
@@ -187,7 +213,10 @@ def storage_inventory(client: ProxmoxClient, nodes: list[str]) -> dict[str, list
                 "active": _flag(pool.get("active")),
             }
             by_node[node].append(entry)
-            if entry["enabled"] is False or entry["active"] is False:
+            if not _verified(pool, node):
+                entry["error"] = "Invalid storage inventory entry."
+                _storage_metrics(entry, {})
+            elif entry["enabled"] is False or entry["active"] is False:
                 _storage_metrics(entry, {})
             elif pool.get("used") is not None and pool.get("total") is not None:
                 _storage_metrics(entry, pool)
@@ -199,11 +228,11 @@ def storage_inventory(client: ProxmoxClient, nodes: list[str]) -> dict[str, list
         return client.get(n, f"nodes/{n}/storage/{entry['name']}/status")
 
     # keep the optional pool requests in one bounded batch across all nodes
-    for (_, entry), reply in zip(pending, parallel_map(status, pending)):
-        if not isinstance(reply, dict):
-            reply = {"error": "Invalid storage status."}
-        if "error" in reply:
-            entry["error"] = reply["error"]
+    for (node, entry), reply in zip(pending, parallel_map(status, pending)):
+        if not _verified(reply, node) or reply.get("storage", entry["name"]) != entry["name"]:
+            error = reply.get("error") if isinstance(reply, dict) else None
+            entry["error"] = error or "Invalid storage status."
+            reply = {}
         _storage_metrics(entry, reply)
     return by_node
 
@@ -289,9 +318,7 @@ def register_monitoring_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
             "pid": data.get("pid"),
         }
         if not fields or {"config_summary", "config_error"}.intersection(fields):
-            config = client.get(node, f"nodes/{node}/{data['type']}/{vmid}/config")
-            if not isinstance(config, dict):
-                config = {"error": "Invalid guest configuration."}
+            config = guest_config(client, node, data["type"], vmid)
             if "error" in config:
                 result["config_error"] = config["error"]
             else:
