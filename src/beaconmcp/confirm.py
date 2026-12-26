@@ -130,8 +130,14 @@ def _flagged(cfg: Any) -> str:
 
 
 def _message(tool: str, kw: dict) -> str:
+    def guest_id(value: Any) -> Any:
+        # json schema accepts 101.0 as an integer and the sdk delivers 101
+        return int(value) if isinstance(value, float) and value.is_integer() else value
+
     def label(key: str, default: str = "unspecified") -> str:
         value = kw.get(key)
+        if key in ("vmid", "newid"):
+            value = guest_id(value)
         return _clip(_flat(value), 160) if value is not None and value != "" else default
 
     device = label("device_id", "the only configured device")
@@ -147,7 +153,7 @@ def _message(tool: str, kw: dict) -> str:
         ids = kw.get("vmids") or []
         if not isinstance(ids, (list, tuple)):
             return "Invalid guest list. Reject this request."
-        guests = ", ".join(_flat(v) for v in ids)
+        guests = ", ".join(_flat(guest_id(v)) for v in ids)
         force = "Force " if kw.get("force") else ""
         return f"{force}{label('action')} {len(ids)} guests with IDs {guests}? Each guest runs independently."
     if tool == "proxmox_vm_stop" and "vmid" in kw:
