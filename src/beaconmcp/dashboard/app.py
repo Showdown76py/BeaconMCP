@@ -915,7 +915,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             snapshot = None
         audit.emit(
             "dashboard.inspect", tool=name, client_id=session.client_id,
-            status="error" if snapshot is None else "ok",
+            status="error" if snapshot is None or "error" in snapshot else snapshot.get("status", "ok"),
         )
         if snapshot is None or "error" in snapshot:
             return _json(snapshot or {"error": "read_unavailable"}, status=502)

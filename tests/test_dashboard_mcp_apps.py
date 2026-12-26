@@ -871,3 +871,41 @@ def test_cached_panel_is_still_checked_against_the_current_role(client, deps, st
         assert client.get("/app/api/mcp/panel", params={"uri": PANEL_URI}).status_code == 200
     finally:
         mcp_bridge.cache_clear()
+
+
+@pytest.mark.parametrize("reply,code,expected", [
+    ({"status": "error", "error": "private", "code": "tls"}, 502, "trusted CA"),
+    ({"status": "error", "error": "private", "code": "selection"}, 502, "system_id"),
+    ({"status": "error", "error": "private", "code": "timeout"}, 502, "latency"),
+    ({"status": "warning", "code": "tls_unverified", "power_status": "ON", "verify_tls": False}, 200, "verify_tls"),
+    ({"status": "warning", "code": "transition", "power_status": "poweringoff"}, 200, "transition"),
+    ({"status": "ok", "power_status": "off", "device_id": "unrelated"}, 502, "read_unavailable"),
+    ({"status": "ok", "power_status": "on", "type": "ipmi"}, 502, "read_unavailable"),
+    ({"status": "ok", "power_status": "on", "power_state": "off"}, 502, "read_unavailable"),
+    ({"status": "error", "power_status": "off", "code": "unrecognised"}, 502, "read_unavailable"),
+])
+def test_console_shows_safe_controller_guidance(client, deps, stub_mcp, reply, code, expected):
+    from beaconmcp.dashboard.console import ConsoleConfig
+
+    deps.console = ConsoleConfig(devices=(("lab-oob", "redfish"),))
+    headers = {"X-CSRF-Token": _login(client)}
+
+    async def call(name, args):
+        assert name == "bmc_power_status" and args == {"device_id": "lab-oob"}
+        return SimpleNamespace(
+            is_error=False, content=[], structured_content={
+                "device_id": "lab-oob", "type": "redfish",
+                "message": "private", "suggestion": "private", "raw": "private", **reply,
+            },
+        )
+
+    stub_mcp.call_tool = call
+    response = client.post("/app/api/inspect", headers=headers, json={"view": "power", "device": "lab-oob"})
+    assert response.status_code == code
+    assert "private" not in response.text
+    assert expected in response.text
+    if code == 502:
+        assert "power" not in response.json()
+    else:
+        assert response.json()["power"] == reply["power_status"].lower()
+        assert response.json()["status"] == "warning"

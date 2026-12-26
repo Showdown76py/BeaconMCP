@@ -267,7 +267,8 @@ details[open] > summary { margin-bottom: .625rem }
 .host-list li, .tool-names li { color: var(--fg-mid); background: var(--bg-soft); border-radius: .375rem; padding: .375rem .625rem }
 .device-list li { display: flex; align-items: center; border-top: 1px solid var(--border); padding-block: .875rem; gap: .625rem 1.25rem; flex-wrap: wrap }
 .device-list strong { margin-right: .5rem }
-.device-list output { margin-left: auto; color: var(--fg-mid); font-size: .875rem }
+.device-list output { margin-left: auto; max-width: 56ch; color: var(--fg-mid); font-size: .875rem }
+.device-list output[data-tone="warning"] { color: var(--warn) }
 .device-list output[data-tone="error"] { color: var(--danger) }
 .budget {
   display: grid;

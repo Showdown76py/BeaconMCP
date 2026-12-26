@@ -54,7 +54,11 @@
       window.location.href = data.error === "bearer_expired" ? "/app/refresh?next=/app/" + view : "/app/login";
     }
     if (!response.ok || !record(data) || data.error) {
-      throw new Error(response.status === 403 ? "restricted" : "unavailable");
+      const error = new Error(response.status === 403 ? "restricted" : "unavailable");
+      if (response.status === 502 && data?.error === "read_unavailable" && data.message && data.suggestion) {
+        error.guidance = data.message + " " + data.suggestion;
+      }
+      throw error;
     }
     return data;
   }
@@ -419,9 +423,16 @@
       note(output, "Checking…");
       try {
         const data = await request("/app/api/inspect", {view: "power", device: button.dataset.device});
-        note(output, "Power " + text(data.power) + " · " + clock());
+        const state = {poweringon: "powering on", poweringoff: "powering off"}[data.power] || text(data.power);
+        const reading = "Power " + state + " · " + clock();
+        if (data.status === "warning") {
+          note(output, reading + ". " + data.message + " " + data.suggestion, "warning");
+        } else {
+          note(output, reading);
+        }
       } catch (error) {
-        note(output, error.message === "restricted" ? "Read restricted" : "Power unknown. Check the controller.", "error");
+        const reason = error.message === "restricted" ? "Read restricted." : error.guidance || "Check the controller.";
+        note(output, "Power unknown. " + reason, "error");
       } finally {
         button.disabled = false;
       }
