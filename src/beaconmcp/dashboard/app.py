@@ -287,38 +287,38 @@ def _load_session(request: Request, deps: DashboardDeps) -> Session | None:
     if not session_id:
         return None
     session = deps.session_store.load(session_id, include_expired=True)
-    if session:
-        exists = getattr(deps.client_store, "exists", None)
-        if session.is_expired() or (callable(exists) and not exists(session.client_id)):
-            _retire_session(deps, session_id)
-            return None
-        client = deps.client_store.get(session.client_id)  # type: ignore[attr-defined]
-        sso_session = bool(client and client.sso_subject)
-        stale_kind = (
-            (client is not None and client.is_connector)
-            or (not deps.builtin_login and not sso_session)
-            or (sso_session and not deps.sso_label)
-        )
-    if session and stale_kind:
-        # auth_mode sso: a session opened with a client secret before the
-        # switch would keep its totp powers (refresh, step-up). sso turned
-        # off: an sso user's session has no way to renew. drop either
+    if not session:
+        return None
+    if session.is_expired():
         _retire_session(deps, session_id)
         return None
-    if session and time.time() - session.last_seen_at >= 60:
+    resolve = getattr(deps.client_store, "identity_for", None)
+    if resolve is not None:
+        owner = resolve(session.client_id, require_current=True)
+        if owner != session.client_id:
+            _retire_session(deps, session_id)
+            return None
+    else:
+        exists = getattr(deps.client_store, "exists", None)
+        if exists and not exists(session.client_id):
+            _retire_session(deps, session_id)
+            return None
+    client = deps.client_store.get(session.client_id)
+    sso_session = bool(client and client.sso_subject)
+    if (
+        (resolve is not None and client is None)
+        or (client is not None and client.is_connector)
+        or (not deps.builtin_login and not sso_session)
+        or (sso_session and not deps.sso_label)
+    ):
+        _retire_session(deps, session_id)
+        return None
+    if time.time() - session.last_seen_at >= 60:
         deps.session_store.touch(session.session_id)
     return session
 
 
 def _bearer_live(deps: DashboardDeps, session: Session) -> bool:
-    """Timestamp says the bearer is valid AND TokenStore still knows it.
-
-    The TokenStore is in-memory; a systemctl restart wipes every token
-    while the SQLite-backed session keeps them. Without the second
-    check, redirects like /app/refresh -> /app/chat -> stream ->
-    session_expired -> /app/refresh loop forever because each step
-    trusts ``session.bearer_valid()`` in isolation.
-    """
     if not session.bearer_valid():
         return False
     validator = getattr(deps.token_store, "validate_for_request", None) or deps.token_store.validate
