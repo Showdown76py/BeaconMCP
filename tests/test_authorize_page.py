@@ -70,6 +70,15 @@ def test_known_client_logo_and_name() -> None:
     assert 'src="/oauth/logo/si/claude"' in page and "Connect Claude Code" in page
 
 
+def test_passkey_result_precedes_the_consent_choices() -> None:
+    page = _render(approved=True, ticket="ticket")
+    controls = _markup_controls(page)
+    assert page.index('id="passkey-ok"') < page.index('id="finish-btn"')
+    assert controls["passkey-ok"][1]["tabindex"] == "-1"
+    assert "passkey-error" in controls["add-passkey-btn"][1]["aria-describedby"].split()
+    assert 'id="passkey-ok"' not in _render(passkeys_on=False)
+
+
 def test_passkey_first_when_enabled() -> None:
     page = _render()
     assert page.index('id="passkey-btn"') < page.index('id="totp-inputs"')

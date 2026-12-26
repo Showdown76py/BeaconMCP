@@ -155,7 +155,7 @@
         addKey.textContent = label;
         refresh();
       }
-      if (byId("passkey-add-block").hidden) byId("review-title").focus();
+      if (byId("passkey-add-block").hidden) byId("passkey-ok").focus();
       else addKey.focus();
     });
   }

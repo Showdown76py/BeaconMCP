@@ -11,7 +11,7 @@ function load(name, env) {
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 
-function review({ answer = {}, params = {}, signIn, locked = false } = {}) {
+function review({ answer = {}, params = {}, signIn, enroll, locked = false } = {}) {
   const elements = {};
   const field = id => elements[id] ??= {
     hidden: ["review-title", "step-done", "auth-error", "passkey-block", "passkey-add-block"].includes(id),
@@ -24,7 +24,7 @@ function review({ answer = {}, params = {}, signIn, locked = false } = {}) {
   };
   const sent = [];
   const window = { BeaconPasskeys: {
-    supported: () => true, signIn, describeError: error => error.message,
+    supported: () => true, signIn, enroll, describeError: error => error.message,
   } };
   const document = { getElementById: field };
   class FormData {
@@ -55,6 +55,23 @@ test("one submission carries all parameters and gives both decisions the same ti
   assert.equal(field("review-title").hidden, false);
   assert.equal(field("review-title").focused, true);
   assert.equal(field("finish-btn").focused, undefined);
+});
+
+test("enrollment returns to its result before either decision", async () => {
+  const { field, submit } = review({
+    answer: { ...approved, passkeys_enabled: true },
+    enroll: async () => {},
+  });
+  submit();
+  await settle();
+  await field("add-passkey-btn").click();
+  assert.equal(field("passkey-add-block").hidden, true);
+  assert.equal(field("passkey-ok").hidden, false);
+  assert.equal(field("passkey-ok").focused, true);
+  for (const id of ["finish-btn", "deny-btn"]) {
+    assert.equal(field(id).disabled, false);
+    assert.equal(field(id).focused, undefined);
+  }
 });
 
 test("incomplete verification never opens review", async () => {

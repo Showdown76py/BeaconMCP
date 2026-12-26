@@ -94,6 +94,9 @@
         <div><dt>Decide by</dt><dd id="ticket-expiry">{{ ticket_expiry }}</dd></div>
         <div><dt>Estimated access expiry</dt><dd id="access-expiry">{{ access_expiry }}</dd></div>
       </dl>
+      {% if passkeys_on %}
+      <div class="auth-notice" id="passkey-ok" role="status" tabindex="-1" hidden></div>
+      {% endif %}
       <div class="auth-decisions">
         <form method="post" action="/oauth/authorize/finalize" id="finish-form">
           <input type="hidden" name="ticket" id="ticket" value="{{ ticket }}">
@@ -110,11 +113,10 @@
       <p class="auth-note" id="decision-help">Both choices return you to the client. If you don’t recognize it, close this tab.</p>
       {% if passkeys_on %}
       <div id="passkey-add-block" hidden>
-        <button type="button" class="auth-link" id="add-passkey-btn" aria-describedby="passkey-add-hint">Add a passkey</button>
+        <button type="button" class="auth-link" id="add-passkey-btn" aria-describedby="passkey-add-hint passkey-error">Add a passkey</button>
         <p class="auth-note" id="passkey-add-hint">A passkey replaces your code next time. It stays registered even if you deny access.</p>
       </div>
       <div class="auth-notice" id="passkey-error" role="alert" hidden></div>
-      <div class="auth-notice" id="passkey-ok" role="status" hidden></div>
       {% endif %}
     </section>
   </article>
