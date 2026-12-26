@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -114,9 +115,15 @@ def tables(data: dict[str, Any]) -> str:
         name = tool["name"]
         role = next(role for role, names in data["roles"].items() if name in names)
         confirmation = "Both" if name in data["default"] else "Extended" if name in data["extended"] else "Neither"
-        row = f"| `{name}` | {role} | {confirmation} | {parameters(tool['inputSchema'])} |"
+        purpose = tool["description"].splitlines()[0].split(". ")[0].rstrip(".")
+        purpose = purpose.replace("``", "`").replace("|", "&#124;")
+        row = (
+            f"| `{name}`<br>{purpose} | {role} | {confirmation} | "
+            f"{parameters(tool['inputSchema'])} |"
+        )
         groups.setdefault(category(name), []).append(row)
-    result = []
+    counts = ", ".join(f"{role} {len(names)}" for role, names in data["roles"].items())
+    result = [f"Tool counts with every module enabled ({counts}).", ""]
     for section, rows in groups.items():
         result.extend([
             f"### {section}", "",
@@ -124,6 +131,18 @@ def tables(data: dict[str, Any]) -> str:
             "| --- | --- | --- | --- |", *rows, "",
         ])
     return "\n".join(result).rstrip()
+
+
+def validate_examples(source: str, data: dict[str, Any]) -> None:
+    from jsonschema import Draft202012Validator
+
+    registry = {tool["name"]: tool["inputSchema"] for tool in data["tools"]}
+    examples = re.findall(r"^```json\n(.*?)\n```$", source, re.DOTALL | re.MULTILINE)
+    for example in examples:
+        call = json.loads(example)
+        if set(call) != {"name", "arguments"} or call["name"] not in registry:
+            raise ValueError(f"Unknown tool or malformed example in {GUIDE.name}")
+        Draft202012Validator(registry[call["name"]]).validate(call["arguments"])
 
 
 def main() -> None:
@@ -153,6 +172,7 @@ def main() -> None:
         print(table)
         return
     source = GUIDE.read_text(encoding="utf-8")
+    validate_examples(source, data)
     if source.count(START) != 1 or source.count(END) != 1 or source.index(END) < source.index(START):
         parser.error("expected one pair of registry markers in docs/tools.md")
     updated = source.split(START)[0] + START + "\n\n" + table + "\n\n" + END + source.split(END)[1]

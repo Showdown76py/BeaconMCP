@@ -88,3 +88,11 @@ def test_file_copies_with_a_mutable_source_do_not_advertise_safe_retries():
 
     for name in ("proxmox_upload_file", "proxmox_download_file", "proxmox_fetch_url"):
         assert TOOL_ANNOTATIONS[name].idempotent_hint is False, name
+
+
+def test_public_reference_matches_sdk_registry(tmp_path):
+    result = subprocess.run(
+        [sys.executable, str(SCRIPT), "--check"],
+        text=True, capture_output=True, timeout=30, cwd=tmp_path,
+    )
+    assert result.returncode == 0, result.stderr
