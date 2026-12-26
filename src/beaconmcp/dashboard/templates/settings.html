@@ -40,8 +40,37 @@
     <p>Update checks and installation require administrator access.</p>
   {% elif updates_enabled %}
     <p class="console-muted">{% if update_allowed %}Review the target revision and local changes before applying an update.{% else %}Only manual updates are enabled. Check which revision is available below.{% endif %}</p>
+    <p id="update-state" class="console-status" role="status" tabindex="-1"></p>
     <div id="update-review"></div>
-    <button class="btn" type="button" id="check-update">{{ icon("refresh") }} Check for updates</button>
+    <div class="update-actions">
+      <button class="btn" type="button" id="check-update">{{ icon("refresh") }} Check for updates</button>
+      {% if update_allowed %}
+      <button type="button" id="review-update" class="btn btn-primary" aria-haspopup="dialog" hidden>Review and apply</button>
+      {% endif %}
+    </div>
+    {% if update_allowed %}
+    <dialog class="detail" id="update-confirm" aria-labelledby="update-heading" aria-describedby="update-effect">
+      <div class="detail-heading">
+        <h2 id="update-heading">Apply this revision?</h2>
+        <form method="dialog"><button class="btn" aria-label="Close review">{{ icon("close") }}</button></form>
+      </div>
+      <form class="detail-body" method="dialog" id="apply-update">
+        <p id="update-effect">This changes local code and dependencies. A restart can interrupt open sessions. Back up your configuration and state before proceeding.</p>
+        <dl class="facts">
+          <dt>Checkout</dt><dd><code id="approval-from"></code></dd>
+          <dt>Target</dt><dd><code id="approval-to"></code></dd>
+          <dt>Signature</dt><dd id="approval-trust"></dd>
+        </dl>
+        <p class="notice" id="approval-sso" hidden>Approval requires a recent SSO sign-in. <a href="/app/sso?reauth=1&amp;next=/app/settings">Sign in again</a> if needed.</p>
+        <label id="approval-label" for="approval-code">Fresh two-factor code</label>
+        <input id="approval-code" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" required>
+        <div class="update-actions">
+          <button type="button" id="cancel-update" class="btn" autofocus>Cancel</button>
+          <button class="btn btn-danger" type="submit">Apply update</button>
+        </div>
+      </form>
+    </dialog>
+    {% endif %}
     <noscript>Enable JavaScript to check for updates.</noscript>
   {% else %}
     <p>The administrator has disabled update checks. Use your installation method to check for new versions.</p>

@@ -397,3 +397,42 @@ dialog::backdrop { background: var(--bg-overlay) }
   .console-nav-links [aria-current] { outline: 2px solid LinkText; outline-offset: -2px }
   progress { border: 1px solid CanvasText }
 }
+
+.update-toast {
+  display: flex;
+  gap: .75rem;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  margin: 0 .45rem .75rem;
+  padding: .5rem .25rem;
+  border-block: 1px solid var(--border);
+}
+.update-toast button { color: var(--fg-muted); min-height: 2rem; font-size: .8125rem }
+.update-toast button:hover { color: var(--fg); text-decoration: underline }
+.update-toast a { font-weight: 560 }
+#updates { scroll-margin-block: 5rem }
+#update-review { max-width: 46rem; font-size: .875rem }
+#update-review > *, #update-review details > * + * { margin-top: .75rem }
+#update-review > a { display: inline-block }
+#update-review ul { padding-inline-start: 1.25rem }
+#update-review li + li { margin-top: .375rem }
+#update-review li, #update-review dd, #update-confirm code { unicode-bidi: isolate }
+#update-review pre {
+  padding: .875rem;
+  border-radius: var(--radius);
+  background: var(--bg-soft);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#update-review [role="status"] { margin-left: .5rem }
+#updates [data-tone="warning"] { color: var(--warn) }
+.update-actions { display: flex; flex-wrap: wrap; gap: .75rem; margin-top: 1.25rem }
+#update-confirm .update-actions { justify-content: flex-end }
+#approval-label { font-weight: 550; margin-right: .875rem }
+#approval-code { letter-spacing: .18em; max-width: 9.5rem; font-variant-numeric: tabular-nums }
+@media (max-width: 39rem) {
+  #update-confirm .facts { grid-template-columns: minmax(0, 1fr) }
+  #approval-label { display: block; margin-bottom: .5rem }
+  .update-actions .btn { flex: 1 1 auto }
+}

@@ -14,7 +14,12 @@
 </head>
 <body class="{% block body_class %}{% endblock %}">
   {% block body %}{% endblock %}
-  <aside id="update-toast" class="update-toast" hidden aria-live="polite"></aside>
+  <aside id="update-toast" class="update-toast" hidden aria-live="polite"
+         data-notify="{{ 'yes' if role == 'admin' and updates_enabled else 'no' }}">
+    <a href="/app/settings#updates">Review update</a>
+    <button type="button" aria-label="Dismiss update notice">Dismiss</button>
+  </aside>
+  <script src="/app/static/update_status.js?v={{ asset_v }}"></script>
   <script src="/app/static/update_banner.js?v={{ asset_v }}"></script>
 </body>
 </html>

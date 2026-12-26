@@ -116,10 +116,10 @@
     showStep(2);
     byId("ready-title").focus();
     const update = byId("update-note");
-    if (update && window.BeaconUpdates) {
+    if (update && data.may_check_updates && window.BeaconUpdates) {
       window.BeaconUpdates.check().then(data => {
-        if (data?.available && !window.BeaconUpdates.dismissed?.(data.latest_ref)) {
-          message("update-note", "An update is available. Review it in the dashboard.");
+        if (data?.available && !window.BeaconUpdates.dismissed?.(data.latest_sha)) {
+          message("update-note", "An update is available. Review it in Settings.");
         }
       });
     }
