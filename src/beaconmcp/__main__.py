@@ -1958,7 +1958,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         if not owner:
             return None
         current = _consent_for(owner)
-        if consent is not None and not consent.permits(current):
+        if not consent.permits(current):
             return None
         # queued writes must still have the role that authorized the request
         return client, current

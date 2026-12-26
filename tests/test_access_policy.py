@@ -53,7 +53,7 @@ async def test_real_transport_discovery_and_dispatch_follow_owner(
 ):
     stack = _build_stack(tmp_path, monkeypatch)
     from beaconmcp import auth, server
-    from beaconmcp.access import AccessPolicy
+    from beaconmcp.access import AccessPolicy, Consent
 
     auth_id = stack["client_id"]
     token = stack["token"]
@@ -62,7 +62,9 @@ async def test_real_transport_discovery_and_dispatch_follow_owner(
         connector, _ = auth.ClientStore(tmp_path / "clients.json").create_dynamic(
             owner_client_id=auth_id, registration_source="fixture", name="fixture",
         )
-        token, _ = auth._active_token_store.issue(connector)
+        token = auth._active_token_store.issue_oauth(
+            connector, refresh=True, consent=Consent(auth_id, role),
+        ).access_token
         roles[connector] = "observer" if allow_admin else "admin"
     monkeypatch.setattr(server.config.server, "access", AccessPolicy("observer", roles))
     monkeypatch.setattr(server.config, "infrastructure", {"notes": ["private annotation"]})

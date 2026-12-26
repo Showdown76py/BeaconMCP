@@ -1598,7 +1598,7 @@ class TokenStore:
 
     def authorization(
         self, token: str, *, allow_grace: bool = False,
-    ) -> tuple[str, Consent | None] | None:
+    ) -> tuple[str, Consent] | None:
         with self._guard():
             token_hash = _hash_secret(token)
             access_token = self._tokens.get(token_hash)
@@ -1616,9 +1616,8 @@ class TokenStore:
                 return None
             if access_token.revoked and not allow_grace:
                 return None
-            if access_token.name is not None:
-                return access_token.client_id, Consent.direct(access_token.client_id)
-            return access_token.client_id, access_token.consent
+            # named and in-memory dashboard tokens both belong to direct accounts
+            return access_token.client_id, access_token.consent or Consent.direct(access_token.client_id)
 
     REVOKE_GRACE_SECONDS = 8.0
 

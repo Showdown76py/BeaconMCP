@@ -125,3 +125,29 @@ async def test_http_input_required_tracks_the_authenticated_principal(tmp_path, 
         target.power_reset.assert_not_awaited()
         assert response.status_code == 400
         assert "requestState" in _body(response)["error"]["message"]
+
+
+@pytest.mark.parametrize("credential", ["internal", "named", "script"])
+async def test_direct_credentials_stay_with_their_issuing_owner(tmp_path, monkeypatch, credential):
+    stack = _build_stack(tmp_path, monkeypatch)
+    from beaconmcp import auth, server
+
+    app, owner, token = stack["app"], stack["client_id"], stack["token"]
+    registry = tmp_path / "clients.json"
+    other, _, _ = auth.ClientStore(registry).create("other")
+    store = auth._active_token_store
+    if credential == "named":
+        token, _ = store.issue(owner, name="fixture")
+    elif credential == "script":
+        token = store.issue_oauth(owner).access_token
+
+    monkeypatch.setattr(server.config.server, "access", AccessPolicy("observer", {other: "admin"}))
+    async with app.router.lifespan_context(app), _client(app) as client:
+        before = await _call(client, token, "2026-07-28", "ssh_list_sessions", {})
+        assert before.status_code == 200 and _body(before)["result"]["isError"]
+        data = json.loads(registry.read_text())
+        row = next(item for item in data["clients"] if item["client_id"] == owner)
+        row.update(owner_client_id=other, registration_source="fixture", totp_secret="")
+        registry.write_text(json.dumps(data))
+        after = await _call(client, token, "2026-07-28", "ssh_list_sessions", {})
+    assert after.status_code == 401
