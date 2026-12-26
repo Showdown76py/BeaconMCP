@@ -1851,11 +1851,12 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             code = body.get("code", "")
             redirect_uri = body.get("redirect_uri", "")
             code_verifier = body.get("code_verifier", "")
+            consent = _consent_for(owner)
             if not code_store.consume(
-                code, client_id, redirect_uri, code_verifier, consent=_consent_for(owner),
+                code, client_id, redirect_uri, code_verifier, consent=consent,
             ):
                 return JSONResponse({"error": "invalid_grant"}, status_code=400)
-            grant = token_store.issue_oauth(client_id, refresh=True)
+            grant = token_store.issue_oauth(client_id, refresh=True, consent=consent)
             auth_events.inc(kind="token", outcome="ok")
             audit.emit("auth.token.issue", client_id=client_id, grant_type=grant_type)
             return _sensitive_json({
@@ -1871,7 +1872,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             try:
                 if not presented:
                     raise RefreshTokenError("invalid")
-                grant = token_store.refresh(presented, client_id)
+                grant = token_store.refresh(presented, client_id, current=_consent_for(owner))
             except RefreshTokenError as exc:
                 auth_events.inc(kind="token", outcome=f"refresh_{exc.reason}")
                 if exc.reason == "reused":
@@ -1959,6 +1960,16 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             media_type="text/plain; version=0.0.4; charset=utf-8",
         )
 
+    def _request_identity(bearer: str) -> tuple[str, str] | None:
+        identity = token_store.authorization(bearer)
+        if identity is None:
+            return None
+        client, consent = identity
+        owner = client_store.identity_for(client, require_current=True)
+        if not owner or (consent is not None and not consent.permits(_consent_for(owner))):
+            return None
+        return client, owner
+
     async def auth_middleware(request: Request, call_next):
         path = request.url.path
         if path in (
@@ -2040,11 +2051,10 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
 
         bearer = authorization[7:]
         try:
-            client_id = token_store.validate_for_request(bearer)
-            owner_id = client_store.identity_for(client_id, require_current=True) if client_id else None
+            identity = _request_identity(bearer)
         except (auth.TokenStoreUnavailable, auth.ClientRegistryUnavailable) as exc:
             return await _auth_unavailable(request, exc)
-        if not client_id or not owner_id:
+        if identity is None:
             return JSONResponse(
                 _build_unauthorized_body(request.headers, error="invalid_token"),
                 status_code=401,
@@ -2060,6 +2070,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
         from mcp.server.auth.provider import AccessToken as MCPAccessToken
 
+        client_id, owner_id = identity
         request.scope["user"] = AuthenticatedUser(MCPAccessToken(
             token=bearer, client_id=client_id, scopes=[],
         ))
@@ -2068,10 +2079,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         # security_end_session can revoke it after responding.
         def still_active() -> bool:
             try:
-                return (
-                    token_store.validate_for_request(bearer) == client_id
-                    and client_store.identity_for(client_id, require_current=True) == owner_id
-                )
+                return _request_identity(bearer) == identity
             except (auth.TokenStoreUnavailable, auth.ClientRegistryUnavailable):
                 return False
 

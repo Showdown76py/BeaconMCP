@@ -35,6 +35,18 @@ class Consent:
     owner_id: str
     role: str
 
+    @classmethod
+    def direct(cls, client_id: str) -> Consent:
+        # direct credentials follow the account policy without a connector's ceiling
+        return cls(client_id, "admin")
+
+    def permits(self, current: Consent) -> bool:
+        return (
+            self.owner_id == current.owner_id
+            and self.role in ROLES and current.role in ROLES
+            and ROLES.index(current.role) <= ROLES.index(self.role)
+        )
+
 
 @dataclass(frozen=True)
 class Grant:

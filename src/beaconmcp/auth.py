@@ -41,7 +41,7 @@ from urllib.parse import urlparse, urlsplit
 
 import pyotp
 
-from .access import Consent
+from .access import ROLES, Consent
 from .sqlite_state import prepare_database
 
 try:
@@ -314,6 +314,7 @@ class AccessToken:
     family_id: str | None = None
     revoked: bool = False
     prefix: str = ""
+    consent: Consent | None = None
 
 
 @dataclass
@@ -329,6 +330,7 @@ class RefreshToken:
     # Shared by every token of the family and never pushed back by a
     # refresh, so a connector goes back through TOTP once a day.
     family_expires_at: float
+    consent: Consent
     # Rotated out. Kept until the family ends so a replay can be recognised
     # as reuse (and the family revoked) instead of a plain unknown token.
     used: bool = False
@@ -1108,17 +1110,40 @@ class TokenStore:
                 " family_expires_at REAL)"
             )
             with conn:
+                self._upgrade_consent(conn)
                 self._bound_legacy_sessions(conn)
                 now = time.time()
                 for table in ("named_tokens", "oauth_tokens", "refresh_tokens"):
                     conn.execute(f"DELETE FROM {table} WHERE expires_at <= ?", (now,))
-            self._reload_tokens(conn)
+                self._reload_tokens(conn)
             conn.execute("PRAGMA busy_timeout = 250")
             self._db = conn
         except (OSError, sqlite3.Error):
             if conn is not None:
                 conn.close()
+            self._tokens.clear()
+            self._oauth_tokens.clear()
+            self._refresh_tokens.clear()
             _logger.exception("token persistence disabled (db init failed)")
+
+    @staticmethod
+    def _upgrade_consent(db: sqlite3.Connection) -> None:
+        for table in ("oauth_tokens", "refresh_tokens"):
+            columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+            if ("owner_id" in columns) != ("consent_role" in columns):
+                raise sqlite3.DatabaseError("incomplete OAuth consent schema")
+            if "owner_id" not in columns:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN owner_id TEXT")
+                db.execute(f"ALTER TABLE {table} ADD COLUMN consent_role TEXT")
+
+    @staticmethod
+    def _saved_consent(client: str, owner: str | None, role: str | None) -> Consent:
+        # pre-role grants had full access but can't establish a connector's owner
+        if owner is None and role is None:
+            return Consent.direct(client)
+        if not isinstance(owner, str) or not owner or not isinstance(role, str) or role not in ROLES:
+            raise sqlite3.DatabaseError("invalid OAuth consent")
+        return Consent(owner, role)
 
     @staticmethod
     def _upgrade_named_tokens(conn: sqlite3.Connection) -> None:
@@ -1166,22 +1191,31 @@ class TokenStore:
             if client in self._unpruned_clients:
                 continue
             tokens[key] = AccessToken(key, client, expires, name=name, prefix=prefix, created_at=created)
-        for key, client, family, expires, created in db.execute(
-            "SELECT token_hash, client_id, family_id, expires_at, created_at "
+        for key, client, family, expires, created, owner, role in db.execute(
+            "SELECT token_hash, client_id, family_id, expires_at, created_at, owner_id, consent_role "
             "FROM oauth_tokens WHERE expires_at > ?", (now,),
         ):
             if client in self._unpruned_clients:
                 continue
-            oauth[key] = AccessToken(key, client, expires, created_at=created, family_id=family)
-        for key, client, family, expires, created, used, end in db.execute(
+            oauth[key] = AccessToken(
+                key, client, expires, created_at=created, family_id=family,
+                consent=self._saved_consent(client, owner, role),
+            )
+        for key, client, family, expires, created, used, end, owner, role in db.execute(
             "SELECT token_hash, client_id, family_id, expires_at, created_at, used, "
-            "family_expires_at FROM refresh_tokens WHERE expires_at > ?", (now,),
+            "family_expires_at, owner_id, consent_role FROM refresh_tokens WHERE expires_at > ?", (now,),
         ):
             if client in self._unpruned_clients:
                 continue
-            item = RefreshToken(key, client, family, expires, created, end, used=bool(used))
+            item = RefreshToken(
+                key, client, family, expires, created, end,
+                consent=self._saved_consent(client, owner, role), used=bool(used),
+            )
             old = self._refresh_tokens.get(key)
-            if used and old and old.used and old.family_id == family and old.client_id == client:
+            if (
+                used and old and old.used and old.family_id == family and old.client_id == client
+                and old.consent == item.consent
+            ):
                 item.used_at, item.replay = old.used_at, old.replay
             refresh[key] = item
 
@@ -1261,20 +1295,22 @@ class TokenStore:
             self._db.execute(sql, params)
 
     def _persist_oauth(self, at: AccessToken) -> None:
+        assert at.consent is not None
         self._db_write(
             "INSERT OR REPLACE INTO oauth_tokens "
-            "(token_hash, client_id, family_id, expires_at, created_at) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (at.token, at.client_id, at.family_id, at.expires_at, at.created_at),
+            "(token_hash, client_id, family_id, expires_at, created_at, owner_id, consent_role) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (at.token, at.client_id, at.family_id, at.expires_at, at.created_at,
+             at.consent.owner_id, at.consent.role),
         )
 
     def _persist_refresh(self, rt: RefreshToken) -> None:
         self._db_write(
             "INSERT OR REPLACE INTO refresh_tokens "
             "(token_hash, client_id, family_id, expires_at, created_at, used, "
-            "family_expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "family_expires_at, owner_id, consent_role) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (rt.token_hash, rt.client_id, rt.family_id, rt.expires_at,
-             rt.created_at, int(rt.used), rt.family_expires_at),
+             rt.created_at, int(rt.used), rt.family_expires_at, rt.consent.owner_id, rt.consent.role),
         )
 
     def issue(
@@ -1317,7 +1353,7 @@ class TokenStore:
     # --- OAuth grants --------------------------------------------------------
 
     def _mint_oauth(
-        self, client_id: str, family_id: str | None, family_expires_at: float,
+        self, client_id: str, family_id: str | None, family_expires_at: float, consent: Consent,
     ) -> OAuthGrant:
         """Mint a persisted OAuth bearer, plus a refresh token when
         ``family_id`` is given. Neither outlives ``family_expires_at``, the
@@ -1334,6 +1370,7 @@ class TokenStore:
             expires_at=access_expires_at,
             created_at=now,
             family_id=family_id,
+            consent=consent,
         )
         self._oauth_tokens[at.token] = at
         self._persist_oauth(at)
@@ -1347,6 +1384,7 @@ class TokenStore:
                 expires_at=min(now + self.refresh_token_ttl, family_expires_at),
                 created_at=now,
                 family_expires_at=family_expires_at,
+                consent=consent,
             )
             self._refresh_tokens[rt.token_hash] = rt
             self._persist_refresh(rt)
@@ -1354,22 +1392,29 @@ class TokenStore:
             access_token=access, expires_in=expires_in, refresh_token=refresh,
         )
 
-    def issue_oauth(self, client_id: str, *, refresh: bool = False) -> OAuthGrant:
+    def issue_oauth(
+        self, client_id: str, *, refresh: bool = False, consent: Consent | None = None,
+    ) -> OAuthGrant:
         """Issue a persisted OAuth access token for ``client_id``.
 
         With ``refresh=True`` (``authorization_code`` grant) a refresh token
         opening a new rotation family is issued alongside it. The family,
         and every token it will ever mint, ends ``SESSION_LIFETIME`` from now.
         """
+        if consent is not None and (not consent.owner_id or consent.role not in ROLES):
+            raise ValueError("invalid OAuth consent")
         with self._guard(write=True):
             family_id = secrets.token_hex(16) if refresh else None
             grant = self._mint_oauth(
                 client_id, family_id, time.time() + self.SESSION_LIFETIME,
+                consent or Consent.direct(client_id),
             )
             self._cleanup()
             return grant
 
-    def refresh(self, refresh_token: str, client_id: str) -> OAuthGrant:
+    def refresh(
+        self, refresh_token: str, client_id: str, *, current: Consent | None = None,
+    ) -> OAuthGrant:
         """Exchange a refresh token for a new access + refresh token pair.
 
         The presented token is rotated out. Replaying a rotated-out token
@@ -1386,7 +1431,10 @@ class TokenStore:
         with self._guard(write=True):
             now = time.time()
             rt = self._refresh_tokens.get(_hash_secret(refresh_token))
-            if rt is None or rt.client_id != client_id:
+            if (
+                rt is None or rt.client_id != client_id
+                or not rt.consent.permits(current or Consent.direct(client_id))
+            ):
                 raise RefreshTokenError("invalid")
             # Reuse is checked before the token's own idle expiry: a
             # rotated-out token replayed after its idle TTL is still a
@@ -1411,7 +1459,7 @@ class TokenStore:
                 # detect reuse past the idle timeout until the family ends
                 rt.expires_at = rt.family_expires_at
                 self._persist_refresh(rt)
-                grant = self._mint_oauth(client_id, rt.family_id, rt.family_expires_at)
+                grant = self._mint_oauth(client_id, rt.family_id, rt.family_expires_at, rt.consent)
                 rt.replay = grant
                 self._cleanup()
                 return grant
@@ -1528,6 +1576,12 @@ class TokenStore:
 
     def validate(self, token: str, *, allow_grace: bool = True) -> str | None:
         """In-flight calls retain their identity briefly for audit attribution."""
+        identity = self.authorization(token, allow_grace=allow_grace)
+        return identity[0] if identity else None
+
+    def authorization(
+        self, token: str, *, allow_grace: bool = False,
+    ) -> tuple[str, Consent | None] | None:
         with self._guard():
             token_hash = _hash_secret(token)
             access_token = self._tokens.get(token_hash)
@@ -1545,7 +1599,9 @@ class TokenStore:
                 return None
             if access_token.revoked and not allow_grace:
                 return None
-            return access_token.client_id
+            if access_token.name is not None:
+                return access_token.client_id, Consent.direct(access_token.client_id)
+            return access_token.client_id, access_token.consent
 
     REVOKE_GRACE_SECONDS = 8.0
 

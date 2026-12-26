@@ -421,3 +421,178 @@ async def test_review_expiry_is_rechecked_after_waiting_for_storage(
         )
         assert result.status_code == 400
         assert "location" not in result.headers
+
+
+async def _rotate(browser, credentials, grant):
+    return await browser.post(
+        "/oauth/token",
+        data={
+            **credentials,
+            "grant_type": "refresh_token",
+            "refresh_token": grant["refresh_token"],
+        },
+    )
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("change", ["owner", "promotion", "same", "demotion"])
+async def test_rotation_and_access_retain_the_approved_owner_and_role(
+    delegation,
+    tmp_path,
+    monkeypatch,
+    restart,
+    change,
+):
+    from test_mcp_http_stack import _INIT, _body, _handshake, _headers, _rpc
+    from test_oidc import _browser
+
+    if change == "demotion":
+        delegation.assign("admin")
+    async with _browser(delegation.app) as browser:
+        original = (
+            await _exchange(browser, delegation, await _permit(browser, delegation))
+        ).json()
+        rotated = (await _rotate(browser, delegation.credentials, original)).json()
+        assert rotated["refresh_token"] != original["refresh_token"]
+
+    if change == "owner":
+        delegation.restore_owner()
+    elif change == "promotion":
+        delegation.assign("admin")
+    elif change == "demotion":
+        delegation.assign("observer")
+    app = _build_stack(tmp_path, monkeypatch)["app"] if restart else delegation.app
+    async with app.router.lifespan_context(app), _browser(app) as browser:
+        if change in {"owner", "promotion"}:
+            responses = []
+            for grant in (original, rotated):
+                response = await browser.post(
+                    "/mcp",
+                    headers=_headers(grant["access_token"]),
+                    json=_INIT,
+                )
+                responses.append(response.status_code)
+            refreshed = await _rotate(browser, delegation.credentials, rotated)
+            assert (*responses, refreshed.status_code) == (401, 401, 400)
+            assert refreshed.json() == {"error": "invalid_grant"}
+            assert (
+                await _rotate(browser, delegation.credentials, original)
+            ).status_code == 400
+        else:
+            headers = await _handshake(browser, rotated["access_token"])
+            response = await browser.post(
+                "/mcp", headers=headers, json=_rpc("tools/list", 2)
+            )
+            names = {tool["name"] for tool in _body(response)["result"]["tools"]}
+            assert "cluster_overview" in names
+            assert not {"ssh_run", "proxmox_vm_stop"} & names
+            assert (
+                await _rotate(browser, delegation.credentials, rotated)
+            ).status_code == 200
+
+
+def _legacy_grants(path, *clients):
+    import secrets
+    import sqlite3
+    import time
+
+    from beaconmcp.auth import _hash_secret
+
+    now = time.time()
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "CREATE TABLE oauth_tokens (token_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL,"
+            " family_id TEXT, expires_at REAL NOT NULL, created_at REAL NOT NULL)"
+        )
+        db.execute(
+            "CREATE TABLE refresh_tokens (token_hash TEXT PRIMARY KEY, client_id TEXT NOT NULL,"
+            " family_id TEXT NOT NULL, expires_at REAL NOT NULL, created_at REAL NOT NULL,"
+            " used INTEGER NOT NULL DEFAULT 0, family_expires_at REAL)"
+        )
+        grants = []
+        for client in clients:
+            access, refresh, family = (secrets.token_hex(32) for _ in range(3))
+            db.execute(
+                "INSERT INTO oauth_tokens VALUES (?, ?, ?, ?, ?)",
+                (_hash_secret(access), client, family, now + 600, now),
+            )
+            db.execute(
+                "INSERT INTO refresh_tokens VALUES (?, ?, ?, ?, ?, 0, ?)",
+                (_hash_secret(refresh), client, family, now + 600, now, now + 600),
+            )
+            grants.append({"access_token": access, "refresh_token": refresh})
+        return grants
+
+
+async def test_legacy_direct_grants_survive_but_connectors_need_new_consent(
+    tmp_path, monkeypatch
+):
+    from beaconmcp.auth import ClientStore
+    from test_mcp_http_stack import _INIT, _headers
+    from test_oidc import _browser
+
+    clients = ClientStore(tmp_path / "clients.json")
+    owner, secret, _ = clients.create("owner")
+    child, child_secret = clients.create_dynamic(
+        owner_client_id=owner,
+        name="connector",
+        registration_source="fixture",
+    )
+    direct, delegated = _legacy_grants(tmp_path / "tokens.db", owner, child)
+    app = _build_stack(tmp_path, monkeypatch)["app"]
+    async with app.router.lifespan_context(app), _browser(app) as browser:
+        for grant, client, key, statuses in (
+            (direct, owner, secret, (200, 200)),
+            (delegated, child, child_secret, (401, 400)),
+        ):
+            accepted = await browser.post(
+                "/mcp", headers=_headers(grant["access_token"]), json=_INIT
+            )
+            refreshed = await _rotate(
+                browser, {"client_id": client, "client_secret": key}, grant
+            )
+            assert (accepted.status_code, refreshed.status_code) == statuses
+
+
+def test_partial_consent_schema_does_not_commit_an_unusable_migration(tmp_path):
+    import sqlite3
+
+    from beaconmcp.auth import TokenStore, TokenStoreUnavailable
+
+    path = tmp_path / "tokens.db"
+    _legacy_grants(path, "fixture")
+    with sqlite3.connect(path) as db:
+        db.execute("ALTER TABLE refresh_tokens ADD COLUMN owner_id TEXT")
+    with pytest.raises(TokenStoreUnavailable):
+        TokenStore(path, require_persistence=True)
+    with sqlite3.connect(path) as db:
+        assert len(db.execute("PRAGMA table_info(oauth_tokens)").fetchall()) == 5
+        assert len(db.execute("PRAGMA table_info(refresh_tokens)").fetchall()) == 8
+        for table in ("oauth_tokens", "refresh_tokens"):
+            assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (1,)
+
+
+@pytest.mark.parametrize("table", ["oauth_tokens", "refresh_tokens"])
+async def test_invalid_persisted_consent_cannot_be_read_as_a_direct_grant(
+    delegation, table
+):
+    import sqlite3
+
+    from beaconmcp.auth import TokenStore, TokenStoreUnavailable
+    from test_mcp_http_stack import _INIT, _headers
+    from test_oidc import _browser
+
+    async with _browser(delegation.app) as browser:
+        grant = (
+            await _exchange(browser, delegation, await _permit(browser, delegation))
+        ).json()
+        with sqlite3.connect(delegation.path) as db:
+            db.execute(f"UPDATE {table} SET consent_role = 'unknown'")
+        response = await browser.post(
+            "/mcp", headers=_headers(grant["access_token"]), json=_INIT
+        )
+        assert response.status_code == 503
+        assert response.json() == {"error": "temporarily_unavailable"}
+        assert response.headers["cache-control"] == "no-store"
+    with pytest.raises(TokenStoreUnavailable):
+        TokenStore(delegation.path, require_persistence=True)
