@@ -879,7 +879,10 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             role=_role(session),
             can_list_sessions=allows(_role(session), "ssh_list_sessions"),
             version=__version__,
-            confirmation_tools=sorted(t for t in confirm.active_tools() if allows(_role(session), t)),
+            confirmation_tools=sorted(
+                name for name in confirm.active_tools() if allows(_role(session), name)
+                and (deps.console.tools is None or name in deps.console.tools)
+            ),
             remote_mode=deps.mcp_mode == "remote",
             tracking=deps.usage is not None,
             updates_enabled=deps.updates_enabled,

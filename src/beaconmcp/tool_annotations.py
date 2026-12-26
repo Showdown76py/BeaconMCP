@@ -25,7 +25,31 @@ fails on a tool without one and on an entry without a tool.
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 from mcp.types import ToolAnnotations
+
+if TYPE_CHECKING:
+    from .config import Config
+
+
+_SSH_TRANSFERS = {
+    "proxmox_upload_file", "proxmox_download_file", "proxmox_upload_link",
+    "proxmox_download_link", "proxmox_fetch_url",
+}
+
+
+def configured(name: str, config: Config) -> bool:
+    if name.startswith(("proxmox_", "cluster_", "vm_")):
+        return bool(config.pve_nodes) and (name not in _SSH_TRANSFERS or config.ssh_available)
+    if name.startswith("ssh_"):
+        return config.ssh_available
+    if name.startswith("bmc_"):
+        return bool(config.bmc_devices)
+    if name.startswith("beaconmcp_"):
+        updates = config.features.updates
+        return updates.enabled and (name != "beaconmcp_self_update" or updates.allow_self_update)
+    return name == "security_end_session"
 
 
 def _read(*, open_world: bool = False) -> ToolAnnotations:

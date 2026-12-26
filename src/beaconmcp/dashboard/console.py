@@ -8,6 +8,7 @@ from typing import Any
 from ..bmc.diagnostics import power_snapshot
 from ..config import Config
 from ..proxmox.client import valid_upid
+from ..tool_annotations import TOOL_ANNOTATIONS, configured
 
 
 @dataclass(frozen=True)
@@ -18,6 +19,7 @@ class ConsoleConfig:
     profile: str = "default"
     strict: bool = False
     tls_unverified: tuple[str, ...] = ()
+    tools: frozenset[str] | None = None
 
     @classmethod
     def from_config(cls, config: Config) -> ConsoleConfig:
@@ -34,6 +36,7 @@ class ConsoleConfig:
             profile="custom" if config.server.confirm_tools is not None else config.server.confirm_profile,
             strict=config.server.confirm_strict,
             tls_unverified=tuple(unverified),
+            tools=frozenset(name for name in TOOL_ANNOTATIONS if configured(name, config)),
         )
 
     def read_call(self, body: dict[str, Any]) -> tuple[str, dict[str, Any]] | None:
