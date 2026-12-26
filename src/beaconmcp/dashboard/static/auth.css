@@ -544,7 +544,7 @@ body.auth-journey:has(.auth-theme:not([hidden])) {
   color: var(--fg-mid);
 }
 
-.auth-journey #step-done h2 {
+.auth-journey #review-title {
   border-top: 1px solid var(--border);
   padding-top: 20px;
   margin-top: 20px;
@@ -552,10 +552,13 @@ body.auth-journey:has(.auth-theme:not([hidden])) {
   letter-spacing: -.015em;
 }
 
+.auth-journey #review-title:not([hidden]) + .auth-scope {
+  margin-top: 12px;
+}
+
 .auth-journey #redirect-check {
-  padding: 0;
-  border: 0;
-  margin-top: 6px;
+  padding-bottom: 0;
+  border-bottom: 0;
 }
 
 .auth-journey .rc-host {

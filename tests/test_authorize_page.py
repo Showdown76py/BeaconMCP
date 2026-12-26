@@ -94,6 +94,20 @@ def test_approved_shows_done_step() -> None:
     assert 'id="step-verify" hidden' in page and 'value="t1"' in page
 
 
+def test_review_starts_before_the_granted_scope_in_both_flows() -> None:
+    challenge = _markup_controls(_render())
+    assert "hidden" in challenge["review-title"][1]
+    page = _render(approved=True, ticket="t1", role="operator")
+    controls = _markup_controls(page)
+    assert "hidden" not in controls["review-title"][1]
+    assert page.index('id="review-title"') < page.index("Requested access · Operator")
+    for control in ("review-title", "finish-btn"):
+        references = controls[control][1]["aria-describedby"].split()
+        assert {"scope-title", "scope-items", "redirect-host"} <= set(references)
+        assert all(ref in controls for ref in references)
+    assert "decision-help" in controls["deny-btn"][1]["aria-describedby"].split()
+
+
 def test_approval_screen_shows_redirect_host() -> None:
     page = _render(
         approved=True,

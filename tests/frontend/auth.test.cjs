@@ -14,7 +14,7 @@ const settle = () => new Promise(resolve => setImmediate(resolve));
 function review({ answer = {}, params = {}, signIn, locked = false } = {}) {
   const elements = {};
   const field = id => elements[id] ??= {
-    hidden: ["step-done", "auth-error", "passkey-block", "passkey-add-block"].includes(id),
+    hidden: ["review-title", "step-done", "auth-error", "passkey-block", "passkey-add-block"].includes(id),
     disabled: id === "totp" && locked,
     textContent: "", value: "",
     addEventListener(type, handler) { this[type] = handler; },
@@ -52,6 +52,7 @@ test("one submission carries all parameters and gives both decisions the same ti
   assert.equal(field("ticket").value, approved.ticket);
   assert.equal(field("deny-ticket").value, approved.ticket);
   assert.equal(field("step-done").hidden, false);
+  assert.equal(field("review-title").hidden, false);
   assert.equal(field("review-title").focused, true);
   assert.equal(field("finish-btn").focused, undefined);
 });
@@ -61,6 +62,7 @@ test("incomplete verification never opens review", async () => {
   submit();
   await settle();
   assert.equal(field("step-done").hidden, true);
+  assert.equal(field("review-title").hidden, true);
   assert.equal(field("finish-btn").disabled, true);
   assert.equal(field("auth-error").hidden, false);
   assert.equal(field("verify-btn").disabled, false);

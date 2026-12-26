@@ -59,7 +59,9 @@
     if (addKey) byId("passkey-add-block").hidden = !canUseKey || !result.passkeys_enabled;
     challenge.hidden = true;
     review.hidden = false;
-    byId("review-title").focus();
+    const title = byId("review-title");
+    title.hidden = false;
+    title.focus();
   }
 
   async function submitCode(params) {

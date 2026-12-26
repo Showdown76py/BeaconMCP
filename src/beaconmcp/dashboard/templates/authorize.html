@@ -31,10 +31,12 @@
     <div class="auth-request">
       {% if logo_url %}<img src="{{ logo_url }}" width="36" height="36" alt="">{% endif %}
       <div>
-        <h1>Connect {{ client_name }}</h1>
+        <h1 id="request-title">Connect {{ client_name }}</h1>
         <p>{{ kinds|join(" · ") or "BeaconMCP" }}</p>
       </div>
     </div>
+    <h2 tabindex="-1" id="review-title" aria-describedby="request-title scope-title scope-items redirect-help redirect-host"
+        {% if not approved %}hidden{% endif %}>{{ "SSO sign-in confirmed" if via_oidc else "Two-factor confirmed" }}</h2>
     <p class="auth-scope" id="scope-title">Requested access{% if approved and role %} · {{ role|capitalize }}{% endif %}</p>
     <ul class="auth-permissions" id="scope-items">
       {% for item in permissions %}<li>{{ item }}</li>{% endfor %}
@@ -82,9 +84,8 @@
     </section>
 
     <section id="step-done"{% if not approved %} hidden{% endif %}>
-      <h2 tabindex="-1" id="review-title">{{ "SSO sign-in confirmed" if via_oidc else "Two-factor confirmed" }}</h2>
       <div class="auth-destination" id="redirect-check">
-        <p>Allow access only if you recognize this destination.</p>
+        <p id="redirect-help">Allow access only if you recognize this destination.</p>
         <div class="rc-host" id="redirect-host">{{ destination }}</div>
         {{ callback() }}
         <p>Client ID <code>{{ client_id }}</code></p>
@@ -97,15 +98,16 @@
         <form method="post" action="/oauth/authorize/finalize" id="finish-form">
           <input type="hidden" name="ticket" id="ticket" value="{{ ticket }}">
           <input type="hidden" name="decision" value="allow">
-          <button type="submit" class="auth-primary" id="finish-btn">Allow access</button>
+          <button type="submit" class="auth-primary" id="finish-btn"
+                  aria-describedby="request-title scope-title scope-items redirect-help redirect-host">Allow access</button>
         </form>
         <form method="post" action="/oauth/authorize/finalize" id="deny-form">
           <input type="hidden" name="ticket" id="deny-ticket" value="{{ ticket }}">
           <input type="hidden" name="decision" value="deny">
-          <button type="submit" class="auth-secondary" id="deny-btn">Deny</button>
+          <button type="submit" class="auth-secondary" id="deny-btn" aria-describedby="decision-help redirect-host">Deny</button>
         </form>
       </div>
-      <p class="auth-note">Both choices return you to the client. If you don’t recognize it, close this tab.</p>
+      <p class="auth-note" id="decision-help">Both choices return you to the client. If you don’t recognize it, close this tab.</p>
       {% if passkeys_on %}
       <div id="passkey-add-block" hidden>
         <button type="button" class="auth-link" id="add-passkey-btn" aria-describedby="passkey-add-hint">Add a passkey</button>
