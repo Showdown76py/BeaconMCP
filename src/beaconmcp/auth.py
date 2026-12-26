@@ -41,6 +41,7 @@ from urllib.parse import urlparse, urlsplit
 
 import pyotp
 
+from .access import Consent
 from .sqlite_state import prepare_database
 
 try:
@@ -371,6 +372,7 @@ class AuthCode:
     code_challenge: str
     code_challenge_method: str
     expires_at: float
+    consent: Consent | None = None
 
 
 def _hash_secret(secret: str) -> str:
@@ -965,7 +967,9 @@ class ClientStore:
             self._save()
         return client_id, client_secret
 
-    def bind_owner(self, client_id: str, owner_client_id: str) -> bool:
+    def bind_owner(
+        self, client_id: str, owner_client_id: str, *, expires_at: float | None = None,
+    ) -> bool:
         """give an unowned open dcr client to an sso user. true when it is
         (now or already) owned by ``owner_client_id``."""
         with self._transaction():
@@ -974,6 +978,7 @@ class ClientStore:
             if (
                 client is None or not client.is_open_dcr or owner is None
                 or owner.is_connector or not owner.is_sso_user
+                or (expires_at is not None and time.time() >= expires_at)
             ):
                 return False
             if client.owner_client_id is None:
@@ -1605,6 +1610,8 @@ class CodeStore:
         redirect_uri: str,
         code_challenge: str,
         code_challenge_method: str,
+        *,
+        consent: Consent | None = None,
     ) -> str:
         code = secrets.token_urlsafe(32)
         self._codes[code] = AuthCode(
@@ -1614,6 +1621,7 @@ class CodeStore:
             code_challenge=code_challenge,
             code_challenge_method=code_challenge_method,
             expires_at=time.time() + self.CODE_TTL,
+            consent=consent,
         )
         self._cleanup()
         return code
@@ -1624,6 +1632,8 @@ class CodeStore:
         client_id: str,
         redirect_uri: str,
         code_verifier: str,
+        *,
+        consent: Consent | None = None,
     ) -> bool:
         """Validate and one-time consume a code.
 
@@ -1634,7 +1644,7 @@ class CodeStore:
             return False
         if time.time() >= auth_code.expires_at:
             return False
-        if auth_code.client_id != client_id:
+        if auth_code.client_id != client_id or auth_code.consent != consent:
             return False
         if auth_code.redirect_uri != redirect_uri:
             return False

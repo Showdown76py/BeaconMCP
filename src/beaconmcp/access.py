@@ -31,6 +31,12 @@ class AccessPolicy:
 
 
 @dataclass(frozen=True)
+class Consent:
+    owner_id: str
+    role: str
+
+
+@dataclass(frozen=True)
 class Grant:
     client_id: str
     owner_id: str

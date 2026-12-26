@@ -680,6 +680,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     import sqlite3
     import uvicorn
     from contextlib import asynccontextmanager
+    from dataclasses import dataclass
     from starlette.applications import Starlette
     from starlette.middleware import Middleware
     from starlette.middleware.base import BaseHTTPMiddleware
@@ -946,43 +947,26 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             None,
         )
 
-    # single-use tickets die on restart and the 60 s code TTL starts only on approval
-    pending_authorizations: dict[str, tuple[dict[str, str], float, bool]] = {}
-    PENDING_AUTHORIZATION_TTL = 600.0
+    def _consent_for(owner_id: str) -> access.Consent:
+        policy = config.server.access
+        return access.Consent(owner_id, policy.role(owner_id) if policy else "admin")
 
-    # bind the sso owner only on approval and keep it out of the browser
-    pending_binds: dict[str, str] = {}
+    @dataclass(frozen=True)
+    class _Review:
+        params: dict[str, str]
+        expires_at: float
+        consent: access.Consent
+        via_oidc: bool
+        bind_owner: bool
+
+    # single-use tickets die on restart and the 60 s code TTL starts only on approval
+    pending_authorizations: dict[str, _Review] = {}
+    PENDING_AUTHORIZATION_TTL = 600.0
 
     def _prune_pending() -> None:
         now = time.time()
-        for key in [k for k, (_, exp, _) in pending_authorizations.items() if now >= exp]:
+        for key in [k for k, entry in pending_authorizations.items() if now >= entry.expires_at]:
             del pending_authorizations[key]
-        for key in [k for k in pending_binds if k not in pending_authorizations]:
-            del pending_binds[key]
-
-    def _issue_pending(normalized: dict[str, str], *, via_oidc: bool = False) -> tuple[str, float]:
-        _prune_pending()
-        ticket = secrets.token_urlsafe(32)
-        expires_at = time.time() + PENDING_AUTHORIZATION_TTL
-        pending_authorizations[ticket] = (dict(normalized), expires_at, via_oidc)
-        return ticket, expires_at
-
-    def _consume_pending(ticket: str) -> dict[str, str] | None:
-        _prune_pending()
-        entry = pending_authorizations.pop(ticket, None)
-        if entry is None:
-            return None
-        params, expires_at, _ = entry
-        return params if time.time() < expires_at else None
-
-    def _peek_pending(ticket: str) -> tuple[dict[str, str], bool] | None:
-        """Read a ticket without spending it (passkey enrolment mid-screen)."""
-        _prune_pending()
-        entry = pending_authorizations.get(ticket)
-        if entry is None:
-            return None
-        params, expires_at, via_oidc = entry
-        return (params, via_oidc) if time.time() < expires_at else None
 
     def _passkey_owner(client_id: str) -> str:
         """Client whose passkeys guard ``client_id``.
@@ -1076,13 +1060,10 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     def _wants_json_authorize(request: Request) -> bool:
         return request.headers.get("x-beaconmcp-mode", "") == "json"
 
-    def _review_role(client_id: str, ticket: str | None) -> str | None:
-        if config.server.access is None:
-            return "admin"
-        if not ticket:
-            return None
-        owner = pending_binds.get(ticket) or client_store.identity_for(client_id)
-        return config.server.access.role(owner) if owner else None
+    def _review_role(ticket: str | None) -> str | None:
+        if ticket:
+            return pending_authorizations[ticket].consent.role
+        return "admin" if config.server.access is None else None
 
     def _permission_context() -> dict:
         return {
@@ -1133,7 +1114,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             client_name=identity.name if identity.key else client_name,
             logo_url=logo_url,
             redirect_uri=redirect_uri,
-            role=_review_role(client_id, ticket),
+            role=_review_role(ticket),
             **_permission_context(),
             params=normalized,
             banner=banner,
@@ -1159,7 +1140,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         logging.getLogger("beaconmcp.auth").error("authentication storage unavailable")
         return _sensitive_json({"error": "temporarily_unavailable"}, status_code=503)
 
-    def _authorize_redirect(normalized: dict[str, str]) -> Response:
+    def _authorize_redirect(normalized: dict[str, str], consent: access.Consent) -> Response:
         """Mint the authorization code and bounce back to the OAuth client."""
         redirect_uri = normalized["redirect_uri"]
         code = code_store.issue(
@@ -1167,6 +1148,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             redirect_uri,
             normalized["code_challenge"],
             normalized["code_challenge_method"],
+            consent=consent,
         )
         return _authorization_callback(normalized, {"code": code})
 
@@ -1182,15 +1164,23 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         })
 
     def _authorize_approved(
-        request: Request, normalized: dict[str, str], *, as_json: bool = False,
+        request: Request, normalized: dict[str, str], *, verified_owner: str | None,
+        as_json: bool = False,
         bind_owner: str | None = None, via_oidc: bool = False,
     ) -> Response:
-        ticket, ticket_expires_at = _issue_pending(normalized, via_oidc=via_oidc)
-        if bind_owner is not None:
-            pending_binds[ticket] = bind_owner
+        current = client_store.identity_for(normalized["client_id"], require_current=True)
+        owner = bind_owner or verified_owner
+        if not owner or (current != owner and not (current is None and bind_owner)):
+            return _sensitive_json({"error": "access_denied"}, status_code=403)
+        _prune_pending()
+        ticket = secrets.token_urlsafe(32)
+        ticket_expires_at = time.time() + PENDING_AUTHORIZATION_TTL
+        pending_authorizations[ticket] = _Review(
+            dict(normalized), ticket_expires_at, _consent_for(owner), via_oidc, bind_owner is not None,
+        )
         access_expires_at = time.time() + TokenStore.TOKEN_TTL
         if as_json or _wants_json_authorize(request):
-            role = _review_role(normalized["client_id"], ticket)
+            role = _review_role(ticket)
             return _sensitive_json({
                 "ok": True,
                 "role": role.capitalize() if role else None,
@@ -1272,6 +1262,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             )
 
         code_totp = body.get("totp", "")
+        owner = client_store.identity_for(client_id, require_current=True)
         totp_result = await asyncio.to_thread(client_store.check_totp, client_id, code_totp)
         if totp_result is not TotpResult.OK:
             # A replayed code is the operator re-submitting one they already
@@ -1293,7 +1284,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             )
         totp_record_success(client_id, ip)
         audit.emit("auth.authorize.2fa", client_id=client_id, ip=ip)
-        return _authorize_approved(request, normalized)
+        return _authorize_approved(request, normalized, verified_owner=owner)
 
     async def oauth_authorize_finalize(request: Request) -> Response:
         native = "text/html" in request.headers.get("accept", "") and not _wants_json_authorize(request)
@@ -1316,10 +1307,11 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         tickets = form.getlist("ticket")
         ticket_raw = tickets[0] if len(tickets) == 1 else ""
         ticket = ticket_raw.strip() if isinstance(ticket_raw, str) else ""
-        bind_owner = pending_binds.pop(ticket, None) if ticket else None
-        normalized = _consume_pending(ticket) if ticket else None
-        if normalized is None:
+        _prune_pending()
+        review = pending_authorizations.pop(ticket, None)
+        if review is None:
             return failed("invalid_request", "This approval expired or was already used.", 400)
+        normalized = review.params
         # older review pages sent just a ticket
         decisions = form.getlist("decision")
         if decisions not in ([], ["allow"], ["deny"]):
@@ -1329,6 +1321,8 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         client_id = normalized["client_id"]
         try:
             await asyncio.to_thread(client_store.read_current)
+            if time.time() >= review.expires_at:
+                return failed("invalid_request", "This approval expired. Start again.", 400)
             _, invalid = _validate_authorize_params(request, normalized)
             if invalid is not None:
                 if native:
@@ -1339,16 +1333,24 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 audit.emit("auth.authorize.denied", client_id=client_id, ip=_ip(request))
                 return _authorization_callback(normalized, {"error": "access_denied"})
 
-            if bind_owner is not None:
-                bound = await asyncio.to_thread(client_store.bind_owner, client_id, bind_owner)
+            owner = review.consent.owner_id
+            if _consent_for(owner) != review.consent:
+                return failed("access_denied", "Permissions changed. Start again.", 403)
+            if review.bind_owner:
+                bound = await asyncio.to_thread(
+                    client_store.bind_owner, client_id, owner, expires_at=review.expires_at,
+                )
                 if not bound:
-                    return failed("access_denied", "This connector belongs to another account.", 403)
-            if client_store.identity_for(client_id) is None:
-                return failed("access_denied", "This client no longer has an active owner.", 403)
+                    return failed("access_denied", "This connector is unavailable for this account.", 403)
+            current = client_store.identity_for(client_id, require_current=True)
+            if current != owner or _consent_for(owner) != review.consent:
+                return failed("access_denied", "The owner or permissions changed. Start again.", 403)
+            if time.time() >= review.expires_at:
+                return failed("invalid_request", "This approval expired. Start again.", 400)
         except auth.ClientRegistryUnavailable:
             audit.emit(
                 "auth.authorize.fail", client_id=client_id, ip=_ip(request),
-                reason="oidc:registry_unavailable" if bind_owner else "registry_unavailable",
+                reason="oidc:registry_unavailable" if review.bind_owner else "registry_unavailable",
             )
             return failed(
                 "temporarily_unavailable", "Authorization is temporarily unavailable.", 503,
@@ -1357,7 +1359,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             "auth.authorize.ok", client_id=normalized["client_id"],
             ip=client_ip(request, tuple(config.server.trusted_proxies)),
         )
-        return _authorize_redirect(normalized)
+        return _authorize_redirect(normalized, review.consent)
 
     # --- sso (OIDC) on the authorize page --------------------------------
 
@@ -1466,6 +1468,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             return _fail("invalid", "SSO sign-in failed. Try signing in again.")
 
         try:
+            owner = client_store.identity_for(client_id, require_current=True)
             rule, bind_owner = _sso_rule_for(client_id, claims)
         except auth.ClientRegistryUnavailable:
             response = _fail(
@@ -1491,7 +1494,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             sub=str(claims.get("sub")), rule=rule, ip=ip,
         )
         response = _authorize_approved(
-            request, normalized, bind_owner=bind_owner, via_oidc=True,
+            request, normalized, verified_owner=owner, bind_owner=bind_owner, via_oidc=True,
         )
         response.delete_cookie(OIDC_COOKIE, path=OIDC_COOKIE_PATH)
         return response
@@ -1689,22 +1692,25 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             "auth.authorize.2fa", client_id=client_id, via="passkey",
             ip=client_ip(request, tuple(config.server.trusted_proxies)),
         )
-        return _authorize_approved(request, normalized, as_json=True)
+        return _authorize_approved(request, normalized, verified_owner=record.client_id, as_json=True)
 
     async def _passkey_registration_owner(ticket: str) -> str | Response:
         if ticket in pending_authorizations:
             await asyncio.to_thread(client_store.read_current)
         # final consent can spend the ticket while the registry is being read
-        pending = _peek_pending(ticket)
+        _prune_pending()
+        pending = pending_authorizations.get(ticket)
         if pending is None:
             return JSONResponse(
                 {"ok": False, "error": "This approval expired. Start again."},
                 status_code=400,
             )
-        normalized, via_oidc = pending
-        client_id = normalized["client_id"]
-        owner = client_store.identity_for(client_id)
-        if via_oidc or owner is None or not _builtin_factors(client_id):
+        client_id = pending.params["client_id"]
+        owner = client_store.identity_for(client_id, require_current=True)
+        if (
+            pending.via_oidc or owner is None or _consent_for(owner) != pending.consent
+            or not _builtin_factors(client_id)
+        ):
             return JSONResponse(
                 {"ok": False, "error": "Passkey registration is unavailable for this account."},
                 status_code=403,
@@ -1787,9 +1793,10 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
 
         await asyncio.to_thread(client_store.read_current)
         client = client_store.get(client_id)
+        owner = client_store.identity_for(client_id, require_current=True)
         if (
             client is None or not client_store.verify(client_id, client_secret)
-            or client_store.identity_for(client_id) is None
+            or owner is None
         ):
             auth_events.inc(kind="token", outcome="invalid_client")
             audit.emit("auth.token.fail", client_id=client_id, reason="invalid_client")
@@ -1844,7 +1851,9 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             code = body.get("code", "")
             redirect_uri = body.get("redirect_uri", "")
             code_verifier = body.get("code_verifier", "")
-            if not code_store.consume(code, client_id, redirect_uri, code_verifier):
+            if not code_store.consume(
+                code, client_id, redirect_uri, code_verifier, consent=_consent_for(owner),
+            ):
                 return JSONResponse({"error": "invalid_grant"}, status_code=400)
             grant = token_store.issue_oauth(client_id, refresh=True)
             auth_events.inc(kind="token", outcome="ok")

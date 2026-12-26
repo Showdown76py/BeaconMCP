@@ -265,3 +265,159 @@ def test_awaiting_registration_cannot_be_bound_after_its_deadline(
     store.create_open_dcr(name="next")
     assert store.get(client) is None
     assert store.identity_for(owned) == owner
+
+
+@pytest.fixture
+def delegation(tmp_path, monkeypatch):
+    import json
+
+    from beaconmcp.access import AccessPolicy
+    from beaconmcp.auth import ClientStore
+    from test_oauth_targets import _challenge
+    from test_oidc import _authorize_params
+
+    registry = tmp_path / "clients.json"
+    store = ClientStore(registry)
+    owner, _, seed = store.create("owner")
+    other, _, _ = store.create("other")
+    client, secret = store.create_dynamic(
+        owner_client_id=owner,
+        name="connector",
+        registration_source="fixture",
+    )
+    app = _build_stack(tmp_path, monkeypatch)["app"]
+    from beaconmcp import server
+
+    def assign(role):
+        monkeypatch.setattr(
+            server.config.server, "access", AccessPolicy("observer", {owner: role})
+        )
+
+    def restore_owner():
+        content = json.loads(registry.read_text())
+        connector = next(
+            row for row in content["clients"] if row["client_id"] == client
+        )
+        connector["owner_client_id"] = other
+        registry.write_text(json.dumps(content))
+
+    assign("observer")
+    verifier = "x" * 43
+    return SimpleNamespace(
+        app=app,
+        owner=owner,
+        client=client,
+        seed=seed,
+        assign=assign,
+        restore_owner=restore_owner,
+        verifier=verifier,
+        path=tmp_path / "tokens.db",
+        credentials={"client_id": client, "client_secret": secret},
+        params={**_authorize_params(client), "code_challenge": _challenge(verifier)},
+    )
+
+
+async def _permit(browser, delegation):
+    from test_consent import FINALIZE, _verify
+
+    ticket = await _verify(browser, delegation.params, delegation.seed)
+    response = await browser.post(
+        FINALIZE, data={"ticket": ticket, "decision": "allow"}
+    )
+    assert response.status_code == 302
+    from urllib.parse import parse_qs, urlsplit
+
+    return parse_qs(urlsplit(response.headers["location"]).query)["code"][0]
+
+
+async def _exchange(browser, delegation, code):
+    return await browser.post(
+        "/oauth/token",
+        data={
+            **delegation.credentials,
+            "grant_type": "authorization_code",
+            "code": code,
+            "code_verifier": delegation.verifier,
+            "redirect_uri": delegation.params["redirect_uri"],
+        },
+    )
+
+
+@pytest.mark.parametrize("change", ["owner", "role"])
+async def test_review_cannot_accept_a_different_owner_or_role(delegation, change):
+    from test_consent import FINALIZE, _verify
+    from test_oidc import _browser
+
+    async with _browser(delegation.app) as browser:
+        ticket = await _verify(browser, delegation.params, delegation.seed)
+        if change == "owner":
+            delegation.restore_owner()
+        else:
+            delegation.assign("admin")
+        result = await browser.post(
+            FINALIZE, data={"ticket": ticket, "decision": "allow"}
+        )
+        assert result.status_code == 403
+        assert "location" not in result.headers
+        assert result.headers["cache-control"] == "no-store"
+        assert (
+            await browser.post(FINALIZE, data={"ticket": ticket})
+        ).status_code == 400
+
+
+@pytest.mark.parametrize("change", ["owner", "role"])
+async def test_exchange_cannot_inherit_a_different_owner_or_role(delegation, change):
+    from test_oidc import _browser
+
+    async with _browser(delegation.app) as browser:
+        code = await _permit(browser, delegation)
+        if change == "owner":
+            delegation.restore_owner()
+        else:
+            delegation.assign("admin")
+        refused = await _exchange(browser, delegation, code)
+        assert refused.status_code == 400
+        assert refused.json() == {"error": "invalid_grant"}
+        delegation.assign("observer")
+        assert (await _exchange(browser, delegation, code)).status_code == 400
+
+
+async def test_enrollment_cannot_follow_a_reassigned_connector(delegation):
+    from test_consent import _verify
+    from test_oidc import _browser
+
+    async with _browser(delegation.app) as browser:
+        browser.headers["X-Forwarded-Proto"] = "https"
+        ticket = await _verify(browser, delegation.params, delegation.seed)
+        delegation.restore_owner()
+        refused = await browser.post(
+            "/oauth/passkey/register/options", json={"ticket": ticket}
+        )
+        assert refused.status_code == 403
+        assert "options" not in refused.json()
+
+
+async def test_review_expiry_is_rechecked_after_waiting_for_storage(
+    delegation, monkeypatch
+):
+    import time
+
+    from beaconmcp.auth import ClientStore
+    from test_consent import FINALIZE, _verify
+    from test_oidc import _browser
+
+    async with _browser(delegation.app) as browser:
+        ticket = await _verify(browser, delegation.params, delegation.seed)
+        read = ClientStore.read_current
+        later = time.time() + 601
+
+        def delayed(store):
+            read(store)
+            monkeypatch.setattr(time, "time", lambda: later)
+
+        monkeypatch.setattr(ClientStore, "read_current", delayed)
+        result = await browser.post(
+            FINALIZE, data={"ticket": ticket, "decision": "allow"}
+        )
+        assert result.status_code == 400
+        assert "location" not in result.headers
