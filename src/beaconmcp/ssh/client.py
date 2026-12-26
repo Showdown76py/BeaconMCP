@@ -11,7 +11,7 @@ from contextlib import asynccontextmanager
 from contextvars import Context
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, TextIO
 from weakref import WeakValueDictionary
 
 import anyio
@@ -19,6 +19,11 @@ import asyncssh
 
 from ..config import Config, SSHHost
 from ..utils import session_owner
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 
 class SSHNotConfiguredError(Exception):
@@ -182,29 +187,62 @@ def _known_host_pattern(host: str, port: int) -> str:
     return host if port == 22 else f"[{host}]:{port}"
 
 
-def _pinned_keys(path: str, host: str, port: int) -> list[asyncssh.SSHKey]:
-    """Keys recorded in the managed file for exactly ``host`` on ``port``.
-
-    asyncssh's own matching retries a non-22 port without the port, so a
-    ``[host]:2222`` target would be checked against the key of ``host`` on
-    port 22, which is often a different machine behind the same NAT address.
-    """
-    if not os.path.isfile(path):
-        return []
-    pattern = _known_host_pattern(host, port)
+def _read_pins(file: TextIO, pattern: str) -> tuple[list[asyncssh.SSHKey], bool]:
+    # asyncssh would retry an unmatched nonstandard port against port 22
     keys: list[asyncssh.SSHKey] = []
-    with open(path, encoding="utf-8") as f:
-        for raw in f:
-            parts = raw.split()
-            if len(parts) < 3 or parts[0].startswith(("#", "@")):
-                continue
-            if pattern not in parts[0].split(","):
-                continue
+    terminated = True
+    for raw in file:
+        terminated = raw.endswith("\n")
+        parts = raw.split()
+        if not parts or parts[0].startswith("#"):
+            continue
+        if len(parts) < 3 or any(c in parts[0] for c in "@|*!?"):
+            raise ValueError
+        if pattern.lower() in parts[0].lower().split(","):
+            keys.append(asyncssh.import_public_key(f"{parts[1]} {parts[2]}"))
+    return keys, terminated
+
+
+def _pinned_keys(
+    path: str, host: str, port: int, *, first: asyncssh.SSHKey | None = None,
+) -> list[asyncssh.SSHKey]:
+    pattern = _known_host_pattern(host, port)
+    flags = os.O_RDONLY if first is None else os.O_RDWR | os.O_CREAT | os.O_APPEND
+    try:
+        if not hasattr(os, "O_NOFOLLOW") and os.path.islink(path):
+            raise ValueError
+        if first is not None:
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True, mode=0o700)
+        with _tofu_lock:
             try:
-                keys.append(asyncssh.import_public_key(f"{parts[1]} {parts[2]}"))
-            except (asyncssh.KeyImportError, ValueError):
-                continue
-    return keys
+                fd = os.open(path, flags | _LOCAL_FILE_FLAGS, 0o600)
+            except FileNotFoundError:
+                if first is None:
+                    return []
+                raise
+            with os.fdopen(fd, "r" if first is None else "a+", encoding="utf-8") as file:
+                info = os.fstat(fd)
+                writable = os.name == "posix" and info.st_mode & 0o022
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or writable:
+                    raise ValueError
+                if fcntl is not None:
+                    # a concurrent CLI check can reach the same host as the service
+                    lock = fcntl.LOCK_SH if first is None else fcntl.LOCK_EX
+                    fcntl.flock(fd, lock | fcntl.LOCK_NB)
+                file.seek(0)
+                keys, terminated = _read_pins(file, pattern)
+                if not keys and first is not None:
+                    algorithm, data, *_ = first.export_public_key("openssh").decode().split()
+                    prefix = "" if terminated else "\n"
+                    file.write(f"{prefix}{pattern} {algorithm} {data}\n")
+                    file.flush()
+                    os.fsync(fd)
+                    keys.append(first)
+                return keys
+    except (OSError, ValueError, asyncssh.KeyImportError) as exc:
+        raise SSHHostResolutionError(
+            "Cannot verify the managed SSH host keys. Check ssh_known_hosts, its permissions and any concurrent edits."
+        ) from exc
 
 
 class _TofuClient(asyncssh.SSHClient):
@@ -224,20 +262,9 @@ class _TofuClient(asyncssh.SSHClient):
         self.changed = False
 
     def validate_host_public_key(self, host: str, addr: str, port: int, key) -> bool:
-        with _tofu_lock:
-            pinned = _pinned_keys(self._path, self._host, self._port)
-            if key in pinned:
-                return True
-            if pinned:
-                self.changed = True
-                return False
-            line = key.export_public_key("openssh").decode().split()
-            entry = f"{_known_host_pattern(self._host, self._port)} {line[0]} {line[1]}\n"
-            os.makedirs(os.path.dirname(self._path) or ".", exist_ok=True)
-            fd = os.open(self._path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            with os.fdopen(fd, "a") as f:
-                f.write(entry)
-        return True
+        pinned = _pinned_keys(self._path, self._host, self._port, first=key)
+        self.changed = key not in pinned
+        return not self.changed
 
 
 async def _connect_to_host(
