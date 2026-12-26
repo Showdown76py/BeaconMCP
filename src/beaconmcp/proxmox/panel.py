@@ -22,17 +22,18 @@ self-contained document.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import re
 from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
-from .aggregators import (
-    _collect_node_summaries,
-    _collect_storage_summaries,
-    _collect_vm_summaries,
-)
-from .client import ProxmoxClient
+from .aggregators import overview
+from .client import ProxmoxClient, valid_segment
+from .monitoring import _guest_metrics, guest_config, guest_status, metric
+from .tasks import task_entries
 
 APP_MIME_TYPE = "text/html;profile=mcp-app"
 
@@ -41,58 +42,114 @@ LOGS_PANEL_URI = "ui://beaconmcp/logs-panel.html"
 CLUSTER_PANEL_URI = "ui://beaconmcp/cluster-panel.html"
 
 _APPS_DIR = Path(__file__).parent / "apps"
-_RUNTIME_MARKER = "<!--mcp-runtime-->"
-
-_MB = 1048576
-_GB = 1073741824
+_MARK = _APPS_DIR.parents[1] / "assets" / "mark.svg"
 
 
 def _read_app(name: str) -> str:
     """Load a panel document with the shared CSS and bridge spliced in."""
     html = (_APPS_DIR / name).read_text(encoding="utf-8")
-    runtime = (
-        f"<style>{(_APPS_DIR / 'panel.css').read_text(encoding='utf-8')}</style>"
-        f"<script>{(_APPS_DIR / 'bridge.js').read_text(encoding='utf-8')}</script>"
+    css = (_APPS_DIR / "panel.css").read_text(encoding="utf-8")
+    bridge = (_APPS_DIR / "bridge.js").read_text(encoding="utf-8")
+    if name in {"vm_panel.html", "cluster_panel.html"}:
+        bridge += "\n" + (_APPS_DIR / "guest.js").read_text(encoding="utf-8")
+    scripts = [bridge, *re.findall(r"<script>(.*?)</script>", html, re.DOTALL)]
+    hashes = " ".join(
+        "'sha256-"
+        + base64.b64encode(hashlib.sha256(body.encode()).digest()).decode()
+        + "'"
+        for body in scripts
     )
-    return html.replace(_RUNTIME_MARKER, runtime)
+    runtime = (
+        '<meta http-equiv="Content-Security-Policy" content="'
+        f"default-src 'none'; script-src {hashes}; style-src 'unsafe-inline'; "
+        "connect-src 'none'; base-uri 'none'; form-action 'none'\">"
+        f"<style>{css}</style><script>{bridge}</script>"
+    )
+    return html.replace("<!--mcp-runtime-->", runtime).replace(
+        "<!--mcp-mark-->",
+        _MARK.read_text(encoding="utf-8"),
+    )
+
+
+def _count(value: Any) -> int | None:
+    if (
+        isinstance(value, str)
+        and value.isascii()
+        and value.isdigit()
+        and len(value) <= 9
+    ):
+        value = int(value)
+    return value if type(value) is int and 0 < value < 10**9 else None
 
 
 def _vm_snapshot(client: ProxmoxClient, node: str, vmid: int) -> dict[str, Any]:
-    """Everything the VM panel renders, in one pass over both guest types."""
-    for vm_type in ("qemu", "lxc"):
-        data = client.get(node, f"nodes/{node}/{vm_type}/{vmid}/status/current")
+    if not valid_segment(node) or node not in client.configured_nodes:
+        return {"error": "Node is not configured."}
+    data = guest_status(client, node, vmid)
+    if "error" in data:
+        return data
+    kind = data["type"]
+    conf = guest_config(client, node, kind, vmid)
+    error = None
+    if "error" in conf:
+        error = conf["error"] or "Guest configuration unavailable."
+        conf = {}
+    disk = data.get("disk")
+    result = {
+        "node": node,
+        "vmid": vmid,
+        **_guest_metrics(data, kind),
+        "cpus": _count(data.get("cpus")),
+        "disk_used_gb": None if kind == "qemu" and disk == 0 else metric(disk, 1024**3),
+        "disk_max_gb": metric(data.get("maxdisk"), 1024**3),
+        "cores": _count(conf.get("cores")),
+        "memory_mb": _count(conf.get("memory")),
+    }
+    if error:
+        result["config_error"] = error
+    return result
+
+
+def _logs_snapshot(
+    client: ProxmoxClient, node: str, source: str, limit: int
+) -> dict[str, Any]:
+    if not valid_segment(node) or node not in client.configured_nodes:
+        return {"error": "Node is not configured."}
+    limit = min(500, max(1, limit))
+    entries = []
+    if source == "tasks":
+        rows = task_entries(client, node, limit)
+        for row in rows:
+            if "error" not in row:
+                level = {"failed": "error", "warning": "warn"}.get(row["state"], "info")
+                entries.append({**row, "level": level})
+    elif source == "syslog":
+        data = client.get(node, f"nodes/{node}/syslog", limit=limit)
         if isinstance(data, dict) and "error" in data:
-            if "does not exist" in str(data["error"]).lower():
-                continue
             return data
-        if not isinstance(data, dict) or not data.get("status"):
-            continue
+        if not isinstance(data, list):
+            return {"error": "Invalid syslog response."}
+        rows = data[:limit]
+        for row in rows:
+            if (
+                isinstance(row, dict)
+                and isinstance(row.get("t"), str)
+                and "error" not in row
+                and not row.get("errors")
+                and row.get("node", node) == node
+            ):
+                entries.append({"text": row["t"], "level": _syslog_level(row["t"])})
+    else:
+        return {"error": "Use 'syslog' or 'tasks' for source."}
 
-        # QEMU reports disk=0 unless the guest agent is answering, so a zero
-        # here means "unknown", not "empty". LXC reports it for real.
-        disk_used = data.get("disk") or 0
-        conf = client.get(node, f"nodes/{node}/{vm_type}/{vmid}/config")
-        if not isinstance(conf, dict) or "error" in conf:
-            conf = {}
-
-        return {
-            "node": node,
-            "vmid": vmid,
-            "type": vm_type,
-            "name": data.get("name", ""),
-            "status": data.get("status"),
-            "cpu_pct": round(data.get("cpu", 0) * 100, 1),
-            "cpus": data.get("cpus"),
-            "mem_used_mb": round(data.get("mem", 0) / _MB),
-            "mem_max_mb": round(data.get("maxmem", 0) / _MB),
-            "disk_used_gb": round(disk_used / _GB, 1) if disk_used else None,
-            "disk_max_gb": round(data.get("maxdisk", 0) / _GB, 1),
-            "uptime_h": round(data.get("uptime", 0) / 3600, 1),
-            "cores": conf.get("cores"),
-            "memory_mb": conf.get("memory"),
-        }
-
-    return {"error": f"VM/CT {vmid} not found on node '{node}'. Check the VMID and node name."}
+    if rows and not entries:
+        if source == "tasks":
+            return {"error": rows[0]["error"]}
+        return {"error": "No valid syslog entries returned."}
+    result = {"node": node, "source": source, "limit": limit, "entries": entries}
+    if len(rows) != len(entries):
+        result.update(partial=True, invalid_count=len(rows) - len(entries))
+    return result
 
 
 def register_panel_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
@@ -121,7 +178,9 @@ def register_panel_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
     @mcp.tool(
         meta={"ui": {"resourceUri": LOGS_PANEL_URI, "visibility": ["model", "app"]}},
     )
-    def proxmox_logs_panel(node: str, source: str = "syslog", limit: int = 200) -> dict[str, Any]:
+    def proxmox_logs_panel(
+        node: str, source: str = "syslog", limit: int = 200
+    ) -> dict[str, Any]:
         """Open a scrollable, filterable log and task viewer for one node.
 
         Prefer this over proxmox_get_logs whenever the user wants to *read*
@@ -133,41 +192,12 @@ def register_panel_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
             source: 'syslog' for system logs, 'tasks' for the task history.
             limit: Lines to fetch, capped at 500 by the Proxmox API.
 
-        Returns: {node, source, entries: [...]}. For syslog each entry is
+        Returns: {node, source, limit, entries: [...]}. For syslog each entry is
         {text, level} where level is error/warn/info, guessed from the line.
         For tasks each entry is {upid, type, status, user, starttime, endtime,
-        level}.
+        state, level}. Partial results also report invalid_count.
         """
-        limit = min(limit, 500)
-
-        if source == "tasks":
-            data = client.get(node, f"nodes/{node}/tasks", limit=limit)
-            if isinstance(data, dict) and "error" in data:
-                return data
-            entries = [
-                {
-                    "upid": t.get("upid"),
-                    "type": t.get("type"),
-                    "status": t.get("status"),
-                    "user": t.get("user"),
-                    "starttime": t.get("starttime"),
-                    "endtime": t.get("endtime"),
-                    # Proxmox writes "OK" for success and a message otherwise;
-                    # a still-running task has no status yet.
-                    "level": "info" if t.get("status") in ("OK", None) else "error",
-                }
-                for t in (data if isinstance(data, list) else [])
-            ]
-            return {"node": node, "source": "tasks", "entries": entries}
-
-        data = client.get(node, f"nodes/{node}/syslog", limit=limit)
-        if isinstance(data, dict) and "error" in data:
-            return data
-        entries = [
-            {"text": line, "level": _syslog_level(line)}
-            for line in (entry.get("t", "") for entry in (data if isinstance(data, list) else []))
-        ]
-        return {"node": node, "source": "syslog", "entries": entries}
+        return _logs_snapshot(client, node, source, limit)
 
     @mcp.tool(
         meta={"ui": {"resourceUri": CLUSTER_PANEL_URI, "visibility": ["model", "app"]}},
@@ -182,26 +212,37 @@ def register_panel_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         about it.
 
         Returns: {nodes: [...], vms: [...], total_vms, storage: [...]}.
+        On partial responses, errors identify missing inventory and total_vms
+        counts only reported guests.
         """
-        nodes = _collect_node_summaries(client)
-        vms, total_vms = _collect_vm_summaries(client)
-        out: dict[str, Any] = {"nodes": nodes, "vms": vms, "total_vms": total_vms}
-        if include_storage:
-            out["storage"] = _collect_storage_summaries(client)
-        return out
+        return overview(client, include_storage=include_storage)
 
-    _register_app_resource(mcp, VM_PANEL_URI, "vm-panel", "VM control panel", "vm_panel.html")
-    _register_app_resource(mcp, LOGS_PANEL_URI, "logs-panel", "Log viewer", "logs_panel.html")
     _register_app_resource(
-        mcp, CLUSTER_PANEL_URI, "cluster-panel", "Cluster dashboard", "cluster_panel.html",
+        mcp, VM_PANEL_URI, "vm-panel", "VM control panel", "vm_panel.html"
+    )
+    _register_app_resource(
+        mcp, LOGS_PANEL_URI, "logs-panel", "Log viewer", "logs_panel.html"
+    )
+    _register_app_resource(
+        mcp,
+        CLUSTER_PANEL_URI,
+        "cluster-panel",
+        "Cluster dashboard",
+        "cluster_panel.html",
     )
 
 
-# Cheap keyword scan. Proxmox hands us raw journald text with no severity
-# field, so the alternative to guessing is showing every line flat -- which is
-# the thing this panel exists to fix. Over-flagging a line is harmless; the
-# filter box is there for when it gets noisy.
-_ERROR_WORDS = ("error", "fail", "fatal", "critical", "panic", "segfault", "refused", "timeout")
+# syslog text has no reliable severity field
+_ERROR_WORDS = (
+    "error",
+    "fail",
+    "fatal",
+    "critical",
+    "panic",
+    "segfault",
+    "refused",
+    "timeout",
+)
 _WARN_WORDS = ("warn", "deprecat", "retry", "degraded", "unable")
 
 
@@ -215,8 +256,18 @@ def _syslog_level(line: str) -> str:
 
 
 def _register_app_resource(
-    mcp: MCPServer, uri: str, name: str, title: str, filename: str,
+    mcp: MCPServer,
+    uri: str,
+    name: str,
+    title: str,
+    filename: str,
 ) -> None:
-    @mcp.resource(uri, name=name, title=title, mime_type=APP_MIME_TYPE)
+    @mcp.resource(
+        uri,
+        name=name,
+        title=title,
+        mime_type=APP_MIME_TYPE,
+        meta={"ui": {"availableDisplayModes": ["inline", "fullscreen"]}},
+    )
     def _app() -> str:
         return _read_app(filename)

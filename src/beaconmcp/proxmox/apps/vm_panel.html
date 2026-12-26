@@ -1,215 +1,151 @@
 <!doctype html>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>VM control panel</title>
-<!--mcp-runtime-->
-
-<div id="loading" class="sub">Loading…</div>
-
-<main id="panel" hidden>
-  <header>
-    <div>
-      <h1 id="name"></h1>
-      <div class="sub" id="where"></div>
-    </div>
-    <span class="badge" id="status"></span>
-  </header>
-
-  <div class="metrics">
-    <div class="metric">
-      <div class="label">CPU</div>
-      <div class="value" id="cpu"></div>
-      <div class="bar"><i id="cpu-bar"></i></div>
-    </div>
-    <div class="metric">
-      <div class="label">Memory</div>
-      <div class="value" id="mem"></div>
-      <div class="bar"><i id="mem-bar"></i></div>
-    </div>
-    <div class="metric">
-      <div class="label">Disk</div>
-      <div class="value" id="disk"></div>
-      <div class="bar"><i id="disk-bar"></i></div>
-    </div>
-    <div class="metric">
-      <div class="label">Uptime</div>
-      <div class="value" id="uptime"></div>
-    </div>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Guest controls · BeaconMCP</title>
+  <!--mcp-runtime-->
+  <style>
+    #settings label { flex: 1 1 6rem }
+    @media (min-width: 46rem) {
+      #controls { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 5fr); gap: 1.5rem }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <div class="bar">
+    <div class="brand"><!--mcp-mark--><span aria-hidden="true">BeaconMCP</span></div>
+    <div class="buttons"><button id="refresh" hidden>Refresh</button><button id="mode" hidden>Expand</button></div>
   </div>
-
-  <fieldset id="controls">
-    <div class="section-title">Power</div>
-    <div class="row">
-      <button id="start">Start</button>
-      <button id="restart">Restart</button>
-      <button id="stop" class="danger">Stop</button>
-      <button id="diagnose" hidden>Ask about this guest</button>
-      <button id="refresh" style="margin-left:auto">Refresh</button>
-    </div>
-
-    <hr>
-
-    <div class="section-title">Resources</div>
-    <div class="row">
-      <div>
-        <label for="cores">CPU cores</label>
-        <input id="cores" type="number" min="1" max="128" step="1" style="width:84px">
-      </div>
-      <div>
-        <label for="memory">Memory (MB)</label>
-        <input id="memory" type="number" min="16" max="1048576" step="16" style="width:84px">
-      </div>
-      <button id="apply">Apply</button>
-    </div>
-  </fieldset>
-
-  <div class="note" id="note" hidden></div>
+  <div class="name-row">
+    <h1 id="name">Guest controls</h1>
+    <span id="state" class="status" hidden></span>
+  </div>
+  <p id="where" class="muted"></p>
+  <span id="age"></span>
+  <p role="status" id="loading">Connecting to the host…</p>
+  <p id="readonly" hidden>This host displays snapshots only. Run the tool again for new data.</p>
+  <p role="status" id="note"></p>
+  <div id="panel" hidden>
+    <dl id="metrics" class="metrics block"></dl>
+    <p id="saved" class="block" hidden></p>
+    <fieldset id="controls">
+      <legend class="sr-only">Guest controls</legend>
+      <section class="block">
+        <h2>Power</h2>
+        <div class="buttons">
+          <button type="button" id="start" class="primary">Start</button>
+          <button type="button" id="restart">Restart</button>
+          <button type="button" id="shutdown" class="danger">Shut down</button>
+        </div>
+        <p id="power-help" class="hint" hidden>Refresh to check the guest state before changing power.</p>
+      </section>
+      <section class="block">
+        <h2>Configuration</h2>
+        <p class="hint" id="config-help"></p>
+        <div id="settings" class="filters">
+          <label>CPU cores<input id="cores" type="number" min="1" max="128" step="1" required></label>
+          <label>Memory (MiB)<input id="memory" type="number" min="16" max="1048576" step="16" required></label>
+          <button id="apply" type="button">Review changes</button>
+        </div>
+      </section>
+    </fieldset>
+    <div id="chat" class="block" hidden><button id="diagnose">Ask about this guest</button></div>
+  </div>
 </main>
-
 <script>
 (() => {
   "use strict";
+  const { id, number, unit, element } = Panel;
+  let vm;
 
-  let vm = null;
-  const $ = (id) => document.getElementById(id);
-
-  function fail(err) {
-    const loading = $("loading");
-    loading.hidden = false;
-    loading.textContent = err.message || String(err);
-    loading.dataset.kind = "error";
-    MCPApp.reportSize();
+  function metric(label, value, suffix, total, extra = "") {
+    const box = element("div");
+    const reading = element("dd", unit(value, suffix));
+    if (extra) reading.append(element("span", extra));
+    if (number(value) && number(total) && total > 0) reading.append(Panel.meter(label, value, total));
+    box.append(element("dt", label), reading);
+    id("metrics").append(box);
   }
 
-  function setNote(text, kind) {
-    const note = $("note");
-    note.textContent = text || "";
-    note.hidden = !text;
-    if (text) note.dataset.kind = kind;
-    MCPApp.reportSize();
-  }
-
-  function pct(used, max) {
-    return max > 0 ? Math.min(100, (used / max) * 100) : 0;
-  }
-
-  function setBar(el, p) {
-    el.style.width = `${p}%`;
-    el.dataset.level = p >= 90 ? "high" : p >= 75 ? "warn" : "normal";
-  }
-
-  function render(data) {
-    vm = data;
-    $("loading").hidden = true;
-    $("panel").hidden = false;
-
-    $("name").textContent = data.name || `${data.type} ${data.vmid}`;
-    $("where").textContent = `${data.type.toUpperCase()} ${data.vmid} on ${data.node}`;
-    $("status").textContent = data.status;
-    $("status").dataset.status = data.status;
-
-    $("cpu").textContent = `${data.cpu_pct}%${data.cpus ? ` of ${data.cpus}` : ""}`;
-    setBar($("cpu-bar"), Math.min(100, data.cpu_pct));
-
-    $("mem").textContent = `${data.mem_used_mb} / ${data.mem_max_mb} MB`;
-    setBar($("mem-bar"), pct(data.mem_used_mb, data.mem_max_mb));
-
-    // null means the guest never reported usage (QEMU without a guest agent),
-    // which is different from "0 bytes used" and must not render as an empty bar.
-    if (data.disk_used_gb === null || data.disk_used_gb === undefined) {
-      $("disk").textContent = `${data.disk_max_gb} GB provisioned`;
-      setBar($("disk-bar"), 0);
-    } else {
-      $("disk").textContent = `${data.disk_used_gb} / ${data.disk_max_gb} GB`;
-      setBar($("disk-bar"), pct(data.disk_used_gb, data.disk_max_gb));
+  function render(row, expected) {
+    if (!Panel.guest(row) || typeof row.status !== "string" ||
+        (expected.node !== undefined && expected.node !== row.node) ||
+        (expected.vmid !== undefined && expected.vmid !== row.vmid)) {
+      throw new Error("Cannot verify the guest in this snapshot.");
     }
-
-    $("uptime").textContent = data.status === "running" ? `${data.uptime_h} h` : "—";
-
-    if (document.activeElement !== $("cores")) $("cores").value = data.cores ?? "";
-    if (document.activeElement !== $("memory")) $("memory").value = data.memory_mb ?? "";
-
-    const running = data.status === "running";
-    $("start").disabled = running;
-    $("stop").disabled = !running;
-    $("restart").disabled = !running;
-
-    MCPApp.reportSize();
-  }
-
-  // Without this the model's picture of the guest stays whatever the tool
-  // returned when the panel opened. Stop the VM from here and the next turn
-  // still believes it is running, because the button's tools/call result comes
-  // back to this iframe, not into the conversation.
-  function syncModel(action) {
-    if (!vm) return;
-    MCPApp.updateModelContext(
-      vm,
-      `${vm.name || vm.type + " " + vm.vmid} on ${vm.node} is now ${vm.status} `
-      + `(${vm.cores ?? "?"} cores, ${vm.memory_mb ?? "?"} MB) after the user ran `
-      + `"${action}" from the control panel.`,
-    );
-  }
-
-  async function run(label, action, fn) {
-    $("controls").disabled = true;
-    setNote(`${label}…`, "ok");
-    try {
-      await fn();
-      const fresh = await MCPApp.callTool("proxmox_vm_panel", { node: vm.node, vmid: vm.vmid });
-      if (fresh) render(fresh);
-      setNote(`${label} done.`, "ok");
-      syncModel(action);
-    } catch (err) {
-      setNote(err.message || String(err), "error");
-    } finally {
-      $("controls").disabled = false;
+    vm = row;
+    const running = vm.status === "running";
+    const stopped = vm.status === "stopped";
+    const writable = MCPApp.supports("serverTools");
+    const configured = !vm.config_error && Number.isInteger(vm.cores) && vm.cores > 0 &&
+      Number.isInteger(vm.memory_mb) && vm.memory_mb > 0;
+    id("name").textContent = typeof vm.name === "string" && vm.name || "Guest " + vm.vmid;
+    id("state").textContent = running ? "Running" : stopped ? "Stopped" : "Unknown";
+    id("state").dataset.kind = running ? "success" : stopped ? "" : "warn";
+    id("state").hidden = false;
+    id("where").textContent = (vm.type === "qemu" ? "VM " : "Container ") + vm.vmid + " on " + vm.node;
+    id("metrics").replaceChildren();
+    metric("CPU", vm.cpu_pct, "%", 100, number(vm.cpus) ? vm.cpus + " vCPU" : "");
+    metric("Memory", vm.mem_used_mb, " MiB", vm.mem_max_mb, number(vm.mem_max_mb) ? "of " + unit(vm.mem_max_mb, " MiB") : "");
+    metric("Disk", vm.disk_used_gb, " GiB", vm.disk_max_gb, number(vm.disk_max_gb) ? "of " + unit(vm.disk_max_gb, " GiB") : "");
+    metric("Uptime", vm.uptime_h, " h");
+    id("controls").hidden = !writable;
+    id("saved").hidden = writable;
+    id("saved").textContent = configured ? "Configured for " + vm.cores + " cores and " + vm.memory_mb + " MiB."
+      : "Saved settings unavailable.";
+    id("start").hidden = running;
+    id("shutdown").hidden = id("restart").hidden = stopped;
+    id("start").disabled = !stopped;
+    id("restart").disabled = id("shutdown").disabled = !running;
+    id("power-help").hidden = running || stopped;
+    id("config-help").textContent = !configured
+      ? "Saved settings unavailable. Check permissions and refresh."
+      : "Set 1–128 cores and memory in multiples of 16 MiB.";
+    id("settings").hidden = !configured;
+    if (!running && !stopped && configured) {
+      id("settings").hidden = true;
+      id("config-help").textContent = "Refresh to verify the guest state before editing settings.";
     }
+    id("cores").value = configured ? vm.cores : "";
+    id("memory").value = configured ? vm.memory_mb : "";
+    id("chat").hidden = !MCPApp.supports("message", "text");
+    Panel.received();
+    return vm;
   }
 
-  $("start").onclick = () => run("Starting", "start", () =>
-    MCPApp.callTool("proxmox_vm_start", { node: vm.node, vmid: vm.vmid }));
+  async function reload() {
+    const args = { node: vm.node, vmid: vm.vmid };
+    return render(await MCPApp.callTool("proxmox_vm_panel", args), args);
+  }
 
-  $("stop").onclick = () => run("Stopping", "stop", () =>
-    MCPApp.callTool("proxmox_vm_stop", { node: vm.node, vmid: vm.vmid }));
+  for (const action of ["start", "restart", "shutdown"]) {
+    id(action).onclick = () => GuestActions.review(vm, action);
+  }
 
-  $("restart").onclick = () => run("Restarting", "restart", () =>
-    MCPApp.callTool("proxmox_vm_restart", { node: vm.node, vmid: vm.vmid }));
-
-  $("refresh").onclick = () => run("Refreshing", "refresh", async () => {});
-
-  $("diagnose").onclick = () => {
-    MCPApp.sendMessage(
-      `Look into ${vm.name || vm.type + " " + vm.vmid} (VMID ${vm.vmid}) on ${vm.node}: `
-      + `it is ${vm.status}, using ${vm.cpu_pct}% CPU and ${vm.mem_used_mb} of `
-      + `${vm.mem_max_mb} MB. Check its recent logs and tasks and tell me if `
-      + `anything looks wrong.`,
-    );
+  // sandboxed hosts can block form submission before the submit event
+  id("settings").onkeydown = event => {
+    if (event.key === "Enter" && event.target.tagName === "INPUT") id("apply").click();
+  };
+  id("apply").onclick = () => {
+    if (!id("cores").reportValidity() || !id("memory").reportValidity()) return;
+    const changes = {};
+    if (id("cores").valueAsNumber !== vm.cores) changes.cores = id("cores").valueAsNumber;
+    if (id("memory").valueAsNumber !== vm.memory_mb) changes.memory_mb = id("memory").valueAsNumber;
+    if (!Object.keys(changes).length) return Panel.note("No settings have changed.");
+    GuestActions.review(vm, "config", changes);
   };
 
-  $("apply").onclick = () => {
-    const updates = {};
-    const cores = parseInt($("cores").value, 10);
-    const memory = parseInt($("memory").value, 10);
-    if (cores && cores !== vm.cores) updates.cores = cores;
-    if (memory && memory !== vm.memory_mb) updates.memory = memory;
-    if (!Object.keys(updates).length) {
-      setNote("Nothing changed.", "ok");
-      return;
-    }
-    run("Applying", "resource change", () =>
-      MCPApp.callTool("proxmox_vm_config", { node: vm.node, vmid: vm.vmid, updates }));
-  };
+  id("diagnose").onclick = () => Panel.ask(
+    id("diagnose"), "Review the recent logs and tasks for guest " + vm.vmid + " on " + vm.node + ".",
+  );
 
-  MCPApp.connect({
-    name: "beaconmcp-vm-panel",
-    onResult: (data) => {
-      if (data && data.error) fail(new Error(data.error));
-      else if (data) render(data);
-    },
-    onFail: fail,
-  }).then(() => {
-    $("diagnose").hidden = !MCPApp.hostSupports("message");
-  }, () => {});
+  Panel.connect("beaconmcp-vm-panel", (data, args) => {
+    render(data, args);
+    GuestActions.init(reload);
+  });
 })();
 </script>
+</body>
+</html>

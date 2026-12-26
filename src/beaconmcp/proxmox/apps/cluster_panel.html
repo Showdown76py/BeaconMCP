@@ -1,292 +1,231 @@
 <!doctype html>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Cluster dashboard</title>
-<!--mcp-runtime-->
-<style>
-  .nodes { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin: 14px 0; }
-  .node { border: 1px solid var(--line); border-radius: 8px; padding: 10px 11px; }
-  .node h2 { font-size: 13px; margin: 0 0 6px; font-weight: 600; display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-  .node .line { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-top: 7px; }
-  #guests { max-height: 340px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }
-  td.actions { text-align: right; white-space: nowrap; }
-  td.actions button { padding: 3px 9px; font-size: 11px; }
-  .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; margin-right: 6px; background: var(--muted); }
-  .dot[data-status="running"] { background: var(--ok); }
-  .pools { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
-</style>
-
-<div id="loading" class="sub">Loading…</div>
-
-<main id="panel" hidden>
-  <header>
-    <div>
-      <h1>Cluster</h1>
-      <div class="sub" id="summary"></div>
-    </div>
-    <button id="refresh">Refresh</button>
-  </header>
-
-  <div class="nodes" id="nodes"></div>
-
-  <div class="section-title">Guests</div>
-  <div class="row" style="margin-bottom:8px">
-    <div style="flex:1;min-width:150px">
-      <input id="filter" type="search" placeholder="Filter by name, VMID or node…" style="width:100%">
-    </div>
-    <div>
-      <select id="status">
-        <option value="">All</option>
-        <option value="running">Running</option>
-        <option value="stopped">Stopped</option>
-      </select>
-    </div>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cluster overview · BeaconMCP</title>
+  <!--mcp-runtime-->
+  <style>
+    #guests-table th:first-child { width: 24% }
+    #guests-table th:last-child { width: 26% }
+    @media (min-width: 38.01rem) {
+      th, td { padding: .5rem .4rem }
+      .block { margin-top: .875rem; padding-top: .875rem }
+    }
+    #errors { padding-inline-start: 1.25rem }
+    #issues { margin-top: .75rem }
+  </style>
+</head>
+<body>
+<main>
+  <div class="bar">
+    <div class="brand"><!--mcp-mark--><span aria-hidden="true">BeaconMCP</span></div>
+    <div class="buttons"><button id="refresh" hidden>Refresh</button><button id="mode" hidden>Expand</button></div>
   </div>
-  <div id="guests"></div>
-
-  <div id="storage-section" hidden>
-    <hr>
-    <div class="section-title">Storage</div>
-    <div class="pools" id="pools"></div>
+  <h1>Cluster overview</h1>
+  <p id="summary" class="muted"></p>
+  <span id="age"></span>
+  <p role="status" id="loading">Connecting to the host…</p>
+  <p id="readonly" hidden>This host displays snapshots only. Run the tool again for new data.</p>
+  <p role="status" id="note"></p>
+  <div id="panel" hidden>
+    <div id="issues" hidden data-kind="warn">
+      <p>Incomplete inventory. Counts cover reported guests only. Power controls are unavailable.</p>
+      <ul id="errors"></ul>
+    </div>
+    <section class="block">
+      <h2 id="node-title">Nodes</h2>
+      <table id="node-table" aria-labelledby="node-title">
+        <thead><tr><th>Node</th><th>Status</th><th>CPU</th><th>Memory</th><th>Uptime</th></tr></thead>
+        <tbody id="nodes"></tbody>
+      </table>
+      <p id="nodes-empty" class="empty" hidden>No nodes reported.</p>
+    </section>
+    <section class="block">
+      <h2 id="guest-title">Guests</h2>
+      <div class="filters">
+        <label class="wide">Search guests<input type="search" id="filter" placeholder="Name, ID, type or node"></label>
+        <label>Power state<select id="status">
+          <option value="">All states</option>
+          <option value="running">Running</option>
+          <option value="stopped">Stopped</option>
+          <option value="other">Other or unknown</option>
+        </select></label>
+      </div>
+      <fieldset id="controls">
+        <legend class="sr-only">Guest controls</legend>
+        <table id="guests-table" aria-labelledby="guest-title">
+          <thead><tr><th>Guest</th><th>Status</th><th>CPU</th><th>Memory</th><th>Actions</th></tr></thead>
+          <tbody id="guests"></tbody>
+        </table>
+        <p id="guest-empty" class="empty" role="status" hidden></p>
+      </fieldset>
+      <div class="pager" id="pager">
+        <span class="muted" id="range" role="status"></span>
+        <button id="previous">Previous</button><button id="next">Next</button>
+      </div>
+    </section>
+    <section class="block" id="storage-section">
+      <h2 id="storage-title">Storage</h2>
+      <table id="storage-table" aria-labelledby="storage-title">
+        <thead><tr><th>Pool</th><th>Status</th><th>Used</th><th>Capacity</th></tr></thead>
+        <tbody id="storage"></tbody>
+      </table>
+      <p id="storage-empty" class="empty" hidden>No pools reported.</p>
+    </section>
   </div>
-
-  <div class="note" id="note" hidden></div>
 </main>
-
 <script>
 (() => {
   "use strict";
+  const { id, number, unit, element, text } = Panel;
+  const pageSize = 6;
+  let inventory;
+  let page = 0;
+  let storage;
+  let incomplete;
 
-  let state = null;
-  let busy = false;
-  const $ = (id) => document.getElementById(id);
-
-  function fail(err) {
-    const loading = $("loading");
-    loading.hidden = false;
-    loading.textContent = err.message || String(err);
-    loading.dataset.kind = "error";
-    MCPApp.reportSize();
+  function cell(title, content) {
+    const td = element("td");
+    if (title) td.dataset.title = title;
+    td.append(content);
+    return td;
   }
 
-  function setNote(text, kind) {
-    const note = $("note");
-    note.textContent = text || "";
-    note.hidden = !text;
-    if (text) note.dataset.kind = kind;
-    MCPApp.reportSize();
+  function state(label, kind = "") {
+    const status = element("span", text(label)[0].toUpperCase() + text(label).slice(1), "status");
+    status.dataset.kind = kind;
+    return cell("Status", status);
   }
 
-  function level(p) {
-    return p >= 90 ? "high" : p >= 75 ? "warn" : "normal";
+  function reading(label, value, total = 100, suffix = "%") {
+    const td = cell(label, unit(value, suffix));
+    if (suffix !== "%" && number(total)) td.append(element("span", "of " + unit(total, suffix), "muted"));
+    if (number(value) && number(total) && total > 0) td.append(Panel.meter(label, value, total));
+    return td;
   }
 
-  function bar(p) {
-    const wrap = document.createElement("div");
-    wrap.className = "bar";
-    const fill = document.createElement("i");
-    fill.style.width = `${Math.min(100, p)}%`;
-    fill.dataset.level = level(p);
-    wrap.appendChild(fill);
-    return wrap;
+  function title(name, detail) {
+    const td = cell("", element("strong", text(name)));
+    if (detail) td.append(element("span", detail, "muted"));
+    return td;
   }
 
-  function drawNodes() {
-    const box = $("nodes");
-    box.textContent = "";
-    for (const n of state.nodes) {
-      const card = document.createElement("div");
-      card.className = "node";
+  function nodeRow(node) {
+    const row = element("tr");
+    row.append(
+      title(node.name), state(node.status, node.status === "online" ? "success" : "warn"),
+      reading("CPU", node.cpu), reading("Memory", node.mem_used_gb, node.mem_total_gb, " GiB"),
+      cell("Uptime", unit(node.uptime_h, " h")),
+    );
+    return row;
+  }
 
-      const head = document.createElement("h2");
-      head.textContent = n.name;
-      const badge = document.createElement("span");
-      badge.className = "badge";
-      badge.dataset.status = n.status;
-      badge.textContent = n.status;
-      head.appendChild(badge);
-      card.appendChild(head);
+  function storageRow(pool) {
+    const row = element("tr");
+    const status = pool.error ? "Unavailable" : pool.enabled === false ? "Disabled"
+      : pool.active === false ? "Inactive" : pool.active === true ? "Active" : "Unknown";
+    row.append(
+      title(pool.name, [pool.type, pool.node].filter(Boolean).join(" · ")),
+      state(status, status === "Active" ? "success" : "warn"),
+      reading("Used", pool.usage_pct),
+      cell("Capacity", Panel.capacity(pool.used_gb, pool.total_gb, " GiB")),
+    );
+    return row;
+  }
 
-      if (n.status === "unreachable" || n.cpu === undefined) {
-        const why = document.createElement("div");
-        why.className = "sub";
-        why.textContent = n.error || "No metrics reported.";
-        card.appendChild(why);
-      } else {
-        const memPct = n.mem_total_gb > 0 ? (n.mem_used_gb / n.mem_total_gb) * 100 : 0;
-        for (const [label, text, p] of [
-          ["CPU", `${n.cpu}%`, n.cpu],
-          ["RAM", `${n.mem_used_gb} / ${n.mem_total_gb} GB`, memPct],
-        ]) {
-          const row = document.createElement("div");
-          row.className = "line";
-          const l = document.createElement("span"); l.textContent = label;
-          const v = document.createElement("span"); v.textContent = text;
-          row.append(l, v);
-          card.appendChild(row);
-          card.appendChild(bar(p));
-        }
-        const up = document.createElement("div");
-        up.className = "line";
-        up.innerHTML = "<span>Uptime</span>";
-        const upv = document.createElement("span");
-        upv.textContent = `${n.uptime_h} h`;
-        up.appendChild(upv);
-        card.appendChild(up);
-      }
-
-      box.appendChild(card);
+  function guestRow(guest) {
+    const row = element("tr");
+    const running = guest.status === "running";
+    const stopped = guest.status === "stopped";
+    const target = (guest.type === "qemu" ? "VM " : "CT ") + guest.vmid + " on " + guest.node;
+    const actions = element("td", null, "actions");
+    if (MCPApp.supports("serverTools") && !incomplete && (running || stopped)) {
+      const power = element("button", running ? "Shut down" : "Start", running ? "danger" : "");
+      power.setAttribute("aria-label", power.textContent + " " + target);
+      power.onclick = () => GuestActions.review(guest, running ? "shutdown" : "start");
+      actions.append(power);
     }
-  }
-
-  function visibleGuests() {
-    const needle = $("filter").value.trim().toLowerCase();
-    const wanted = $("status").value;
-    return state.vms.filter((v) => {
-      if (wanted && v.status !== wanted) return false;
-      if (!needle) return true;
-      return `${v.name} ${v.vmid} ${v.node} ${v.type}`.toLowerCase().includes(needle);
-    });
+    if (MCPApp.supports("message", "text")) {
+      const ask = element("button", "Ask to open");
+      ask.setAttribute("aria-label", "Ask to open " + target);
+      ask.onclick = () => Panel.ask(ask, "Open the control panel for " + target + ".");
+      actions.append(ask);
+    }
+    if (!actions.childElementCount) actions.append(element("span", "Read only", "muted"));
+    row.append(
+      title(guest.name || target, guest.name ? target : ""),
+      state(guest.status, running ? "success" : stopped ? "" : "warn"),
+      reading("CPU", guest.cpu_pct), reading("Memory", guest.mem_used_mb, guest.mem_max_mb, " MiB"), actions,
+    );
+    return row;
   }
 
   function drawGuests() {
-    const rows = visibleGuests();
-    const box = $("guests");
-    box.textContent = "";
-
-    if (!rows.length) {
-      const empty = document.createElement("div");
-      empty.className = "sub";
-      empty.style.padding = "10px";
-      empty.textContent = "No guest matches.";
-      box.appendChild(empty);
-      return;
-    }
-
-    const table = document.createElement("table");
-    table.innerHTML =
-      "<thead><tr><th>Guest</th><th>Node</th><th>CPU</th><th>RAM</th><th></th></tr></thead>";
-    const body = document.createElement("tbody");
-
-    for (const v of rows) {
-      const tr = document.createElement("tr");
-
-      const nameCell = document.createElement("td");
-      const dot = document.createElement("span");
-      dot.className = "dot";
-      dot.dataset.status = v.status;
-      nameCell.appendChild(dot);
-      nameCell.appendChild(document.createTextNode(`${v.name || v.type} (${v.vmid})`));
-      tr.appendChild(nameCell);
-
-      for (const text of [v.node, `${v.cpu_pct}%`, `${v.mem_used_mb} MB`]) {
-        const td = document.createElement("td");
-        td.textContent = text;
-        tr.appendChild(td);
-      }
-
-      const actions = document.createElement("td");
-      actions.className = "actions";
-      const running = v.status === "running";
-      const power = document.createElement("button");
-      power.textContent = running ? "Stop" : "Start";
-      if (running) power.className = "danger";
-      power.disabled = busy;
-      power.onclick = () => act(v, running ? "proxmox_vm_stop" : "proxmox_vm_start",
-                                running ? "Stopping" : "Starting");
-      actions.appendChild(power);
-
-      if (MCPApp.hostSupports("message")) {
-        const open = document.createElement("button");
-        open.textContent = "Open";
-        open.style.marginLeft = "5px";
-        open.disabled = busy;
-        open.onclick = () => MCPApp.sendMessage(
-          `Open the control panel for VM ${v.vmid} (${v.name || v.type}) on ${v.node}.`);
-        actions.appendChild(open);
-      }
-
-      tr.appendChild(actions);
-      body.appendChild(tr);
-    }
-
-    table.appendChild(body);
-    box.appendChild(table);
+    const query = id("filter").value.trim().toLowerCase();
+    const status = id("status").value;
+    const rows = inventory.vms.filter(guest => {
+      const group = ["running", "stopped"].includes(guest.status) ? guest.status : "other";
+      return (!status || status === group) &&
+        [guest.name, guest.vmid, guest.node, guest.type, guest.type === "qemu" ? "VM" : "CT"]
+          .join(" ").toLowerCase().includes(query);
+    });
+    page = Math.max(0, Math.min(page, Math.ceil(rows.length / pageSize) - 1));
+    const offset = Panel.pager(rows.length, page, pageSize);
+    id("guests-table").hidden = !rows.length;
+    id("guest-empty").hidden = Boolean(rows.length);
+    id("guest-empty").textContent = inventory.vms.length ? "No guests match these filters." : "No guests reported.";
+    id("guests").replaceChildren(...rows.slice(offset, offset + pageSize).map(guestRow));
   }
 
-  function drawStorage() {
-    if (!state.storage || !state.storage.length) return;
-    $("storage-section").hidden = false;
-    const box = $("pools");
-    box.textContent = "";
-    for (const s of state.storage) {
-      if (s.error) continue;
-      const card = document.createElement("div");
-      card.className = "metric";
-      const label = document.createElement("div");
-      label.className = "label";
-      label.textContent = `${s.node} / ${s.name}`;
-      const value = document.createElement("div");
-      value.className = "value";
-      value.textContent = `${s.used_gb} / ${s.total_gb} GB`;
-      card.append(label, value, bar(s.usage_pct));
-      box.appendChild(card);
+  function render(data, args) {
+    const include = args.include_storage ?? Object.hasOwn(data, "storage");
+    if (!Array.isArray(data.nodes) || !data.nodes.every(MCPApp.record) ||
+        !Array.isArray(data.vms) || !data.vms.every(Panel.guest) ||
+        (include && (!Array.isArray(data.storage) || !data.storage.every(MCPApp.record)))) {
+      throw new Error("Cannot verify the cluster inventory.");
     }
-  }
-
-  function render(data) {
-    state = data;
-    $("loading").hidden = true;
-    $("panel").hidden = false;
-    const up = state.nodes.filter((n) => n.status === "online").length;
-    const running = state.vms.filter((v) => v.status === "running").length;
-    $("summary").textContent =
-      `${up}/${state.nodes.length} nodes online · ${running}/${state.total_vms} guests running`;
-    drawNodes();
+    const issues = Array.isArray(data.errors) ? data.errors.map(row =>
+      [row?.node, row?.type, row?.name, text(row?.error)].filter(Boolean).join(" · ")) : [];
+    const identities = new Set(data.vms.map(row => row.node + "/" + row.vmid));
+    if (identities.size !== data.vms.length) issues.push("A guest ID was repeated on the same node.");
+    if (data.total_vms !== data.vms.length) issues.push("The guest count does not match the inventory.");
+    incomplete = Boolean(data.partial || issues.length || data.nodes.some(row => row.error) ||
+      (include && data.storage.some(row => row.error)));
+    inventory = data;
+    storage = include;
+    id("issues").hidden = !incomplete;
+    id("errors").replaceChildren(...issues.map(issue => element("li", issue)));
+    const online = data.nodes.filter(row => row.status === "online").length;
+    const running = data.vms.filter(row => row.status === "running").length;
+    id("summary").textContent = online + " of " + data.nodes.length + " nodes online · "
+      + running + " of " + data.vms.length + " guests running";
+    id("nodes").replaceChildren(...data.nodes.map(nodeRow));
+    id("nodes-empty").hidden = Boolean(data.nodes.length);
+    id("node-table").hidden = !data.nodes.length;
     drawGuests();
-    drawStorage();
-    MCPApp.reportSize();
+    id("storage-section").hidden = !storage;
+    if (storage) {
+      id("storage").replaceChildren(...data.storage.map(storageRow));
+      id("storage-empty").hidden = Boolean(data.storage.length);
+      id("storage-table").hidden = !data.storage.length;
+    }
+    Panel.received();
   }
 
   async function reload() {
-    const data = await MCPApp.callTool("cluster_overview_interactive", {});
-    if (data) render(data);
+    const args = { include_storage: storage };
+    render(await MCPApp.callTool("cluster_overview_interactive", args), args);
   }
 
-  async function act(vm, tool, label) {
-    busy = true;
-    drawGuests();
-    setNote(`${label} ${vm.name || vm.vmid}…`, "ok");
-    try {
-      await MCPApp.callTool(tool, { node: vm.node, vmid: vm.vmid });
-      await reload();
-      setNote(`${label.replace(/ing$/, "ed")} ${vm.name || vm.vmid}.`, "ok");
-      // Keep the conversation's picture of the cluster in step with what the
-      // user just did here; the tool result above never reaches the model.
-      MCPApp.updateModelContext(
-        { node: vm.node, vmid: vm.vmid, action: tool },
-        `The user ran ${tool} on VM ${vm.vmid} (${vm.name || vm.type}) on ${vm.node} `
-        + `from the cluster dashboard.`,
-      );
-    } catch (err) {
-      setNote(err.message || String(err), "error");
-    } finally {
-      busy = false;
-      drawGuests();
-    }
-  }
-
-  $("refresh").onclick = () => reload().catch((e) => setNote(e.message, "error"));
-  $("filter").oninput = drawGuests;
-  $("status").onchange = drawGuests;
-
-  MCPApp.connect({
-    name: "beaconmcp-cluster-panel",
-    onResult: (data) => {
-      if (data && data.error) fail(new Error(data.error));
-      else if (data) render(data);
-    },
-    onFail: fail,
+  id("filter").oninput = id("status").onchange = () => { page = 0; drawGuests(); };
+  id("previous").onclick = () => { page--; drawGuests(); };
+  id("next").onclick = () => { page++; drawGuests(); };
+  Panel.connect("beaconmcp-cluster-panel", (data, args) => {
+    render(data, args);
+    GuestActions.init(reload);
   });
 })();
 </script>
+</body>
+</html>

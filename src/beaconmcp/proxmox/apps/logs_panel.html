@@ -1,194 +1,212 @@
 <!doctype html>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Log viewer</title>
-<!--mcp-runtime-->
-<style>
-  #lines {
-    margin-top: 12px; border: 1px solid var(--line); border-radius: 8px;
-    max-height: 420px; overflow: auto; font-size: 12px;
-    font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  }
-  .line { padding: 3px 10px; border-bottom: 1px solid var(--line); white-space: pre-wrap; word-break: break-word; }
-  .line:last-child { border-bottom: 0; }
-  .line[data-level="error"] { color: var(--danger); }
-  .line[data-level="warn"] { color: var(--warn); }
-  #lines table { font-family: var(--font-sans, system-ui, sans-serif); }
-  tr[data-level="error"] td { color: var(--danger); }
-  .count { color: var(--muted); font-size: 12px; }
-</style>
-
-<div id="loading" class="sub">Loading…</div>
-
-<main id="panel" hidden>
-  <header>
-    <div>
-      <h1 id="title"></h1>
-      <div class="sub" id="count"></div>
-    </div>
-    <button id="expand">Expand</button>
-  </header>
-
-  <div class="row" style="margin-top:12px">
-    <div>
-      <label for="source">Source</label>
-      <select id="source">
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Node activity · BeaconMCP</title>
+  <!--mcp-runtime-->
+  <style>
+    #filters { margin-top: .875rem }
+    #entries { list-style: none; padding: 0; margin: .625rem 0 0 }
+    #entries li { padding-block: .625rem; line-height: 1.5 }
+    #entries li + li { border-top: 1px solid var(--line) }
+    #entries code { display: block; font-size: .8125rem; white-space: pre-wrap; unicode-bidi: plaintext }
+    .line { display: grid; grid-template-columns: 3.75rem minmax(0, 1fr); gap: .5rem; font-size: .8125rem }
+    .task { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .25rem .75rem; align-items: baseline }
+    .task details, .task .muted { grid-column: 1 / -1 }
+    .task details button { margin-top: .625rem }
+    .task summary { color: var(--muted); font-size: .84375rem }
+    .task code { margin-top: .375rem; user-select: all }
+    #partial { margin-top: .625rem }
+    @media (max-width: 24rem) {
+      .line, .task { grid-template-columns: minmax(0, 1fr); gap: .25rem }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <div class="bar">
+    <div class="brand"><!--mcp-mark--><span aria-hidden="true">BeaconMCP</span></div>
+    <div class="buttons"><button id="refresh" hidden>Refresh</button><button id="mode" hidden>Expand</button></div>
+  </div>
+  <h1 id="title">Node activity</h1>
+  <span id="age"></span>
+  <p role="status" id="loading">Connecting to the host…</p>
+  <p id="readonly" hidden>This host displays snapshots only. Run the tool again for new data.</p>
+  <p role="status" id="note"></p>
+  <div id="panel" hidden>
+    <div id="filters" class="filters">
+      <label>Source<select id="source">
         <option value="syslog">System log</option>
-        <option value="tasks">Tasks</option>
-      </select>
-    </div>
-    <div>
-      <label for="level">Level</label>
-      <select id="level">
-        <option value="">All</option>
+        <option value="tasks">Task history</option>
+      </select></label>
+      <label class="small">Limit<input id="limit" type="number" min="1" max="500" step="1" required></label>
+      <label class="wide">Search<input id="filter" type="search" placeholder="Find entries"></label>
+      <label>Level<select id="level">
+        <option value="">All levels</option>
         <option value="error">Errors</option>
         <option value="warn">Warnings and errors</option>
-      </select>
+      </select></label>
     </div>
-    <div style="flex:1;min-width:150px">
-      <label for="filter">Filter</label>
-      <input id="filter" type="search" placeholder="substring…" style="width:100%">
-    </div>
-    <div>
-      <label for="limit">Lines</label>
-      <input id="limit" type="number" min="20" max="500" step="20" value="200" style="width:80px">
-    </div>
-    <button id="refresh">Refresh</button>
+    <p id="partial" data-kind="warn" hidden></p>
+    <section class="block">
+      <div class="section-head">
+        <h2 id="heading"></h2>
+        <span id="count" class="muted" role="status"></span>
+      </div>
+      <p class="hint" id="hint"></p>
+      <ul id="entries" aria-labelledby="heading"></ul>
+      <p id="empty" class="empty" role="status" hidden></p>
+      <div class="pager" id="pager">
+        <span class="muted" id="range" role="status"></span>
+        <button id="previous">Previous</button><button id="next">Next</button>
+      </div>
+    </section>
   </div>
-
-  <div id="lines"></div>
-  <div class="note" id="note" hidden></div>
 </main>
-
 <script>
 (() => {
   "use strict";
-
-  let state = null;
-  const $ = (id) => document.getElementById(id);
-
-  function fail(err) {
-    const loading = $("loading");
-    loading.hidden = false;
-    loading.textContent = err.message || String(err);
-    loading.dataset.kind = "error";
-    MCPApp.reportSize();
-  }
-
-  function setNote(text, kind) {
-    const note = $("note");
-    note.textContent = text || "";
-    note.hidden = !text;
-    if (text) note.dataset.kind = kind;
-  }
+  const { id, element, text, note } = Panel;
+  let history;
+  let page = 0;
+  let busy = false;
 
   function stamp(seconds) {
-    return seconds ? new Date(seconds * 1000).toISOString().replace("T", " ").slice(0, 19) : "—";
+    if (!Panel.number(seconds) || seconds > 8640000000000) return "Unknown";
+    return new Date(seconds * 1000).toLocaleString();
   }
 
-  function visible() {
-    const needle = $("filter").value.trim().toLowerCase();
-    const wanted = $("level").value;
-    return state.entries.filter((e) => {
-      if (wanted === "error" && e.level !== "error") return false;
-      if (wanted === "warn" && e.level === "info") return false;
-      if (!needle) return true;
-      const hay = state.source === "tasks"
-        ? `${e.type} ${e.status} ${e.user} ${e.upid}`
-        : e.text;
-      return (hay || "").toLowerCase().includes(needle);
-    });
+  function line(row) {
+    const item = element("li", null, "line");
+    item.dataset.kind = row.level;
+    const label = row.level === "warn" ? "Warning" : row.level === "error" ? "Error" : "Info";
+    item.append(element("strong", label), element("code", row.text));
+    return item;
+  }
+
+  function task(row) {
+    const item = element("li", null, "task");
+    const status = element("span", null, "status");
+    const ended = element("p");
+    const result = element("p");
+    const details = element("details");
+    function showState() {
+      status.textContent = text(row.state);
+      status.dataset.kind = row.state === "succeeded" ? "success" : row.state === "failed" ? "error"
+        : row.state === "running" ? "" : "warn";
+      ended.textContent = "Ended · " + (row.state === "running" ? "Still running" : stamp(row.endtime));
+      result.textContent = "Result · " + (row.state === "unknown" ? "Unverified" : text(row.exitstatus || row.status));
+    }
+    showState();
+    details.append(element("summary", "Task details"), ended, result, element("code", row.upid));
+    if (MCPApp.supports("serverTools")) {
+      const check = element("button", "Check status");
+      const outcome = element("p");
+      outcome.setAttribute("role", "status");
+      check.onclick = async () => {
+        check.disabled = true;
+        outcome.dataset.kind = "";
+        outcome.textContent = "Checking…";
+        try {
+          const fresh = await Panel.readTask(history.node, row.upid);
+          row.state = fresh.state;
+          row.level = fresh.state === "failed" ? "error" : fresh.state === "warning" ? "warn" : "info";
+          row.status = fresh.status;
+          row.exitstatus = fresh.exitstatus;
+          row.endtime = fresh.endtime;
+          showState();
+          outcome.dataset.kind = status.dataset.kind;
+          outcome.textContent = "Checked " + new Date().toLocaleTimeString() + " · " + fresh.state;
+        } catch (error) {
+          row.state = "unknown";
+          row.endtime = null;
+          showState();
+          outcome.dataset.kind = "warn";
+          outcome.textContent = "Outcome unknown. " + error.message;
+        } finally { check.disabled = false; }
+      };
+      details.append(check, outcome);
+    }
+    item.append(element("strong", [text(row.type), row.id].filter(Boolean).join(" · ")), status,
+      element("p", stamp(row.starttime) + " · " + text(row.user), "muted"), details);
+    return item;
   }
 
   function draw() {
-    const rows = visible();
-    $("count").textContent =
-      `${rows.length} of ${state.entries.length} ${state.source === "tasks" ? "tasks" : "lines"}`;
+    const needle = id("filter").value.trim().toLowerCase();
+    const level = id("level").value;
+    const tasks = history.source === "tasks";
+    const rows = history.entries.filter(row => {
+      if (level && row.level !== "error" && !(level === "warn" && row.level === "warn")) return false;
+      const source = tasks
+        ? [row.type, row.user, row.id, row.status, row.exitstatus, row.state, row.upid].join(" ")
+        : row.text;
+      return source.toLowerCase().includes(needle);
+    });
+    const pageSize = tasks ? 8 : 24;
+    const offset = Panel.pager(rows.length, page, pageSize);
+    id("count").textContent = rows.length + " of " + history.entries.length + (tasks ? " tasks" : " lines");
+    id("entries").replaceChildren(...rows.slice(offset, offset + pageSize).map(tasks ? task : line));
+    id("empty").hidden = Boolean(rows.length);
+    id("empty").textContent = history.entries.length ? "No entries match these filters." : "No entries returned.";
+  }
 
-    if (!rows.length) {
-      $("lines").innerHTML = '<div class="line">Nothing matches.</div>';
-      MCPApp.reportSize();
+  function render(data, expected) {
+    const tasks = data.source === "tasks";
+    if (!Panel.validNode(data.node) || (!tasks && data.source !== "syslog") ||
+        (expected.node !== undefined && expected.node !== data.node) ||
+        (expected.source !== undefined && expected.source !== data.source) ||
+        !Number.isInteger(data.limit) || data.limit < 1 || data.limit > 500 ||
+        !Array.isArray(data.entries) || !data.entries.every(row => MCPApp.record(row) &&
+          ["info", "warn", "error"].includes(row.level) && (tasks
+            ? row.node === data.node && Panel.validTask(row.upid, data.node)
+            : typeof row.text === "string"))) throw new Error("Cannot verify this log snapshot.");
+    page = 0;
+    history = data;
+    if (!tasks) history = { ...data, entries: data.entries.slice().reverse() };
+    id("title").textContent = data.node + " activity";
+    id("source").value = data.source;
+    id("limit").value = data.limit;
+    id("source").disabled = id("limit").disabled = !MCPApp.supports("serverTools");
+    id("heading").textContent = tasks ? "Task history" : "System log";
+    id("hint").textContent = tasks ? "Times use your local time zone."
+      : "Last line first. Levels are estimated from each message.";
+    id("partial").hidden = !data.partial;
+    id("partial").textContent = "Incomplete history. Invalid entries omitted · " + Panel.unit(data.invalid_count);
+    draw();
+    Panel.received();
+  }
+
+  async function refresh() {
+    if (busy) return;
+    if (!id("limit").reportValidity()) {
+      id("source").value = history.source;
       return;
     }
-
-    const box = $("lines");
-    box.textContent = "";
-
-    if (state.source === "tasks") {
-      const table = document.createElement("table");
-      table.innerHTML =
-        "<thead><tr><th>Started</th><th>Type</th><th>User</th><th>Status</th></tr></thead>";
-      const body = document.createElement("tbody");
-      for (const t of rows) {
-        const tr = document.createElement("tr");
-        tr.dataset.level = t.level;
-        for (const cell of [stamp(t.starttime), t.type || "—", t.user || "—", t.status || "running"]) {
-          const td = document.createElement("td");
-          td.textContent = cell;
-          tr.appendChild(td);
-        }
-        body.appendChild(tr);
-      }
-      table.appendChild(body);
-      box.appendChild(table);
-    } else {
-      for (const line of rows) {
-        const div = document.createElement("div");
-        div.className = "line";
-        div.dataset.level = line.level;
-        div.textContent = line.text;
-        box.appendChild(div);
-      }
-      // Newest journald output is at the bottom, which is where the interesting
-      // part of a log almost always is.
-      box.scrollTop = box.scrollHeight;
-    }
-
-    MCPApp.reportSize();
-  }
-
-  function render(data) {
-    state = data;
-    $("loading").hidden = true;
-    $("panel").hidden = false;
-    $("title").textContent = `${data.node} — ${data.source === "tasks" ? "tasks" : "system log"}`;
-    $("source").value = data.source;
-    draw();
-  }
-
-  async function load() {
-    setNote("Loading…", "ok");
+    const args = { node: history.node, source: id("source").value, limit: id("limit").valueAsNumber };
+    busy = true;
+    id("limit").disabled = id("refresh").disabled = id("source").disabled = true;
+    note("Refreshing…");
     try {
-      const data = await MCPApp.callTool("proxmox_logs_panel", {
-        node: state.node,
-        source: $("source").value,
-        limit: parseInt($("limit").value, 10) || 200,
-      });
-      if (data) render(data);
-      setNote("", "ok");
-    } catch (err) {
-      setNote(err.message || String(err), "error");
+      render(await MCPApp.callTool("proxmox_logs_panel", args), args);
+    } catch (error) {
+      id("source").value = history.source;
+      id("limit").value = history.limit;
+      note("Showing the previous snapshot. " + error.message, "error");
+    } finally {
+      busy = false;
+      id("limit").disabled = id("refresh").disabled = id("source").disabled = false;
     }
   }
 
-  $("refresh").onclick = load;
-  $("source").onchange = load;
-  $("limit").onchange = load;
-  $("filter").oninput = () => draw();
-  $("level").onchange = () => draw();
-
-  $("expand").onclick = async () => {
-    const mode = await MCPApp.requestDisplayMode("fullscreen");
-    if (mode === "fullscreen") $("expand").hidden = true;
-  };
-
-  MCPApp.connect({
-    name: "beaconmcp-logs-panel",
-    onResult: (data) => {
-      if (data && data.error) fail(new Error(data.error));
-      else if (data) render(data);
-    },
-    onFail: fail,
-  });
+  id("source").onchange = id("refresh").onclick = refresh;
+  id("limit").onkeydown = event => { if (event.key === "Enter") refresh(); };
+  id("filter").oninput = id("level").onchange = () => { page = 0; draw(); };
+  id("previous").onclick = () => { page--; draw(); };
+  id("next").onclick = () => { page++; draw(); };
+  Panel.connect("beaconmcp-logs-panel", render);
 })();
 </script>
+</body>
+</html>

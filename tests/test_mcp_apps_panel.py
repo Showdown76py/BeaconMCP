@@ -228,9 +228,9 @@ async def test_logs_panel_labels_syslog_lines() -> None:
 async def test_logs_panel_flags_failed_tasks() -> None:
     """Proxmox writes "OK" on success; anything else is the failure message."""
     client = _Client({"tasks": [
-        {"upid": "UPID:1", "type": "vzdump", "status": "OK", "user": "root@pam"},
-        {"upid": "UPID:2", "type": "qmstart", "status": "unable to start VM", "user": "root@pam"},
-        {"upid": "UPID:3", "type": "qmigrate", "status": None, "user": "root@pam"},
+        {"upid": "UPID:pve1:00000001:00000001:70000000:vzdump:101:root@pam:", "type": "vzdump", "status": "OK", "user": "root@pam"},
+        {"upid": "UPID:pve1:00000002:00000001:70000000:qmstart:102:root@pam:", "type": "qmstart", "status": "unable to start VM", "user": "root@pam"},
+        {"upid": "UPID:pve1:00000003:00000001:70000000:qmigrate:103:root@pam:", "type": "qmigrate", "status": None, "user": "root@pam"},
     ]})
 
     result = await _server(client).call_tool(
@@ -238,7 +238,9 @@ async def test_logs_panel_flags_failed_tasks() -> None:
     )
 
     # A running task has no status yet and must not be painted as a failure.
-    assert [e["level"] for e in result.structured_content["entries"]] == ["info", "error", "info"]
+    entries = result.structured_content["entries"]
+    assert [e["level"] for e in entries] == ["info", "error", "info"]
+    assert [e["state"] for e in entries] == ["succeeded", "failed", "unknown"]
 
 
 async def test_logs_panel_caps_the_line_count() -> None:

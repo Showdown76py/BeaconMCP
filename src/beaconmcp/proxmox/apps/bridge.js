@@ -1,176 +1,338 @@
-// Shared MCP Apps client bridge.
-//
-// JSON-RPC 2.0 over postMessage to the host, per the ext-apps spec. Injected
-// into each ui:// document by panel.py in place of the <!--mcp-bridge-->
-// marker, so the panels stay single self-contained resources.
-//
-// Deliberately small and dependency-free: an app resource is preloaded by the
-// host before the tool even runs, so every kilobyte is paid up front.
-
 const MCPApp = (() => {
   "use strict";
-
-  const PROTOCOL_VERSION = "2026-01-26";
-
-  let nextId = 0;
+  const version = "2026-01-26";
   const pending = new Map();
-  let hostCapabilities = {};
-  let onToolResult = null;
-  let onHostContext = null;
+  const record = value => Boolean(value && typeof value === "object" && !Array.isArray(value));
+  let nextId = 0;
   let ready = false;
+  let closed = false;
+  let origin = null;
+  let caps = {};
+  let context = {};
+  let hostName;
+  let input = {};
+  let handlers;
+  let received = false;
+  let resultTimeout;
+  let observer;
+  let lastSize;
 
-  function post(message) {
-    window.parent.postMessage(message, "*");
+  function send(message) {
+    if (closed) return;
+    // a sandboxed parent can have an opaque origin
+    window.parent.postMessage({ jsonrpc: "2.0", ...message }, origin && origin !== "null" ? origin : "*");
   }
 
-  function request(method, params) {
+  function request(method, params, timeout = 30000) {
+    if (closed) return Promise.reject(new Error("Panel closed."));
     const id = ++nextId;
-    post({ jsonrpc: "2.0", id, method, params });
-    return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
-  }
-
-  function notify(method, params) {
-    post({ jsonrpc: "2.0", method, params });
-  }
-
-  // The host owns the iframe height, so it has to be told when the content
-  // reflows -- otherwise the panel renders into a fixed sliver.
-  function reportSize() {
-    notify("ui/notifications/size-changed", {
-      width: document.documentElement.scrollWidth,
-      height: document.documentElement.scrollHeight,
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(method === "ui/initialize"
+          ? "This host did not start the panel. Reopen it in an MCP Apps host."
+          : "The host did not respond in time."));
+      }, timeout);
+      pending.set(id, { resolve, reject, timer, method });
+      send({ id, method, params });
     });
   }
 
-  // A CallToolResult carries the dict in structuredContent, but a host that
-  // strips it still sends the JSON as text -- fall back rather than blank out.
-  function unwrap(result) {
-    if (result && result.structuredContent) return result.structuredContent;
-    const first = result && result.content && result.content[0];
-    if (first && first.type === "text") {
-      try { return JSON.parse(first.text); } catch { return null; }
+  function reportSize() {
+    if (!ready || closed) return;
+    const width = document.documentElement.clientWidth;
+    const height = Math.ceil(document.body.getBoundingClientRect().height);
+    if (!width || !height || (lastSize?.width === width && lastSize.height === height)) return;
+    lastSize = { width, height };
+    send({ method: "ui/notifications/size-changed", params: lastSize });
+  }
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    clearTimeout(resultTimeout);
+    observer?.disconnect();
+    window.removeEventListener("message", receive);
+    window.removeEventListener("resize", reportSize);
+    for (const ticket of pending.values()) {
+      clearTimeout(ticket.timer);
+      ticket.reject(new Error("Panel closed."));
     }
-    return null;
+    pending.clear();
+    handlers.onClose?.();
+  }
+
+  function data(result) {
+    if (!record(result)) throw new Error("Missing tool result.");
+    let value = result.structuredContent;
+    const text = result.content?.find?.(item => item?.type === "text")?.text;
+    if (value == null && typeof text === "string") {
+      try { value = JSON.parse(text); } catch { value = null; }
+    }
+    const errors = Array.isArray(value?.errors) ? value.errors.length : value?.errors;
+    if (result.isError || (record(value) && ("error" in value || errors && value.partial !== true))) {
+      const detail = typeof value?.error === "string" ? value.error : text;
+      throw new Error(typeof detail === "string" && !detail.startsWith("{")
+        ? detail.slice(0, 360) : "The tool reported an error.");
+    }
+    if (!record(value)) throw new Error("The tool returned an unreadable result.");
+    return value;
+  }
+
+  function applyContext(changes) {
+    if (!record(changes)) return;
+    context = { ...context, ...changes };
+    const root = document.documentElement;
+    if (["light", "dark"].includes(context.theme)) root.dataset.theme = context.theme;
+    if (["inline", "fullscreen"].includes(context.displayMode)) root.dataset.mode = context.displayMode;
+    if (changes.styles) {
+      const colors = changes.styles.variables;
+      for (const name of ["background-primary", "background-secondary", "text-primary", "text-secondary",
+                         "border-primary", "text-success", "text-danger", "text-warning", "ring-primary"]) {
+        const key = "--color-" + name;
+        const value = colors?.[key];
+        if (typeof value === "string" && CSS.supports("color", value) && !value.includes("var(")) {
+          root.style.setProperty(key, value);
+        } else root.style.removeProperty(key);
+      }
+    }
+    handlers.onContext(context, hostName);
+  }
+
+  function receive(event) {
+    if (event.source !== window.parent || (origin !== null && event.origin !== origin)) return;
+    const msg = event.data;
+    if (!record(msg) || msg.jsonrpc !== "2.0") return;
+    if (!("method" in msg)) {
+      const ticket = pending.get(msg.id);
+      if (!ticket || ("result" in msg) === ("error" in msg)) return;
+      pending.delete(msg.id);
+      clearTimeout(ticket.timer);
+      if (ticket.method === "ui/initialize") origin = event.origin;
+      if ("error" in msg) {
+        const error = new Error(typeof msg.error?.message === "string" && msg.error.message || "The host rejected the request.");
+        if (msg.error?.code === -32003) error.refusal = msg.error.data?.reason;
+        ticket.reject(error);
+      } else ticket.resolve(msg.result);
+      return;
+    }
+    if (!ready) return;
+    if (msg.id != null) {
+      if (msg.method === "ui/resource-teardown" || msg.method === "ping") {
+        send({ id: msg.id, result: {} });
+        if (msg.method === "ui/resource-teardown") close();
+      } else {
+        send({ id: msg.id, error: { code: -32601, message: "Unsupported method." } });
+      }
+      return;
+    }
+    if (msg.method === "ui/notifications/host-context-changed") {
+      applyContext(msg.params);
+    } else if (!received && msg.method === "ui/notifications/tool-input") {
+      input = record(msg.params?.arguments) ? msg.params.arguments : {};
+    } else if (!received && msg.method === "ui/notifications/tool-result") {
+      received = true;
+      clearTimeout(resultTimeout);
+      try { handlers.onResult(data(msg.params), input); }
+      catch (error) { handlers.onFail(error); }
+    } else if (!received && msg.method === "ui/notifications/tool-cancelled") {
+      received = true;
+      clearTimeout(resultTimeout);
+      handlers.onFail(new Error("The host cancelled this tool call. Reopen the panel to try again."));
+    }
+  }
+
+  async function connect(options) {
+    handlers = options;
+    if (window.parent === window) {
+      handlers.onFail(new Error("Open this panel from a tool result in an MCP Apps host."));
+      return;
+    }
+    window.addEventListener("message", receive);
+    window.addEventListener("pagehide", close, { once: true });
+    try {
+      const host = await request("ui/initialize", {
+        appInfo: { name: options.name, version: "1.0.0" },
+        appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
+        protocolVersion: version,
+      }, 5000);
+      if (host?.protocolVersion !== version || !record(host.hostCapabilities) || !record(host.hostContext)) {
+        throw new Error("Incompatible MCP Apps host. Check the host version.");
+      }
+      hostName = host.hostInfo?.name;
+      caps = host.hostCapabilities;
+      applyContext(host.hostContext);
+      ready = true;
+      send({ method: "ui/notifications/initialized", params: {} });
+      resultTimeout = setTimeout(() => {
+        if (!received) handlers.onFail(new Error("Still waiting for the tool result. Check the host connection."));
+      }, 20000);
+      if (typeof ResizeObserver === "function") {
+        observer = new ResizeObserver(reportSize);
+        observer.observe(document.body);
+      }
+      window.addEventListener("resize", reportSize);
+      reportSize();
+    } catch (error) {
+      if (!closed) handlers.onFail(error);
+      close();
+    }
+  }
+
+  function supports(feature, modality) {
+    return !closed && record(caps[feature]) && (!modality || record(caps[feature][modality]));
   }
 
   async function callTool(name, args) {
-    const result = await request("tools/call", { name, arguments: args });
-    const data = unwrap(result);
-    if (result && result.isError) {
-      throw new Error((data && data.error) || "tool call failed");
+    if (!ready || !supports("serverTools")) throw new Error("This host does not allow tool calls.");
+    return data(await request("tools/call", { name, arguments: args }));
+  }
+
+  async function sendMessage(text) {
+    if (!supports("message", "text")) return false;
+    const result = await request("ui/message", { role: "user", content: [{ type: "text", text }] });
+    return record(result) && !result.isError;
+  }
+
+  async function updateModelContext(snapshot) {
+    const params = {};
+    if (supports("updateModelContext", "text")) params.content = [{ type: "text", text: JSON.stringify(snapshot) }];
+    if (supports("updateModelContext", "structuredContent")) params.structuredContent = snapshot;
+    if (Object.keys(params).length) await request("ui/update-model-context", params);
+  }
+
+  async function display(mode) {
+    if (!Array.isArray(context.availableDisplayModes) || !context.availableDisplayModes.includes(mode)) return false;
+    const result = await request("ui/request-display-mode", { mode });
+    if (result?.mode !== mode) return false;
+    applyContext({ displayMode: mode });
+    return true;
+  }
+
+  return { connect, callTool, sendMessage, updateModelContext, supports, display, reportSize, record };
+})();
+
+const Panel = (() => {
+  "use strict";
+  const id = key => document.getElementById(key);
+  const number = value => typeof value === "number" && Number.isFinite(value) && value >= 0;
+  const unit = (value, suffix = "") => number(value) ? String(value) + suffix : "Unknown";
+  const validNode = value => typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._@+-]*$/.test(value);
+  const guest = row => MCPApp.record(row) && validNode(row.node) && ["qemu", "lxc"].includes(row.type)
+    && Number.isInteger(row.vmid) && row.vmid >= 100 && row.vmid <= 999999999;
+  const text = value => typeof value === "string" && value.trim() ? value : "Unknown";
+
+  function element(tag, value, className) {
+    const node = document.createElement(tag);
+    if (value != null) node.textContent = value;
+    if (className) node.className = className;
+    return node;
+  }
+
+  const taskId = /^UPID:([A-Za-z0-9][A-Za-z0-9-]*):[a-f0-9]{8}:[a-f0-9]{8,9}:[a-f0-9]{8}:[a-z0-9._~+@!-]+:[a-z0-9._~+@!-]*:[a-z0-9._~+@!-]+:$/i;
+
+  function validTask(upid, node) {
+    return validNode(node) && typeof upid === "string" && upid.startsWith("UPID:") && upid.length <= 512 && taskId.exec(upid)?.[1] === node;
+  }
+
+  async function readTask(node, upid) {
+    if (!validTask(upid, node)) throw new Error("Invalid task reference.");
+    const row = await MCPApp.callTool("proxmox_task_status", { node, upid });
+    if (row.node !== node || row.upid !== upid) throw new Error("Task identity changed.");
+    if (row.state === "running" && row.status === "running" && row.endtime == null && row.exitstatus == null) return row;
+    if (row.status !== "stopped" || !["succeeded", "failed", "warning", "cancelled"].includes(row.state) ||
+        typeof row.exitstatus !== "string" || !row.exitstatus.trim() ||
+        (row.state === "succeeded") !== (row.exitstatus === "OK")) {
+      throw new Error("No verified terminal result.");
     }
-    if (data && data.error) throw new Error(data.error);
-    return data;
+    return row;
   }
 
-  // Both of these are gated on host capabilities. Calling one the host did not
-  // advertise gets an error back, so check first and no-op quietly: a panel
-  // that works everywhere beats one that throws on a stricter host.
-  function updateModelContext(structuredContent, text) {
-    if (!hostCapabilities.updateModelContext) return Promise.resolve(false);
-    return request("ui/update-model-context", {
-      content: text ? [{ type: "text", text }] : undefined,
-      structuredContent,
-    }).then(() => true, () => false);
+  function capacity(value, total, suffix) {
+    if (!number(total)) return unit(value, suffix);
+    return unit(value, suffix) + " of " + unit(total, suffix);
   }
 
-  function sendMessage(text) {
-    if (!hostCapabilities.message) return Promise.resolve(false);
-    return request("ui/message", {
-      role: "user",
-      content: [{ type: "text", text }],
-    }).then((r) => !(r && r.isError), () => false);
+  function meter(label, amount, total) {
+    const bar = element("progress");
+    bar.setAttribute("aria-label", label);
+    bar.max = total;
+    bar.value = amount;
+    if (amount / total >= .9) bar.dataset.kind = "warn";
+    return bar;
   }
 
-  function requestDisplayMode(mode) {
-    return request("ui/request-display-mode", { mode }).then(
-      (r) => (r && r.mode) || null,
-      () => null,
-    );
+  function pager(total, page, size) {
+    const start = page * size;
+    id("range").textContent = total ? (start + 1) + "–" + Math.min(total, start + size) + " of " + total : "";
+    id("previous").disabled = page === 0;
+    id("next").disabled = start + size >= total;
+    id("previous").hidden = id("next").hidden = total <= size;
+    id("pager").hidden = !total;
+    return start;
   }
 
-  window.addEventListener("message", (event) => {
-    const message = event.data;
-    if (!message || message.jsonrpc !== "2.0") return;
-
-    if (message.id != null && pending.has(message.id)) {
-      const { resolve, reject } = pending.get(message.id);
-      pending.delete(message.id);
-      if (message.error) reject(new Error(message.error.message || "request failed"));
-      else resolve(message.result);
-      return;
-    }
-
-    switch (message.method) {
-      case "ui/notifications/tool-result":
-        if (onToolResult) onToolResult(unwrap(message.params));
-        break;
-      case "ui/notifications/host-context-changed":
-        if (onHostContext) onHostContext(message.params);
-        break;
-      case "ui/resource-teardown":
-        post({ jsonrpc: "2.0", id: message.id, result: {} });
-        break;
-    }
-  });
-
-  function applyHostContext(ctx) {
-    if (!ctx) return;
-    if (ctx.theme) document.documentElement.dataset.theme = ctx.theme;
-    const vars = ctx.styles && ctx.styles.variables;
-    if (vars) {
-      for (const [key, value] of Object.entries(vars)) {
-        document.documentElement.style.setProperty(key, value);
-      }
-    }
+  function note(message = "", kind = "") {
+    id("note").dataset.kind = kind;
+    id("note").textContent = message;
   }
 
-  /**
-   * Perform the ui/initialize handshake.
-   *
-   * Params are flat: appInfo / appCapabilities / protocolVersion. Nesting the
-   * capabilities or sending clientInfo instead of appInfo fails the host's
-   * schema check, and a rejected handshake is silent -- the host simply never
-   * answers, so the app never sends `initialized` and the host never delivers
-   * the tool result. See @modelcontextprotocol/ext-apps App.connect().
-   *
-   * `onFail` is called if the host never completes the handshake, so the panel
-   * can say so instead of sitting on a spinner forever.
-   */
-  function connect({ name, version = "1.0.0", onResult, onContext, onFail }) {
-    onToolResult = onResult;
-    onHostContext = (ctx) => { applyHostContext(ctx); if (onContext) onContext(ctx); };
+  function received() {
+    id("loading").hidden = true;
+    id("panel").hidden = false;
+    id("age").textContent = "Received " + new Date().toLocaleTimeString();
+    id("refresh").hidden = !MCPApp.supports("serverTools");
+    id("readonly").hidden = MCPApp.supports("serverTools");
+    note();
+    MCPApp.reportSize();
+  }
 
-    setTimeout(() => {
-      if (!ready && onFail) {
-        onFail(new Error("The host did not complete the ui/initialize handshake."));
-      }
-    }, 5000);
-
-    return request("ui/initialize", {
-      appInfo: { name, version },
-      appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
-      protocolVersion: PROTOCOL_VERSION,
-    }).then((result) => {
-      ready = true;
-      hostCapabilities = (result && result.hostCapabilities) || {};
-      applyHostContext(result && result.hostContext);
-      notify("ui/notifications/initialized", {});
-      reportSize();
-      return result;
-    }).catch((err) => {
-      if (onFail) onFail(err);
-      throw err;
+  function connect(name, onResult) {
+    const scheme = window.matchMedia("(prefers-color-scheme: dark)");
+    const mode = id("mode");
+    const fallbackTheme = () => {
+      document.documentElement.dataset.theme = scheme.matches ? "dark" : "light";
+    };
+    fallbackTheme();
+    scheme.addEventListener("change", fallbackTheme);
+    mode.onclick = async () => {
+      mode.disabled = true;
+      try {
+        if (!await MCPApp.display(mode.dataset.request)) note("The host kept the current view.");
+      } catch (error) { note(error.message, "error"); }
+      finally { mode.disabled = false; }
+    };
+    MCPApp.connect({
+      name, onResult,
+      onFail(error) {
+        id("loading").hidden = true;
+        note(error.message, "error");
+        MCPApp.reportSize();
+      },
+      onClose() {
+        scheme.removeEventListener("change", fallbackTheme);
+        for (const control of document.querySelectorAll("button, input, select")) control.disabled = true;
+      },
+      onContext(ctx, hostName) {
+        if (["light", "dark"].includes(ctx.theme)) scheme.removeEventListener("change", fallbackTheme);
+        const expanded = ctx.displayMode === "fullscreen";
+        mode.dataset.request = expanded ? "inline" : "fullscreen";
+        mode.textContent = expanded ? "Exit full screen" : "Expand";
+        // dashboard panels have an external fullscreen control
+        mode.hidden = hostName === "beaconmcp-dashboard" || !Array.isArray(ctx.availableDisplayModes) ||
+          !ctx.availableDisplayModes.includes(mode.dataset.request);
+      },
     });
   }
 
-  return {
-    connect,
-    callTool,
-    updateModelContext,
-    sendMessage,
-    requestDisplayMode,
-    reportSize,
-    hostSupports: (name) => Boolean(hostCapabilities[name]),
-  };
+  async function ask(button, prompt) {
+    button.disabled = true;
+    try {
+      if (!await MCPApp.sendMessage(prompt)) throw new Error("The host declined the message.");
+      note("Request passed to the host. Check your conversation.");
+    } catch (error) { note(error.message, "error"); }
+    finally { button.disabled = false; }
+  }
+
+  return { id, number, unit, validNode, guest, text, element, capacity, meter, pager, validTask, readTask, note, received, connect, ask };
 })();
