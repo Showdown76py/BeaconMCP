@@ -220,11 +220,10 @@ def _created(entry: dict) -> float:
 
 
 class RedfishBackend:
-    type = "redfish"
-
     def __init__(self, device: BMCDevice, config: Config) -> None:
         self.device = device
         self.id = device.id
+        self.type = device.type
         self._url = _origin(device.host)
         self._auth = (device.user, device.password)
         self._verify = self.verify_tls = device.verify_tls
