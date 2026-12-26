@@ -27,6 +27,7 @@ from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 
+from ..bmc.diagnostics import power_snapshot
 from ..config import Config
 from ..utils import filter_fields
 from .client import MAX_PARALLEL, ProxmoxClient, parallel_map
@@ -133,9 +134,10 @@ async def _bmc_summary(bmc_registry: dict, config: Config, node: str) -> dict[st
     summary: dict[str, Any] = {"device_id": device.id, "type": device.type, "jump_host": node}
     power = await _bmc_read(client.power_status)
     health = await _bmc_read(client.health)
-    if "error" not in power and not power.get("power_status"):
-        power = {"error": "No BMC power state was reported."}
-    summary["power"] = power.get("power_status")
+    snapshot = power_snapshot(device.id, device.type, power)
+    if not snapshot or snapshot.get("power") in (None, "unknown"):
+        power = {"error": power.get("error") or "No valid BMC power state was reported."}
+    summary["power"] = power.get("power_status", power.get("power_state"))
     summary["health_summary"] = {
         k: v for k, v in health.items()
         if k in ("overall", "overall_health", "health_at_a_glance", "fans",

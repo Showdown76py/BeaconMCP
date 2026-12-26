@@ -9,6 +9,8 @@ from mcp import Client
 from mcp.server.mcpserver import MCPServer
 
 from beaconmcp import bmc
+from beaconmcp.config import Config
+from beaconmcp.dashboard.console import ConsoleConfig
 
 
 def device(name="rack", kind="redfish", verify_tls=True):
@@ -244,6 +246,45 @@ async def test_unusable_status_is_an_error(reply):
     ):
         expected = "failed"
     assert result["code"] == expected
+
+
+@pytest.mark.parametrize("kind", ["idrac", "supermicro", "redfish"])
+@pytest.mark.parametrize("verify", [True, False])
+async def test_redfish_alias_survives_registry_sdk_and_console(kind, verify):
+    config = Config._build({"bmc": {"devices": [{
+        "id": "rack", "type": kind, "host": "controller.invalid", "user": "reader",
+        "password": "dummy", "verify_tls": verify,
+    }]}})
+    registry = bmc.build_registry(config)
+    ping = AsyncMock(side_effect=[
+        {"Members": [{"@odata.id": "/redfish/v1/Systems/one"}]},
+        {"PowerState": "On", "Id": "one"},
+    ])
+    registry["rack"]._request = ping
+    async with Client(server(registry["rack"])) as client:
+        devices = await call(client, "list_devices")
+        status = await call(client, "power_status", device_id="rack")
+    console = ConsoleConfig.from_config(config)
+    view = console.snapshot("bmc_power_status", status, device="rack")
+    assert view and view["power"] == "on"
+    assert devices["devices"] == [{"id": "rack", "type": kind}]
+    assert status["type"] == kind and status["power_state"] == "on"
+    if not verify:
+        assert view["status"] == "warning" and view["code"] == "tls_unverified"
+    assert ping.await_count == 2
+
+
+@pytest.mark.parametrize("conflict", [
+    {"power_state": "off"}, {"status": "error"}, {"code": "permission"},
+    {"type": "ipmi"}, {"device_id": "other"}, {"partial": True}, {"errors": ["stale"]},
+    {"verify_tls": False},
+])
+async def test_contradictory_power_reading_does_not_gain_an_ok_label(conflict):
+    one = device()
+    one.power_status.return_value = {"power_status": "on", **conflict}
+    result = await bmc.diagnose_device({"rack": one}, "rack")
+    assert result["status"] == "error" and result["code"] == "invalid_response"
+    assert result["power_status"] == "unknown"
 
 
 async def test_unknown_diagnostic_does_not_invoke_another_device():

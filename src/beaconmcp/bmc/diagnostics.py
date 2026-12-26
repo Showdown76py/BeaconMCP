@@ -76,6 +76,52 @@ _PROBLEMS = {
 }
 
 
+_WARNINGS = {
+    "tls_unverified": (
+        "The controller responded without certificate verification.",
+        "Provision a matching certificate and trusted CA, then enable verify_tls.",
+    ),
+    "transition": (
+        "A power transition is in progress.",
+        "Check the power state again after the transition.",
+    ),
+}
+
+
+def _warning(code: str) -> dict[str, str]:
+    message, suggestion = _WARNINGS[code]
+    return {"status": "warning", "code": code, "message": message, "suggestion": suggestion}
+
+
+def power_snapshot(device: str, kind: str, data: dict[str, Any]) -> dict[str, str] | None:
+    if data.get("device_id", device) != device or data.get("type", kind) != kind:
+        return None
+    status, code = data.get("status", "ok"), data.get("code", "ok")
+    if not isinstance(code, str) or data.get("errors") or data.get("partial"):
+        return None
+    # only relay local guidance, never raw controller or transport errors
+    if status == "error" and code in _PROBLEMS:
+        message, suggestion = _PROBLEMS[code]
+        return {"error": "read_unavailable", "message": message, "suggestion": suggestion}
+    power = data.get("power_state", data.get("power_status"))
+    if "error" in data or not isinstance(power, str):
+        return None
+    state = power.lower()
+    if state not in ("on", "off", "paused", "poweringon", "poweringoff", "unknown"):
+        return None
+    if str(data.get("power_status", state)).lower() != state:
+        return None
+    if status not in ("ok", "warning") or (status == "ok" and code != "ok"):
+        return None
+    if data.get("verify_tls") is False and code in ("ok", "tls_unverified"):
+        return {"power": state, **_warning("tls_unverified")}
+    if state in ("poweringon", "poweringoff") and code in ("ok", "transition"):
+        return {"power": state, **_warning("transition")}
+    if status == "ok" and code == "ok":
+        return {"power": state}
+    return None
+
+
 async def diagnose_device(
     registry: dict[str, BMCClient],
     device_id: str | None,
@@ -134,31 +180,23 @@ def _failure(result: dict[str, Any], code: str) -> dict[str, Any]:
 
 
 def _reading(result: dict[str, Any], reply: dict[str, Any]) -> dict[str, Any]:
-    power = reply.get("power_status")
-    state = power.lower() if isinstance(power, str) else None
-    if state not in ("on", "off", "paused", "poweringon", "poweringoff"):
+    snapshot = power_snapshot(result["device_id"], result["type"], reply)
+    if (
+        not snapshot
+        or snapshot.get("power") in (None, "unknown")
+        or reply.get("verify_tls", result["verify_tls"]) is not result["verify_tls"]
+    ):
         return _failure(result, "invalid_response")
+    state = snapshot["power"]
     result["power_status"] = state
-    if result["type"] == "redfish":
+    if result["type"] in ("redfish", "idrac", "supermicro"):
         result["power_state"] = state
     if result["type"] == "ipmi" and reply.get("raw") == f"Chassis Power is {state}":
         result["raw"] = reply["raw"]
     if result["verify_tls"] is False:
-        return {
-            **result,
-            "status": "warning",
-            "code": "tls_unverified",
-            "message": "The controller responded without certificate verification.",
-            "suggestion": "Provision a matching certificate and trusted CA, then enable verify_tls.",
-        }
+        return {**result, **_warning("tls_unverified")}
     if state in ("poweringon", "poweringoff"):
-        return {
-            **result,
-            "status": "warning",
-            "code": "transition",
-            "message": "A power transition is in progress.",
-            "suggestion": "Check the power state again after the transition.",
-        }
+        return {**result, **_warning("transition")}
     return {
         **result,
         "status": "ok",

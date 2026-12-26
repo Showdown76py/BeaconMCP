@@ -150,3 +150,15 @@ async def test_complete_zero_readings_and_real_hardware_warning_are_still_comple
     assert result["cpu_pct"] == result["uptime_h"] == result["mem_used_gb"] == 0
     assert not result.get("partial") and not result.get("errors")
     assert result["bmc"]["health_summary"]["health_at_a_glance"]["fans"] == "Warning"
+
+
+@pytest.mark.parametrize("conflict", [
+    {"power_state": "off"}, {"device_id": "other"}, {"partial": True},
+    {"error": "failed"}, {"errors": ["failed"]}, {"type": "other"},
+])
+async def test_cluster_never_labels_a_conflicting_power_reading_authoritative(conflict):
+    device = controller({"power_status": "ON", **conflict}, {"overall": "OK"})
+    result = await health(Cluster(), device)
+    assert result["partial"] and result["errors"][0]["source"] == "bmc.power"
+    assert result["bmc"]["power"] is None
+    assert result["bmc"]["health_summary"] == {"overall": "OK"}
