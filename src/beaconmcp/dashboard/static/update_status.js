@@ -56,6 +56,14 @@ const BeaconUpdateStatus = (() => {
     if (data?.rolled_back === true) return caution("The checkout was rolled back. Verify dependencies and service health.");
     if (data?.code === "target_changed") return failure("The target changed. Check again and review the new revision.");
     if (data?.code === "restart_status_unavailable") return failure("Restart status was lost. Verify the service before retrying.");
+    if (data?.code === "restart_unconfirmed" || data?.restart_mode === "unknown") {
+      return caution("Restart unconfirmed. Verify the service and its update monitor before retrying.");
+    }
+    if (data?.error === "role_required") return failure("This update requires an administrator account.");
+    if (data?.error === "unauthorized" || data?.error === "bearer_expired") {
+      return failure("Your session expired. Sign in again and check the service.");
+    }
+    if (data?.error === "csrf") return failure("Reload the page and review the update again.");
     if (!httpOK || data?.ok !== true) {
       const reason = data?.ok === false && (data.message || data.error);
       return failure(reason || "The update outcome is unknown. Check the service and checkout before retrying.");

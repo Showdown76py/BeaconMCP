@@ -331,6 +331,15 @@ def serve(shape, chat, maintenance):
 
                 def apply(**kw):
                     fixtures.applied.append(kw.get("expected_sha"))
+                    if fixtures.outcome == "unknown":
+                        return updates.UpdateResult(
+                            ok=True,
+                            code="restart_unconfirmed",
+                            restart_mode="unknown",
+                            to_ref="b" * 12,
+                            from_ref="a" * 12,
+                            steps=[updates.UpdateStep("restart", False, "No response from the service manager.")],
+                        )
                     if fixtures.outcome == "rollback":
                         return updates.UpdateResult(
                             ok=False,

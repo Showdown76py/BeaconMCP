@@ -341,6 +341,18 @@ def exercise(browser, options, server, mode, axe):
             access(page, url, capture)
         else:
             update(page, mode, fixtures, seed, capture)
+            sign_out(page, url, mode)
+            fixtures.outcome = "unknown"
+            seed = sign_in(page, url, clients, lambda *_: None, native=False, maintenance=True)
+            page.goto(url + "/app/settings#updates")
+            page.click("#review-update")
+            page.fill("#approval-code", pyotp.TOTP(seed).at(time.time() + 15))
+            page.get_by_role("button", name="Apply update", exact=True).click()
+            page.locator("#update-state").filter(has_text="Restart unconfirmed").wait_for()
+            assert fixtures.applied == ["b" * 40, "b" * 40]
+            assert page.locator("#review-update").is_hidden()
+            page.locator("#updates").evaluate("el=>el.scrollIntoView()")
+            capture(page, "uncertain")
         sign_out(page, url, mode)
         assert not errors, errors
         capture.finish()

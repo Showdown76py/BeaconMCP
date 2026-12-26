@@ -64,3 +64,19 @@ test("a public page never sends an update request on load", () => {
   });
   assert.equal(calls.length, 0);
 });
+
+test("an interrupted restart request never recommends a second restart", () => {
+  const body = {
+    ok: true, restart_scheduled: false, code: "restart_unconfirmed", state: "unknown",
+    restart_mode: "unknown", to_ref: sha.slice(0, 12), steps: [{step:"restart", ok:false}],
+  };
+  for (const httpOK of [true, false]) {
+    const notice = result(httpOK, body, sha);
+    assert.equal(notice.tone, "warning");
+    assert.match(notice.text, /monitor/);
+    assert.doesNotMatch(notice.text, /restart the service|scheduled/i);
+  }
+  assert.match(result(false, {error:"role_required"}, sha).text, /administrator/i);
+  assert.match(result(false, {error:"bearer_expired"}, sha).text, /sign in/i);
+  assert.match(result(false, {error:"csrf"}, sha).text, /reload/i);
+});
