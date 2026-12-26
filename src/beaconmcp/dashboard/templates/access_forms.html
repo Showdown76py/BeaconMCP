@@ -1,5 +1,5 @@
 {% macro copy_button(target, label) %}
-  <button class="btn copy" type="button" data-copy-target="{{ target }}" hidden>
+  <button class="btn copy" type="button" data-copy-target="{{ target }}" aria-describedby="{{ target }}-status" hidden>
     <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
       <rect x="9" y="9" width="11" height="12" rx="2"/><path d="M5 15H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h9a1 1 0 0 1 1 1v1"/>
     </svg>
@@ -30,17 +30,18 @@
 
 {% macro issued(value, label, title, next_url, instructions) %}
   <section class="issued" aria-labelledby="issued-title">
-    <h2 tabindex="-1" id="issued-title" autofocus>{{ title }}</h2>
-    <p>{{ instructions }}</p>
+    <h2 tabindex="-1" id="issued-title" aria-describedby="issued-instructions" autofocus>{{ title }}</h2>
+    <p id="issued-instructions">{{ instructions }}</p>
     <div class="issued-actions">
       {{ copy_button("issued-value", label) }}
-      <a class="btn" href="{{ next_url }}">Done</a>
+      <details class="disclosure">
+        <summary class="btn"><span>Show {{ label }}</span><span>Hide {{ label }}</span></summary>
+        <textarea class="token-value" id="issued-value" aria-label="{{ label|capitalize }} to copy"
+                  readonly rows="3" dir="ltr" spellcheck="false" autocomplete="off" translate="no">{{ value }}</textarea>
+      </details>
+      <a class="btn" href="{{ next_url }}" aria-describedby="issued-instructions">Done</a>
     </div>
     <p class="feedback" role="status" id="issued-value-status"></p>
-    <details class="disclosure">
-      <summary><span>Show {{ label }}</span><span>Hide {{ label }}</span></summary>
-      <code class="token-value" id="issued-value" translate="no">{{ value }}</code>
-    </details>
   </section>
 {% endmacro %}
 
@@ -88,14 +89,15 @@
   <details class="revoke" name="revocation">
     <summary class="btn">
       <span>{{ action }}<span class="sr-only"> {{ label }} ({{ reference }})</span></span>
-      <span>Keep {{ kind }}</span>
+      <span>Keep {{ kind }}<span class="sr-only"> {{ label }} ({{ reference }})</span></span>
     </summary>
     <form method="post" action="{{ route }}">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
       <input type="hidden" name="{{ field }}" value="{{ value }}">
       <strong>{{ action }} {{ label }}?</strong>
       <p><code>{{ reference }}</code> · {{ consequence }}</p>
-      <button class="btn btn-danger" type="submit">{{ action }} {{ kind }}</button>
+      <button class="btn btn-danger" type="submit"
+              aria-label="{{ action }} {{ kind }} {{ label }} ({{ reference }})">{{ action }} {{ kind }}</button>
     </form>
   </details>
 {% endmacro %}

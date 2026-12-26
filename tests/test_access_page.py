@@ -14,6 +14,7 @@ from beaconmcp.dashboard.db import Database
 from beaconmcp.dashboard.dyn_reg import DynamicSlugStore
 from beaconmcp.dashboard.session import SessionStore
 from test_dashboard_chat import FakeClientStore, FakeTokenStore, _login
+from test_dashboard_integration import _markup_controls
 
 
 @pytest.fixture
@@ -57,6 +58,38 @@ def test_created_link_has_the_public_origin_and_can_be_cancelled_once(access):
     other = deps.dyn_reg.mint(owner_client_id="c", label="Workshop")
     assert browser.post("/app/connectors/slug/delete", data=form).status_code == 303
     assert deps.dyn_reg.load(other.slug) == other
+
+
+@pytest.mark.parametrize(
+    ("route", "field"),
+    [("/app/tokens", "name"), ("/app/connectors/slug", "label")],
+)
+def test_native_disclosure_has_a_selectable_value_before_done(access, route, field):
+    browser, _, csrf = access
+    response = browser.post(
+        route,
+        data={"csrf_token": csrf, field: "Laptop", "totp": "123456"},
+    )
+    section = response.text.split('<section class="issued"', 1)[1].split("</section>", 1)[0]
+    controls = _markup_controls(section)
+    title = controls["issued-title"][1]
+    assert title["aria-describedby"] in controls
+    tag, value = controls["issued-value"]
+    assert tag == "textarea" and "readonly" in value and "name" not in value
+    assert value["aria-label"] and value["autocomplete"] == "off"
+    assert section.index('<details class="disclosure">') < section.index('id="issued-value"')
+    assert section.index("</details>") < section.index(">Done</a>")
+
+
+def test_revoke_controls_distinguish_tokens_with_the_same_name(access):
+    browser, deps, _ = access
+    tokens = [deps.token_store.issue("c", name="Notebook")[0] for _ in range(2)]
+    page = browser.get("/app/tokens").text
+    for token in tokens:
+        target = f"Notebook ({token[:12]}…)"
+        assert token not in page
+        assert f'Keep token<span class="sr-only"> {target}' in page
+        assert f'aria-label="Revoke token {target}"' in page
 
 
 def test_cancel_is_owner_scoped_and_preserves_a_racing_registration(access):

@@ -8,8 +8,9 @@
     button.hidden = false;
     let timer;
     button.addEventListener("click", async () => {
+      if (button.getAttribute("aria-disabled") === "true") return;
       clearTimeout(timer);
-      button.disabled = true;
+      button.setAttribute("aria-disabled", "true");
       status.textContent = "";
       try {
         if (!target.textContent) throw new Error();
@@ -22,7 +23,7 @@
         const reveal = target.closest("details")?.open === false ? "Reveal the value, then " : "";
         status.textContent = "Clipboard unavailable. " + (reveal || "Please ") + "select and copy the text manually.";
       } finally {
-        button.disabled = false;
+        button.removeAttribute("aria-disabled");
       }
     });
   }
@@ -52,7 +53,7 @@
 
   const secret = document.getElementById("issued-value");
   window.addEventListener("pagehide", () => {
-    if (secret) secret.textContent = "";
+    if (secret) secret.value = secret.textContent = "";
     for (const input of document.querySelectorAll('input[name="totp"]')) input.value = "";
   });
   window.addEventListener("pageshow", event => {

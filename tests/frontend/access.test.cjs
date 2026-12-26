@@ -12,13 +12,18 @@ function element(values = {}) {
     addEventListener(type, fn) { events[type] = fn; },
     emit(type, payload = {}) { return events[type](payload); },
     focus() { this.focused = true; },
-    removeAttribute(key) { if (key === "data-error") delete this.dataset.error; },
+    getAttribute(key) { return this[key]; },
+    setAttribute(key, value) { this[key] = value; },
+    removeAttribute(key) {
+      if (key === "data-error") delete this.dataset.error;
+      else delete this[key];
+    },
     dataset: {}, textContent: "", ...values,
   };
 }
 
 function load({ writeText, keys } = {}) {
-  const secret = element({ textContent: "temporary value", closest: () => ({ open: false }) });
+  const secret = element({ value: "temporary value", textContent: "temporary value", closest: () => ({ open: false }) });
   const button = element({ hidden: true, dataset: { copyTarget: "issued-value" } });
   const feedback = element();
   const otp = element({ value: "111111" });
@@ -65,12 +70,15 @@ test("copy waits for the clipboard and gives a manual fallback on rejection", as
   });
   assert.equal(button.hidden, false);
   const first = button.emit("click");
-  assert.equal(button.disabled, true);
+  assert.equal(button.getAttribute("aria-disabled"), "true");
+  assert.ok(!button.disabled);
+  await button.emit("click");
+  assert.equal(seen.length, 1);
   assert.equal(feedback.textContent, "");
   finish.reject(new Error("denied"));
   await first;
   assert.match(feedback.textContent, /Reveal the value/);
-  assert.equal(button.disabled, false);
+  assert.ok(!button.getAttribute("aria-disabled"));
   const second = button.emit("click");
   finish.resolve();
   await second;
@@ -89,6 +97,7 @@ test("cancel returns focus to the summary and navigation clears transient values
   window.emit("pagehide");
   assert.equal(otp.value, "");
   assert.equal(secret.textContent, "");
+  assert.equal(secret.value, "");
   window.emit("pageshow", { persisted: true });
   assert.deepEqual(navigations, ["/app/tokens"]);
 });
