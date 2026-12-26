@@ -1,7 +1,9 @@
 """proxmox_fetch_url guard: addresses owned by the BeaconMCP host are refused."""
 from __future__ import annotations
 
+import errno
 import socket
+from unittest.mock import Mock
 
 import pytest
 
@@ -46,6 +48,22 @@ def test_loopback_stays_local(addr: str) -> None:
 
 def test_unowned_documentation_address_is_not_local() -> None:
     assert not system._is_local_address("192.0.2.10")
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.EADDRINUSE, errno.EADDRNOTAVAIL])
+def test_ambiguous_bind_never_confirms_an_address_is_remote(monkeypatch, code):
+    sock = Mock()
+    sock.bind.side_effect = OSError(code, "private diagnostic")
+    sockets = Mock(wraps=socket)
+    sockets.socket.return_value = sock
+    monkeypatch.setattr(system, "socket", sockets)
+    if code == errno.EADDRNOTAVAIL:
+        assert not system._is_local_address("192.0.2.12")
+    else:
+        with pytest.raises(system._LocalTargetRefused, match="verify") as exc:
+            system._is_local_address("192.0.2.12")
+        assert "private" not in str(exc.value)
+    sock.close.assert_called_once_with()
 
 
 def test_unowned_rfc1918_stays_allowed() -> None:

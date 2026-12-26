@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import errno
 import hashlib
 import ipaddress
 import os
@@ -396,8 +397,10 @@ def _is_host_address(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
     try:
         sock.bind((str(ip), 0))
         return True
-    except OSError:
-        return False
+    except OSError as exc:
+        if exc.errno == errno.EADDRNOTAVAIL:
+            return False
+        raise _LocalTargetRefused("Could not verify whether the target address is local.") from None
     finally:
         sock.close()
 
@@ -637,8 +640,15 @@ async def _send_staged(
                     node, f"pct push {vmid} {shlex.quote(remote_path)} {shlex.quote(dest)}", timeout=600,
                 )
                 if push.get("exit_code") != 0:
-                    detail = push.get("stderr") or push.get("error") or "unknown"
-                    return {"status": "error", "error": f"pct push failed: {str(detail)[:300]}"}
+                    # the upload link holder can see this response
+                    detail = str(push.get("stderr") or "").lower()
+                    if "no such directory" in detail or "no such file or directory" in detail:
+                        reason = "no such directory or file. Check the destination path."
+                    elif "permission denied" in detail:
+                        reason = "permission denied. Check the destination permissions."
+                    else:
+                        reason = "check the guest destination and the node logs."
+                    return {"status": "error", "error": f"pct push failed: {reason}"}
     except TimeoutError:
         raise
     except Exception:

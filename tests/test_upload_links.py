@@ -270,6 +270,24 @@ async def test_failed_push_is_500_not_502(env, monkeypatch: pytest.MonkeyPatch) 
     assert "no such directory" in resp.json()["error"]
 
 
+@pytest.mark.parametrize("detail", ["no such directory: private-marker", "private-marker"])
+async def test_failed_push_keeps_node_diagnostics_private(env, monkeypatch, detail):
+    async def failing_push(host, command, timeout):
+        assert command.startswith("pct push ")
+        return {"exit_code": 1, "stderr": detail}
+
+    monkeypatch.setattr(env.ssh, "exec_command", failing_push)
+    link = await _mint(env)
+    reply = await env.http.put(link["url"], content=b"data")
+    assert reply.status_code == 500
+    assert "pct push failed" in reply.json()["error"]
+    assert "private-marker" not in reply.text
+    result = await env.tools["proxmox_upload_link"](link_id=link["link_id"])
+    assert "private-marker" not in str(result)
+    assert not env.ssh.node_files
+    assert not list(env.staging.iterdir())
+
+
 async def test_node_copy_is_removed_after_a_failed_sftp(env, monkeypatch: pytest.MonkeyPatch) -> None:
     async def partial_put(host: str, local_path: str, remote_path: str, **kwargs) -> None:
         env.ssh.node_files[remote_path] = b"partial"
