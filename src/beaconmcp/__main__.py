@@ -1310,7 +1310,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             return _sensitive_json({"error": "invalid_request"}, status_code=400)
 
         # CLI revocation or a callback change can land during review
-        _, invalid = _validate_authorize_params(normalized)
+        _, invalid = _validate_authorize_params(request, normalized)
         if invalid is not None:
             invalid.headers.update(oauth_ui.SENSITIVE_HEADERS)
             return invalid
