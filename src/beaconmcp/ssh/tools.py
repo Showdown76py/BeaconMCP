@@ -92,9 +92,9 @@ def register_ssh_tools(mcp: MCPServer, ssh_client: SSHClient) -> None:
         is auto-declared as an SSH host under its own name, so reaching the
         hypervisor reuses the same identifier as ``proxmox_run(node=…)``.
 
-        To run **inside a VM or LXC** managed by Proxmox, prefer
-        ``proxmox_run`` (QEMU Guest Agent / ``pct exec``) — no SSH is needed
-        and it works even when the guest has no inbound network reachability.
+        For guest commands, ``proxmox_run`` uses the QEMU Guest Agent for VMs.
+        LXC requires SSH to the Proxmox node to run ``pct exec``.
+        Both routes work without inbound access to the guest.
         """
         if exec_id:
             session = SSHClient.get_session(exec_id)

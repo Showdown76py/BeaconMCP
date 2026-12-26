@@ -841,8 +841,8 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         - **LXC**: SFTP-streams to ``/tmp/`` on the Proxmox node, then
           ``pct push <vmid>`` into the container, and cleans up.
         - **VM**: SFTP-streams directly into the VM. The VM must be
-          SSH-reachable — declared under ``ssh.hosts[]`` or matched by
-          ``ssh.vmid_to_ip``. For VMs without SSH, fall back to
+          declared under ``ssh.hosts[]`` by VMID or with a unique address
+          matching ``ssh.vmid_to_ip``. For VMs without SSH, fall back to
           ``proxmox_write_file`` (45 KiB cap).
 
         When ``verify_checksum=True``, computes a SHA-256 locally and
@@ -864,8 +864,8 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             return {
                 "status": "error",
                 "error": (
-                    f"Staging file {source!r} not found. Place it in "
-                    f"{_staging_dir(client)} first (SCP, dashboard, etc.)."
+                    f"Staging file {source!r} not found. Use proxmox_list_transfers "
+                    "to check the directory or send the file with proxmox_upload_link."
                 ),
             }
         size_bytes = local_path.stat().st_size
@@ -1109,9 +1109,8 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
 
         Set ``overwrite=True`` to replace an existing file in the staging
         directory. Without it, the tool refuses to clobber existing files.
-        Data is streamed to a sibling ``<dest>.part`` file and atomically
-        renamed on success, so an interrupted transfer never leaves a
-        half-written file at ``dest``.
+        BeaconMCP stages the data in a private temporary file and publishes
+        it atomically at ``dest`` after the transfer and requested checks.
 
         When ``verify_checksum=True`` but the guest lacks ``sha256sum``,
         the success response carries ``checksum_verified=False`` and a
@@ -1627,6 +1626,9 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
         exec_id: str = "",
     ) -> dict[str, Any]:
         """Run a command inside a VM (QEMU Guest Agent) or container (LXC pct exec).
+
+        LXC requires SSH to the Proxmox node. Both routes work without
+        inbound access to the guest.
 
         ``command`` is a shell command line in both cases: pipes, redirections,
         ``&&`` and quoting work. Linux/Unix VMs and containers run it with

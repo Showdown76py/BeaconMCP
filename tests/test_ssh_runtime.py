@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from beaconmcp.config import Config, FeaturesConfig, ServerConfig, SSHConfig, SSHHost
+from beaconmcp.config import Config, FeaturesConfig, PVENode, ServerConfig, SSHConfig, SSHHost
 from beaconmcp.ssh import client as ssh
 from beaconmcp.ssh import tools as ssh_tools
 
@@ -25,6 +25,21 @@ def _client(*hosts: SSHHost, template: str | None = None) -> ssh.SSHClient:
 
 def _host(name="lab", address="192.0.2.111", user="operator"):
     return SSHHost(name, address, user, password="synthetic")
+
+
+def test_missing_node_and_tool_help_identify_the_lxc_ssh_target():
+    client = _client(_host())
+    client._config.pve_nodes.append(PVENode("node1", "192.0.2.1", "lab@pve!api", "fixture"))
+    tools = {}
+    ssh_tools.register_ssh_tools(
+        SimpleNamespace(tool=lambda: lambda fn: tools.setdefault(fn.__name__, fn)),
+        client,
+    )
+    with pytest.raises(ssh.SSHHostResolutionError) as exc:
+        client.resolve("node1")
+    for hint in (str(exc.value), tools["ssh_run"].__doc__):
+        assert "LXC" in hint and "SSH to the Proxmox node" in hint
+        assert "proxmox_run" in hint and "QEMU Guest Agent" in hint
 
 
 @pytest.mark.parametrize("target", ["192.0.2.111", "111"])
