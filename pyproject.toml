@@ -75,7 +75,7 @@ include = [
     "/src/beaconmcp/assets/**/*.webp",
     "/src/beaconmcp/assets/client_logos/SOURCE.md",
     "/src/beaconmcp/assets/client_logos/simpleicons/_meta.json",
-    "/scripts/*.py", "/tests/**/*.py", "/tests/frontend/*.cjs",
+    "/scripts/*.py", "/tests/**/*.py", "/tests/frontend/*.cjs", "/tests/browser/requirements.txt",
     "/docs/**/*.md", "/docs/**/*.png", "/docs/**/*.svg",
     "/deploy/install.sh", "/deploy/beaconmcp", "/deploy/beaconmcp.service",
     "/.github/workflows/*.yml", "/.github/dependabot.yml",
