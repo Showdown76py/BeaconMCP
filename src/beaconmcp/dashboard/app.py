@@ -472,9 +472,31 @@ def _passkeys_ready(deps: DashboardDeps) -> bool:
 def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
     """Return Starlette routes for the dashboard, ready to mount."""
 
+    destinations = {
+        "/app/overview", "/app/operations", "/app/usage", "/app/settings",
+        "/app/chat", "/app/tokens", "/app/connectors",
+        "/app/settings#updates", "/app/operations#sessions",
+        *(f"/app/tokens?client={key}" for key in GUIDES),
+    }
+
+    def _destination(value: object) -> str:
+        value = value.strip() if isinstance(value, str) else ""
+        return value if value in destinations else ""
+
+    def _has_inventory() -> bool:
+        return bool(deps.console.nodes or deps.console.hosts or deps.console.devices)
+
     def _default_landing() -> str:
-        """Post-login destination: chat if Gemini is configured, else tokens."""
+        if _has_inventory():
+            return "/app/overview"
         return "/app/chat" if deps.engine is not None else "/app/tokens"
+
+    def _return_to(path: str, next_url: str) -> Response:
+        query = f"?next={quote(next_url, safe='/')}" if next_url else ""
+        return RedirectResponse(path + query, status_code=302)
+
+    def _login_redirect(next_url: str) -> Response:
+        return _return_to("/app/login", _destination(next_url) if _has_inventory() else "")
 
     async def index(request: Request) -> Response:
         session = _load_session(request, deps)
@@ -487,21 +509,19 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
     async def login_get(request: Request) -> Response:
         sso_error = _SSO_ERRORS.get(request.query_params.get("sso_error", ""))
         session = _load_session(request, deps)
-        # an sso error is always shown: bouncing to /app/refresh would send an
-        # sso user straight back to the IdP that just failed (loop)
+        next_url = _destination(request.query_params.get("next"))
+        # renewing on an sso error would send the browser back to the same idp
         if session and sso_error is None:
-            # If a valid session already exists, send to the default landing.
             if _bearer_live(deps, session):
-                return RedirectResponse(_default_landing(), status_code=302)
-            # Session valid but bearer stale -> refresh page is the right one.
-            return RedirectResponse("/app/refresh", status_code=302)
+                return RedirectResponse(next_url or _default_landing(), status_code=302)
+            return _return_to("/app/refresh", next_url)
 
         return _render(
             "login.html",
             request,
             deps,
             client_id="",
-            next=request.query_params.get("next", ""),
+            next=next_url,
             banner=sso_error,
             locked=False,
             passkeys_enabled=_passkeys_ready(deps),
@@ -630,9 +650,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         client_id = _v("client_id").strip()
         client_secret = _v("client_secret")
         totp = _v("totp").strip()
-        next_url = _v("next").strip() or _default_landing()
-        if not next_url.startswith("/app/"):
-            next_url = _default_landing()
+        next_url = _destination(_v("next")) or _default_landing()
 
         def _fail(message: str, *, status: int = 400, locked: bool = False) -> Response:
             if _wants_json(request):
@@ -703,9 +721,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         start = (deps.sso_hooks or {}).get("start")
         if not deps.sso_label or start is None:
             return RedirectResponse("/app/login", status_code=302)
-        next_url = request.query_params.get("next", "").strip()
-        if not next_url.startswith("/app/"):
-            next_url = ""
+        next_url = _destination(request.query_params.get("next"))
         return await start(
             request,
             next_url=next_url,
@@ -719,8 +735,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
     ) -> Response:
         """called by the oidc callback once the sso account is allowed in.
         ``replaces``: session id of the browser that started the sign-in."""
-        if not next_url.startswith("/app/"):
-            next_url = _default_landing()
+        next_url = _destination(next_url) or _default_landing()
         return _start_session(
             request, client_id=client_id, client_secret="",
             next_url=next_url, as_json=False, auth_time=auth_time, replaces=replaces,
@@ -730,22 +745,17 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         deps.sso_hooks["dashboard"] = _sso_finish
 
     def _sso_renew_redirect(next_url: str) -> Response:
-        """stale bearer of an sso user: straight back through the IdP, which
-        usually renews silently. a failure lands on /app/login with the
-        error shown, never back here."""
-        if not next_url.startswith("/app/"):
-            next_url = ""
-        query = f"?next={quote(next_url, safe='/')}" if next_url else ""
-        return RedirectResponse(f"/app/sso{query}", status_code=302)
+        return _return_to("/app/sso", _destination(next_url))
 
     async def refresh_get(request: Request) -> Response:
         session = _load_session(request, deps)
+        next_url = _destination(request.query_params.get("next"))
         if not session:
-            return RedirectResponse("/app/login", status_code=302)
+            return _login_redirect(next_url)
         if _bearer_live(deps, session):
-            return RedirectResponse(_default_landing(), status_code=302)
+            return RedirectResponse(next_url or _default_landing(), status_code=302)
         if _is_sso_user(deps, session.client_id):
-            return _sso_renew_redirect(request.query_params.get("next", ""))
+            return _sso_renew_redirect(next_url)
 
         client_name = (
             deps.client_store.get_name(session.client_id)  # type: ignore[attr-defined]
@@ -757,7 +767,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             deps,
             client_id=session.client_id,
             client_name=client_name,
-            next=request.query_params.get("next", ""),
+            next=next_url,
             banner=None,
             locked=deps.totp_locked(session.client_id, _source_ip(request, deps)),
         )
@@ -776,9 +786,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         totp_value = form.get("totp", "")
         totp = totp_value.strip() if isinstance(totp_value, str) else ""
         next_value = form.get("next", "")
-        next_url = next_value.strip() if isinstance(next_value, str) else ""
-        if not (next_url.startswith("/app/")):
-            next_url = _default_landing()
+        next_url = _destination(next_value) or _default_landing()
 
         client_name = (
             deps.client_store.get_name(session.client_id)  # type: ignore[attr-defined]
@@ -868,7 +876,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         page = request.url.path.rsplit("/", 1)[-1]
         session = _load_session(request, deps)
         if not session:
-            return RedirectResponse("/app/login", status_code=302)
+            return _login_redirect(f"/app/{page}")
         if not _bearer_live(deps, session):
             return RedirectResponse(f"/app/refresh?next=/app/{page}", status_code=302)
         return _render(
@@ -926,13 +934,15 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         return _json(snapshot)
 
     async def tokens_get(request: Request) -> Response:
+        guide = request.query_params.get("client")
+        target = f"/app/tokens?client={guide}" if guide in GUIDES else "/app/tokens"
         session = _load_session(request, deps)
         if not session:
-            return RedirectResponse("/app/login", status_code=302)
+            return _login_redirect(target)
         if not _bearer_live(deps, session):
-            return RedirectResponse("/app/refresh?next=/app/tokens", status_code=302)
+            return _return_to("/app/refresh", target)
         return _render_tokens_page(
-            request, session, deps, guide=request.query_params.get("client"),
+            request, session, deps, guide=guide,
         )
 
     async def tokens_create(request: Request) -> Response:
@@ -1053,7 +1063,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             return RedirectResponse("/app/tokens", status_code=302)
         session = _load_session(request, deps)
         if not session:
-            return RedirectResponse("/app/login", status_code=302)
+            return _login_redirect("/app/connectors")
         if not _bearer_live(deps, session):
             return RedirectResponse(
                 "/app/refresh?next=/app/connectors", status_code=302,
@@ -1416,9 +1426,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         if record.client_id != client_id:
             return _json({"ok": False, "error": "Invalid credentials."}, status=401)
 
-        next_url = str(body.get("next") or "").strip()
-        if not next_url.startswith("/app/"):
-            next_url = _default_landing()
+        next_url = _destination(body.get("next")) or _default_landing()
         # A passkey sign-in is a clean second factor: clear any TOTP
         # lockout the same way a correct code would.
         deps.totp_record_success(client_id, _source_ip(request, deps))
@@ -1532,13 +1540,11 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
     async def chat_get(request: Request) -> Response:
         session = _load_session(request, deps)
         if not session:
-            return RedirectResponse("/app/login", status_code=302)
+            return _login_redirect("/app/chat")
         if not _bearer_live(deps, session):
-            return RedirectResponse("/app/refresh", status_code=302)
-        # No Gemini key configured: the chat panel has nothing to drive,
-        # but the Tokens page is still useful. Redirect there.
+            return _return_to("/app/refresh", "/app/chat" if _has_inventory() else "")
         if deps.engine is None:
-            return RedirectResponse("/app/tokens", status_code=302)
+            return RedirectResponse(_default_landing(), status_code=302)
         return _render(
             "chat.html",
             request,

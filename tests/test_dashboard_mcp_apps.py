@@ -326,8 +326,8 @@ def client(deps):
 
 
 def _login(client):
-    r = client.get("/app/login")
-    csrf = r.cookies.get(CSRF_COOKIE)
+    client.get("/app/login")
+    csrf = client.cookies.get(CSRF_COOKIE)
     r = client.post("/app/login", data={
         "csrf_token": csrf, "client_id": "c",
         "client_secret": "s", "totp": "123456", "remember": "on",
@@ -909,3 +909,36 @@ def test_console_shows_safe_controller_guidance(client, deps, stub_mcp, reply, c
     else:
         assert response.json()["power"] == reply["power_status"].lower()
         assert response.json()["status"] == "warning"
+
+
+@pytest.mark.parametrize("with_chat", [True, False])
+def test_configured_console_opens_on_inventory_and_honors_deep_links(client, deps, with_chat):
+    from beaconmcp.dashboard.console import ConsoleConfig
+
+    deps.console = ConsoleConfig(nodes=("lab",))
+    if not with_chat:
+        deps.engine = None
+    for route in ["overview", "operations", "usage", "settings"]:
+        response = client.get("/app/" + route)
+        assert response.status_code == 302
+        assert response.headers["location"] == f"/app/login?next=/app/{route}"
+        assert f'name="next" value="/app/{route}"' in client.get(response.headers["location"]).text
+    _login(client)
+    assert client.get("/app/login").headers["location"] == "/app/overview"
+    assert client.get("/app/login?next=/app/operations").headers["location"] == "/app/operations"
+    assert client.get("/app/refresh?next=/app/settings").headers["location"] == "/app/settings"
+
+
+@pytest.mark.parametrize("destination", ["/app/login", "/app/../other", "/app/%2E%2E/other", "/app/api/usage"])
+def test_login_only_redirects_to_user_facing_views(client, deps, destination):
+    from beaconmcp.dashboard.console import ConsoleConfig
+
+    deps.console = ConsoleConfig(devices=(("lab-oob", "redfish"),))
+    response = client.get("/app/login", params={"next": destination})
+    token = response.cookies.get(CSRF_COOKIE)
+    assert 'name="next"' not in response.text
+    result = client.post("/app/login", data={
+        "csrf_token": token, "client_id": "c", "client_secret": "s", "totp": "123456", "next": destination,
+    })
+    assert result.status_code == 303
+    assert result.headers["location"] == "/app/overview"
