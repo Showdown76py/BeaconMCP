@@ -47,7 +47,7 @@
         <p>Redirects to {{ callback() }}</p>
         <p>Client ID <code>{{ client_id }}</code></p>
       </div>
-      <div class="auth-notice" id="auth-error" role="alert"{% if not banner %} hidden{% endif %}>{{ banner }}</div>
+      <div class="auth-notice" id="auth-error" role="alert" tabindex="-1"{% if not banner %} hidden{% endif %}>{{ banner }}</div>
       {% if oidc_label %}
       <form method="post" action="/oauth/oidc/start" id="oidc-form">
         {{ fields() }}
@@ -60,7 +60,7 @@
       {% if passkeys_on %}
       <p class="auth-note" id="passkey-unsupported" hidden>Passkeys require a supported browser and a secure hostname, such as your usual HTTPS domain or localhost.</p>
       <div id="passkey-block" hidden>
-        <button type="button" class="auth-secondary" id="passkey-btn">Use a registered passkey</button>
+        <button type="button" class="auth-secondary" id="passkey-btn" aria-describedby="auth-error">Use a registered passkey</button>
       </div>
       {% endif %}
       <form method="post" action="/oauth/authorize" id="authorize-form">

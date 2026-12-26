@@ -12,7 +12,14 @@
     <h1>Renew MCP access</h1>
     <p class="auth-intro">Your browser is still signed in as <strong>{{ client_name }}</strong>. MCP access has expired.</p>
     {% if banner or locked %}
-    <div class="auth-notice" role="alert">{{ banner or "Too many attempts. Reload in 5 minutes to try again." }}</div>
+    <div class="auth-notice" role="alert" id="refresh-error" tabindex="-1" autofocus>
+      {% if locked %}
+        Too many attempts. Wait 5 minutes before using another code.
+        <a class="auth-link" href="/app/refresh{% if next %}?next={{ next|urlencode }}{% endif %}">Reopen the form</a>
+      {% else %}
+        {{ banner }}
+      {% endif %}
+    </div>
     {% endif %}
     <form method="post" action="/app/refresh" id="refresh-form">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -22,7 +29,7 @@
         <p class="auth-note" id="code-hint">Enter the 6-digit code from your authenticator app.</p>
         <input id="totp" name="totp" type="text" inputmode="numeric" dir="ltr"
                maxlength="6" minlength="6" pattern="[0-9]{6}" required
-               autocomplete="one-time-code" aria-describedby="code-hint" spellcheck="false"
+               autocomplete="one-time-code" aria-describedby="code-hint{% if banner or locked %} refresh-error{% endif %}" spellcheck="false"
                {% if locked %}disabled{% endif %}>
       </div>
       <button type="submit" class="auth-primary" id="verify-btn" {% if locked %}disabled{% endif %}>Renew access</button>

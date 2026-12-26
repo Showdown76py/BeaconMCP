@@ -31,13 +31,13 @@
         <input type="hidden" name="csrf_token" id="csrf-token" value="{{ csrf_token }}">
         {% if next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
         <section id="step-1" aria-labelledby="credentials-title">
-          <h1 id="credentials-title" tabindex="-1">Sign in</h1>
+          <h1 id="credentials-title" tabindex="-1" aria-describedby="step-1-error">Sign in</h1>
           <p class="auth-intro">Enter your BeaconMCP client credentials.</p>
           <div class="auth-notice" id="step-1-error" role="alert"{% if not banner %} hidden{% endif %}>{{ banner or "" }}</div>
           <div class="auth-field">
             <label for="client_id">Client ID</label>
             <input id="client_id" type="text" name="client_id" class="auth-mono"
-                   autocomplete="username" required spellcheck="false" autocapitalize="none"
+                   autocomplete="username" required spellcheck="false" autocapitalize="none" aria-describedby="step-1-error"
                    value="{{ client_id|default('') }}" {% if locked %}disabled{% endif %}>
           </div>
           <div class="auth-field">
@@ -45,7 +45,7 @@
             <div class="auth-secret">
               <input id="client_secret" type="password" name="client_secret"
                      autocomplete="current-password" spellcheck="false" autocapitalize="none"
-                     required {% if locked %}disabled{% endif %}>
+                     required aria-describedby="step-1-error" {% if locked %}disabled{% endif %}>
               <button type="button" id="toggle-pw" aria-label="Show client secret"
                       aria-controls="client_secret" hidden>Show</button>
             </div>
@@ -61,7 +61,7 @@
         </section>
 
         <section id="step-2" aria-labelledby="verification-title">
-          <h1 id="verification-title" tabindex="-1">Verify your sign-in</h1>
+          <h1 id="verification-title" tabindex="-1" aria-describedby="step-2-error">Verify your sign-in</h1>
           <div class="auth-client" id="client-context" hidden>
             <div>Client ID<code id="client-verified"></code></div>
             <button type="button" class="auth-link" id="back-to-1" aria-label="Edit credentials" hidden>Edit</button>
@@ -80,7 +80,7 @@
           </button>
           {% if passkeys_enabled %}
           <div id="passkey-login-block" hidden>
-            <button type="button" class="auth-secondary" id="passkey-login-btn" {% if locked %}disabled{% endif %}>
+            <button type="button" class="auth-secondary" id="passkey-login-btn" aria-describedby="step-2-error" {% if locked %}disabled{% endif %}>
               Use a registered passkey
             </button>
           </div>

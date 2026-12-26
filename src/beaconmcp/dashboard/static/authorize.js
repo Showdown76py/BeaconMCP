@@ -114,7 +114,8 @@
     notice("auth-error", locked && !withKey
       ? "Too many attempts. Reload in 5 minutes to use a code." : message);
     if (withKey) useKey.focus();
-    else if (!locked) {
+    else if (locked) byId("auth-error").focus();
+    else {
       if (result?.error && !result.network) code.setAttribute("aria-invalid", "true");
       code.focus();
     }

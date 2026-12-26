@@ -83,6 +83,7 @@ def test_escapes_client_name() -> None:
 
 def test_locked_disables_only_the_code_path() -> None:
     ids = _markup_controls(_render(locked=True, oidc_label="Organization"))
+    assert ids["auth-error"][1]["tabindex"] == "-1"
     for name in ("totp", "verify-btn"):
         assert "disabled" in ids[name][1]
     for name in ("oidc-btn", "passkey-btn"):

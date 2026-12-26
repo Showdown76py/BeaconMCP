@@ -263,7 +263,7 @@ body.auth-journey:has(.auth-theme:not([hidden])) {
   outline-offset: 3px;
 }
 
-.auth-journey .auth-layout [tabindex="-1"]:focus {
+.auth-journey .auth-layout :is(h1, h2)[tabindex="-1"]:focus {
   outline: none;
 }
 
@@ -427,6 +427,14 @@ body.auth-journey:has(.auth-theme:not([hidden])) {
 
 .auth-journey .auth-notice[role="status"] {
   color: var(--success);
+}
+
+.auth-journey .auth-notice .auth-link {
+  display: block;
+  width: fit-content;
+  margin: 6px 0 -6px;
+  color: inherit;
+  text-decoration: underline;
 }
 
 .auth-journey .auth-times {

@@ -237,6 +237,13 @@ def test_native_login_form_remains_usable_without_js(client):
     assert "fonts.googleapis.com" not in response.text
 
 
+def test_login_focus_targets_reference_their_step_errors(client):
+    controls = _markup_controls(client.get("/app/login").text)
+    for target in ("client_id", "client_secret", "credentials-title"):
+        assert "step-1-error" in controls[target][1]["aria-describedby"].split()
+    assert "step-2-error" in controls["verification-title"][1]["aria-describedby"].split()
+
+
 def test_console_pages_render_for_tokens_only_client(tokens_only_client):
     token = _csrf(tokens_only_client)
     tokens_only_client.post("/app/login", data=_login_form(token))
@@ -439,6 +446,35 @@ def test_refresh_wrong_totp(client, deps):
     )
     assert r.status_code == 401
     assert "Invalid 2FA code" in r.text
+    ids = _markup_controls(r.text)
+    assert "refresh-error" in ids["totp"][1]["aria-describedby"].split()
+    assert ids["refresh-error"][1]["role"] == "alert"
+
+
+def test_refresh_lockout_offers_a_get_without_reposting_the_code(client, deps):
+    client.post("/app/login", data=_login_form(_csrf(client)))
+    (session,) = deps.session_store.list_for_client("beaconmcp_test")
+    deps.session_store._db.conn().execute(
+        "UPDATE sessions SET mcp_bearer_expires_at = 0 WHERE session_id = ?",
+        (session.session_id,),
+    )
+    for _ in range(4):
+        deps.totp_record_failure("beaconmcp_test")
+    response = client.post(
+        "/app/refresh",
+        data={
+            "csrf_token": client.cookies.get(CSRF_COOKIE),
+            "totp": "999999",
+            "next": "/app/settings",
+        },
+    )
+    assert response.status_code == 401
+    assert "disabled" in _markup_controls(response.text)["totp"][1]
+    assert "5 minutes" in response.text
+    assert 'href="/app/refresh?next=/app/settings"' in response.text
+    assert 'value="999999"' not in response.text
+    retry = client.get("/app/refresh?next=/app/settings")
+    assert retry.status_code == 200 and "5 minutes" in retry.text
 
 
 def test_login_after_5_failed_totp_locks_out(client, deps):

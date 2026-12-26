@@ -74,6 +74,8 @@ test("a code lockout leaves independent methods usable", async () => {
   await settle();
   assert.equal(field("totp").disabled, true);
   assert.equal(field("verify-btn").disabled, true);
+  assert.equal(field("auth-error").focused, true);
+  assert.match(field("auth-error").textContent, /Reload/);
   assert.equal(field("passkey-btn").disabled, false);
   assert.equal(field("oidc-btn").disabled, false);
 });
