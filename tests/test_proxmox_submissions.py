@@ -11,6 +11,12 @@ from beaconmcp.proxmox.aggregators import register_aggregator_tools
 from beaconmcp.proxmox.vms import register_vm_tools
 
 UPID = "UPID:node-a:00001234:00000001:640B77FA:qmstart:100:ops@pve!api:"
+WORKERS = {
+    "vm_start": "qmstart", "vm_stop": "qmshutdown", "vm_restart": "qmreboot",
+    "vm_create": "qmcreate", "vm_clone": "qmclone", "vm_migrate": "qmigrate",
+    "snapshot_create": "qmsnapshot", "snapshot_delete": "qmdelsnapshot", "snapshot_rollback": "qmrollback",
+    "backup_create": "vzdump", "backup_restore": "qmrestore",
+}
 ACTIONS = [
     ("vm_start", {}),
     ("vm_stop", {}),
@@ -46,8 +52,10 @@ def tools(client):
 
 @pytest.mark.parametrize(("name", "extra"), ACTIONS)
 def test_successful_submission_is_not_completion(name, extra, client, tools):
+    expected = UPID.replace("qmstart", WORKERS[name])
+    client.post.return_value = client.delete.return_value = expected
     result = tools[f"proxmox_{name}"]("node-a", 100, **extra)
-    assert result["state"] == "pending" and result["upid"] == UPID
+    assert result["state"] == "pending" and result["upid"] == expected
     assert result["node"] == "node-a"
     assert client.post.call_count + client.delete.call_count == 1
 
@@ -79,7 +87,7 @@ def test_bulk_results_distinguish_accepted_and_unconfirmed_submissions(client, t
         [{"vmid": 100}, {"vmid": 200}] if path.endswith("/qemu") else []
     )
     client.post.side_effect = lambda n, path: (
-        {"upid": UPID} if "/100/" in path else "OK"
+        {"upid": UPID.replace("qmstart", "qmshutdown")} if "/100/" in path else "OK"
     )
     result = tools["vm_bulk_action"]([100, 200, 200, 300], "stop")
     assert result["ok"] == 1 and result["total"] == 3
@@ -166,6 +174,7 @@ def test_snapshot_names_must_fit_one_path_segment(client, tools, snapname):
 
 
 def test_restore_infers_type_from_archive_not_storage_or_namespace(client, tools):
+    client.post.return_value = UPID.replace("qmstart", "vzrestore")
     restore = tools["proxmox_backup_restore"]
     archive = "vzdump-qemu-pool:backup/vzdump-lxc-100-example.tar.zst"
     assert restore("node-a", 100, archive)["state"] == "pending"
@@ -301,3 +310,41 @@ def test_config_projection_refuses_an_unverified_guest(markers, client, tools):
     ]
     result = tools["proxmox_vm_config"]("node-a", 100, fields=["description"])
     assert result["error"] and "another guest" not in str(result)
+
+
+@pytest.mark.parametrize(("name", "extra"), ACTIONS)
+def test_submission_rejects_another_guest_on_the_same_node(name, extra, client, tools):
+    wrong = UPID.replace("qmstart", WORKERS[name]).replace(":100:", ":101:")
+    client.post.return_value = client.delete.return_value = wrong
+    result = tools[f"proxmox_{name}"]("node-a", 100, **extra)
+    assert result["state"] == "unknown" and result["error"] and "upid" not in result
+    assert client.post.call_count + client.delete.call_count == 1
+
+
+@pytest.mark.parametrize("reply", [
+    UPID, UPID.replace("qmstart", "vzshutdown"), UPID.replace("qmstart:100", "qmshutdown:"),
+    *({"upid": UPID.replace("qmstart", "qmshutdown"), **metadata} for metadata in (
+        {"node": "node-b"}, {"type": "qmstop"}, {"vmid": 101}, {"id": 101},
+        {"partial": True}, {"state": "failed"},
+    )),
+])
+def test_conflicting_submission_never_receives_a_follow_up_handle(client, tools, reply):
+    client.post.return_value = reply
+    result = tools["proxmox_vm_stop"]("node-a", 100)
+    assert result["state"] == "unknown" and result["error"] and "upid" not in result
+    client.post.assert_called_once()
+
+
+@pytest.mark.parametrize("worker", ["hastop", "qmshutdown", "future-worker"])
+def test_compatible_worker_names_keep_their_matching_handle(client, tools, worker):
+    expected = UPID.replace("qmstart", worker)
+    client.post.return_value = {"upid": expected, "type": worker, "id": 100}
+    result = tools["proxmox_vm_stop"]("node-a", 100)
+    assert result["state"] == "pending" and result["upid"] == expected
+
+
+def test_bulk_action_receives_no_credit_for_a_different_operation(client, tools):
+    client.get.side_effect = lambda n, path: [{"vmid": 100}] if path.endswith("/qemu") else []
+    result = tools["vm_bulk_action"]([100], "stop")
+    assert result["ok"] == 0 and result["results"][0]["state"] == "unknown"
+    client.post.assert_called_once()

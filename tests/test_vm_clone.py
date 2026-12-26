@@ -24,7 +24,8 @@ def _clone_tool(vm_type="qemu"):
         return {"error": "Configuration file does not exist"}
 
     client.get.side_effect = get
-    client.post.return_value = "UPID:pve1:00001234:00000001:640B77FA:qmclone:100:ops@pve:"
+    worker = "qmclone" if vm_type == "qemu" else "vzclone"
+    client.post.return_value = f"UPID:pve1:00001234:00000001:640B77FA:{worker}:100:ops@pve:"
     register_vm_tools(mcp, client)
     return tools["proxmox_vm_clone"], client
 
@@ -39,7 +40,8 @@ def test_clone_defaults_send_only_newid_and_name():
 
 def test_clone_defaults_lxc_unchanged():
     tool, client = _clone_tool("lxc")
-    tool("pve1", 100, 200, "ct")
+    result = tool("pve1", 100, 200, "ct")
+    assert result["state"] == "pending" and ":vzclone:100:" in result["upid"]
     client.post.assert_called_once_with("pve1", "nodes/pve1/lxc/100/clone", newid=200, hostname="ct")
 
 

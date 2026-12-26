@@ -37,6 +37,7 @@ def test_snapshot_tools():
     
     # Test proxmox_snapshot_rollback
     assert "proxmox_snapshot_rollback" in tools
+    client_mock.post.return_value = "UPID:pve1:00001234:00000001:640B77FA:qmrollback:100:ops@pve:"
     res = tools["proxmox_snapshot_rollback"]("pve1", 100, "snap1")
     assert res["state"] == "pending"
     assert res.get("action") == "snapshot_rollback"

@@ -37,7 +37,7 @@ def test_bulk_lifecycle_contract(action, force, verb):
     client = MagicMock()
     client.configured_nodes = ["node-a"]
     client.get.side_effect = lambda node, path: [{"vmid": 100}] if path.endswith("/qemu") else []
-    client.post.return_value = "UPID:node-a:00001234:00000001:640B77FA:qmstart:100:ops@pve:"
+    client.post.return_value = f"UPID:node-a:00001234:00000001:640B77FA:qm{verb}:100:ops@pve:"
     bulk = tools_for(register_aggregator_tools, client, MagicMock())["vm_bulk_action"]
     result = bulk([100], action, force)
     assert result["ok"] == 1
@@ -63,7 +63,8 @@ def test_bulk_requires_unique_complete_inventory(inventory):
 @pytest.mark.parametrize("kind", ["qemu", "lxc"])
 def test_restore_contract(kind):
     client = MagicMock()
-    client.post.return_value = "UPID:node-a:00001234:00000001:640B77FA:restore:100:ops@pve:"
+    worker = "qmrestore" if kind == "qemu" else "vzrestore"
+    client.post.return_value = f"UPID:node-a:00001234:00000001:640B77FA:{worker}:100:ops@pve:"
     restore = tools_for(register_vm_tools, client)["proxmox_backup_restore"]
     archive = f"storage:backup/vzdump-{kind}-100-test"
     result = restore("node-a", 100, archive)

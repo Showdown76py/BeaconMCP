@@ -279,7 +279,10 @@ def register_aggregator_tools(
             verb = {"start": "start", "stop": "stop" if force else "shutdown", "restart": "reboot"}[action]
             endpoint = f"nodes/{n}/{vm_type}/{vmid}/status/{verb}"
             resp = proxmox_client.post(n, endpoint)
-            return submission(n, resp, vmid=vmid, type=vm_type)
+            return submission(
+                n, resp, guest_kind=vm_type, vmid=vmid, type=vm_type,
+                action="restart" if verb == "reboot" else verb,
+            )
 
         results = parallel_map(_one, unique_vmids)
         ok = sum(1 for r in results if "upid" in r)

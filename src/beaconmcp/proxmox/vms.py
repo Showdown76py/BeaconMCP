@@ -64,7 +64,9 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         vm_type = guest["type"]
 
         result = client.post(node, f"nodes/{node}/{vm_type}/{vmid}/status/start")
-        return submission(node, result, vmid=vmid, action="start")
+        return submission(
+            node, result, guest_kind=vm_type, vmid=vmid, action="start",
+        )
 
     @mcp.tool()
     def proxmox_vm_stop(node: str, vmid: int, force: bool = False) -> dict[str, Any]:
@@ -81,7 +83,9 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
 
         endpoint = "stop" if force else "shutdown"
         result = client.post(node, f"nodes/{node}/{vm_type}/{vmid}/status/{endpoint}")
-        return submission(node, result, vmid=vmid, action=endpoint, force=force)
+        return submission(
+            node, result, guest_kind=vm_type, vmid=vmid, action=endpoint, force=force,
+        )
 
     @mcp.tool()
     def proxmox_vm_restart(node: str, vmid: int) -> dict[str, Any]:
@@ -97,7 +101,9 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
 
         # lxc also uses reboot on pve 7+
         result = client.post(node, f"nodes/{node}/{vm_type}/{vmid}/status/reboot")
-        return submission(node, result, vmid=vmid, action="restart")
+        return submission(
+            node, result, guest_kind=vm_type, vmid=vmid, action="restart",
+        )
 
     @mcp.tool()
     def proxmox_vm_create(node: str, vmid: int, vm_type: str = "qemu", config: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -120,7 +126,9 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         if vm_type == "lxc" and create_params.get("unprivileged") is None and _falsy(create_params.get("restore")):
             create_params["unprivileged"] = 1
         result = client.post(node, f"nodes/{node}/{vm_type}", vmid=vmid, **create_params)
-        return submission(node, result, vmid=vmid, type=vm_type, action="create")
+        return submission(
+            node, result, guest_kind=vm_type, vmid=vmid, type=vm_type, action="create",
+        )
 
     @mcp.tool()
     def proxmox_vm_clone(
@@ -165,7 +173,9 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
             kwargs["target"] = target
 
         result = client.post(node, f"nodes/{node}/{vm_type}/{vmid}/clone", **kwargs)
-        return submission(node, result, src_vmid=vmid, new_vmid=newid, name=name, action="clone")
+        return submission(
+            node, result, guest_kind=vm_type, src_vmid=vmid, new_vmid=newid, name=name, action="clone",
+        )
 
     @mcp.tool()
     def proxmox_vm_migrate(node: str, vmid: int, target_node: str) -> dict[str, Any]:
@@ -188,7 +198,9 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         elif guest["status"] != "stopped":
             return {"error": "Stop the guest first. Live migration requires a running QEMU VM."}
         result = client.post(node, f"nodes/{node}/{vm_type}/{vmid}/migrate", **params)
-        return submission(node, result, vmid=vmid, src_node=node, dst_node=target_node, action="migrate")
+        return submission(
+            node, result, guest_kind=vm_type, vmid=vmid, src_node=node, dst_node=target_node, action="migrate",
+        )
 
     @mcp.tool()
     def proxmox_vm_config(
@@ -289,7 +301,9 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
             params["vmstate"] = 1
 
         result = client.post(node, f"nodes/{node}/{vm_type}/{vmid}/snapshot", **params)
-        return submission(node, result, vmid=vmid, action="snapshot_create", snapname=snapname)
+        return submission(
+            node, result, guest_kind=vm_type, vmid=vmid, action="snapshot_create", snapname=snapname,
+        )
 
     @mcp.tool()
     def proxmox_snapshot_rollback(node: str, vmid: int, snapname: str, dry_run: bool = False) -> dict[str, Any]:
@@ -309,7 +323,9 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         vm_type = guest["type"]
 
         result = client.post(node, f"nodes/{node}/{vm_type}/{vmid}/snapshot/{snapname}/rollback")
-        return submission(node, result, vmid=vmid, action="snapshot_rollback", snapname=snapname)
+        return submission(
+            node, result, guest_kind=vm_type, vmid=vmid, action="snapshot_rollback", snapname=snapname,
+        )
 
     @mcp.tool()
     def proxmox_snapshot_delete(node: str, vmid: int, snapname: str, dry_run: bool = False) -> dict[str, Any]:
@@ -328,7 +344,9 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
         vm_type = guest["type"]
 
         result = client.delete(node, f"nodes/{node}/{vm_type}/{vmid}/snapshot/{snapname}")
-        return submission(node, result, vmid=vmid, action="snapshot_delete", snapname=snapname)
+        return submission(
+            node, result, guest_kind=vm_type, vmid=vmid, action="snapshot_delete", snapname=snapname,
+        )
 
     @mcp.tool()
     def proxmox_backup_create(node: str, vmid: int, storage: str, mode: str = "snapshot", compress: str = "zstd", notes: str = "") -> dict[str, Any]:
@@ -363,7 +381,9 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
             params["notes-template"] = notes_template
 
         result = client.post(node, f"nodes/{node}/vzdump", **params)
-        return submission(node, result, status="success", vmid=vmid, action="backup_create", storage=storage)
+        return submission(
+            node, result, guest_kind=guest["type"], status="success", vmid=vmid, action="backup_create", storage=storage,
+        )
 
     @mcp.tool()
     def proxmox_backup_list(node: str, storage: str, vmid: int | None = None) -> dict[str, Any]:
@@ -436,4 +456,6 @@ def register_vm_tools(mcp: MCPServer, client: ProxmoxClient) -> None:
             params["archive"] = archive
 
         result = client.post(node, endpoint, **params)
-        return submission(node, result, status="success", vmid=vmid, action="backup_restore", archive=archive)
+        return submission(
+            node, result, guest_kind=guest_type, status="success", vmid=vmid, action="backup_restore", archive=archive,
+        )

@@ -235,3 +235,29 @@ def test_task_history_rejects_unknown_nodes_without_requesting_them(tools, clien
 def test_stopped_status_with_missing_exit_message_remains_unknown(tools, client):
     client.get.return_value = {"node": "node-a", "upid": UPID, "status": "stopped"}
     assert tools["proxmox_task_status"]("node-a", UPID)["state"] == "unknown"
+
+
+@pytest.mark.parametrize("metadata", [
+    {"type": "qmstop"}, {"id": "999"}, {"id": 100.0}, {"partial": True},
+])
+def test_mismatched_metadata_never_confirms_the_requested_task(tools, client, metadata):
+    data = {"node": "node-a", "upid": UPID, "status": "stopped", "exitstatus": "OK", **metadata}
+    client.get.return_value = data
+    result = tools["proxmox_task_status"]("node-a", UPID)
+    assert result["state"] == "unknown" and result["error"]
+    client.get.return_value = [data]
+    history = tools["proxmox_get_tasks"]()
+    assert history["total"] == 0 and history["tasks"]["node-a"][0]["error"]
+
+
+def test_duplicate_task_history_cannot_report_conflicting_results(tools, client):
+    another = UPID.replace(":100:", ":101:")
+    client.get.return_value = [
+        {"upid": UPID, "status": "OK"},
+        {"upid": another, "status": "OK", "type": "qmstart", "id": 101},
+        {"upid": UPID, "status": "RUNNING"},
+    ]
+    history = tools["proxmox_get_tasks"](fields=["state"])
+    assert history["total"] == 1
+    assert [row for row in history["tasks"]["node-a"] if "error" not in row] == [{"state": "succeeded"}]
+    assert any("error" in row for row in history["tasks"]["node-a"])

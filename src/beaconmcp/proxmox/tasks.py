@@ -3,10 +3,56 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any
 
 from ..utils import filter_fields
 from .client import ProxmoxClient, parallel_map, valid_upid
+
+
+_WORKERS = {
+    "start": {"qmstart", "vzstart", "hastart"},
+    "stop": {"qmstop", "vzstop", "hastop"},
+    "shutdown": {"qmshutdown", "vzshutdown", "hastop"},
+    "restart": {"qmreboot", "vzreboot"},
+    "clone": {"qmclone", "vzclone"},
+    "migrate": {"qmigrate", "vzmigrate", "hamigrate"},
+    "create": {"qmcreate", "vzcreate", "qmrestore", "vzrestore"},
+    "snapshot_create": {"qmsnapshot", "vzsnapshot"},
+    "snapshot_delete": {"qmdelsnapshot", "vzdelsnapshot"},
+    "snapshot_rollback": {"qmrollback", "vzrollback"},
+    "backup_create": {"vzdump"},
+    "backup_restore": {"qmrestore", "vzrestore"},
+}
+_KNOWN_WORKERS = frozenset().union(*_WORKERS.values())
+
+
+def _consistent(node: str, data: dict[str, Any]) -> bool:
+    upid = data.get("upid")
+    if not valid_upid(node, upid):
+        return False
+    worker, task_id = upid.split(":")[5:7]
+    reported_id = data.get("id", task_id)
+    return (
+        "error" not in data and not data.get("errors") and not data.get("partial")
+        and data.get("node", node) == node
+        and data.get("type", worker) == worker
+        and type(reported_id) in (str, int) and str(reported_id) == task_id
+    )
+
+
+def _matches_submission(upid: str, action: str, kind: str, vmid: int) -> bool:
+    worker, task_id = upid.split(":")[5:7]
+    # vzdump workers can omit their guest id
+    if task_id != str(vmid) and not (worker == "vzdump" and not task_id):
+        return False
+    if worker not in _KNOWN_WORKERS:
+        return True
+    if worker not in _WORKERS[action]:
+        return False
+    if worker == "vzdump" or worker.startswith("ha"):
+        return True
+    return worker.startswith("qm" if kind == "qemu" else "vz")
 
 
 def task_state(status: Any, exitstatus: Any = None) -> str:
@@ -63,7 +109,7 @@ def task_status(client: ProxmoxClient, node: str, upid: str) -> dict[str, Any]:
         return {**unknown, "error": data["error"]}
     if (
         not isinstance(data, dict)
-        or data.get("errors")
+        or not _consistent(node, data)
         or data.get("upid") != upid
         or data.get("node") != node
     ):
@@ -82,14 +128,17 @@ def task_entries(client: ProxmoxClient, node: str, limit: int) -> list[dict[str,
         return [{"error": data["error"]}]
     if not isinstance(data, list):
         return [{"error": "Expected a list of Proxmox tasks."}]
+    rows = data[:limit]
+    counts = Counter(
+        row["upid"] for row in rows
+        if isinstance(row, dict) and valid_upid(node, row.get("upid"))
+    )
     entries = []
-    for item in data[:limit]:
+    for item in rows:
         if (
             not isinstance(item, dict)
-            or "error" in item
-            or item.get("errors")
-            or item.get("node", node) != node
-            or not valid_upid(node, item.get("upid"))
+            or not _consistent(node, item)
+            or counts[item["upid"]] != 1
         ):
             entries.append({"error": "Invalid task in Proxmox history."})
         else:
@@ -115,7 +164,7 @@ def list_tasks(
     return {"tasks": by_node, "total": total}
 
 
-def submission(node: str, response: Any, **details: Any) -> dict[str, Any]:
+def submission(node: str, response: Any, *, guest_kind: str, **details: Any) -> dict[str, Any]:
     result = {"node": node, **details}
     if isinstance(response, dict) and "error" in response:
         return {
@@ -124,17 +173,16 @@ def submission(node: str, response: Any, **details: Any) -> dict[str, Any]:
             "state": "unknown",
             "error": response["error"],
         }
-    if isinstance(response, dict):
-        upid = response.get("upid")
-        if response.get("errors") or response.get("status") not in (
-            None,
-            "pending",
-            "success",
-        ):
-            upid = None
-    else:
-        upid = response
-    if not valid_upid(node, upid):
+    data = response if isinstance(response, dict) else {"upid": response}
+    upid = data.get("upid")
+    vmid = details.get("vmid", details.get("src_vmid"))
+    if (
+        not _consistent(node, data)
+        or data.get("status") not in (None, "pending", "success")
+        or data.get("state") not in (None, "pending")
+        or str(data.get("vmid", vmid)) != str(vmid)
+        or not _matches_submission(upid, details["action"], guest_kind, vmid)
+    ):
         return {
             **result,
             "status": "error",
