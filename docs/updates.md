@@ -1,222 +1,244 @@
-# Updates
+# Update, back up and recover BeaconMCP
 
-BeaconMCP publishes no PyPI package: the canonical install is a `git clone` at `/opt/beaconmcp` with
-a venv and a systemd unit. So "is there an update?" means **is this checkout behind the upstream
-default branch?** (or, on the `release` channel, **behind the newest `vX.Y.Z` tag?**, see
-[Channels and signatures](#channels-and-signatures)).
+An update can change executable code, dependencies and persistent state. Set aside a maintenance window, finish active transfers and record submitted tasks before restarting. The packaged systemd service and Docker image are designed for **operator-managed updates**. The [installer](../deploy/install.sh) is only for a new host.
 
-The server answers that question itself, tells signed-in operators, and can apply the update.
+| Installation | Upgrade route |
+| --- | --- |
+| Compose or Docker | Build a new image from reviewed source. Keep the previous image and restore-tested state volume. |
+| Packaged systemd | Stop the service and update the reviewed checkout and its environment as the installation owner. Restart as the existing service account. |
+| Python distribution or externally managed checkout | Rebuild in your deployment pipeline and switch to the new environment after validation. |
+| Dedicated writable Git deployment | Optional [self-update](#self-update) with explicit approval. It requires a working rollback plan outside the running application. |
 
-## The notice
+## Back up before changing code
 
-Signed in to the dashboard, a card appears bottom-right on any `/app/*` page when the checkout is
-behind:
+**Stop all writers before copying live state.** Allow time for long operations to finish. A restart can interrupt command monitoring, browser approvals and single-use links even when work at a remote system continues.
 
-- how far behind, and the revision range (`9f496cb → abc1234`);
-- the last few commit subjects, and a link to the full diff on GitHub;
-- **any configuration the new revision knows about that you have not set** — new `.env` variables,
-  new `beaconmcp.yaml` settings;
-- the exact commands to update *this* install;
-- an **Update now** button, when an automatic update is possible.
+Keep an encrypted, access-controlled backup outside the checkout and host. Record the full Git SHA or image ID, Python version, dependency constraints, service definition, account, mount layout and configuration overrides. Save the original YAML, `.env` and any external secret references. Include the original session key, client registry, token and dashboard databases, audit logs, SSH trust files, private keys, CA bundles and any operator-managed transfer files you need.
 
-Dismissing it hides that specific revision; the card returns when a newer one lands.
+Keep each SQLite database together with its sidecars. A copy of the main file alone may omit committed transactions. See [SQLite WAL persistence](https://sqlite.org/wal.html). Older copies can contain live credentials and revoked accounts. Protect them even after a successful upgrade.
 
-On the **"You're signed in"** screen — the moment the session is created, one click before the panel
-— you get a one-line mention instead of the full card. That screen has a single primary action, and
-on a narrow viewport a bottom-anchored card this tall would sit right on top of it. The card itself
-opts out of the auth pages entirely and shows on the landing page.
+### Packaged systemd backup
 
-The endpoint behind it (`GET /app/api/update`) requires a live session and returns `401` otherwise.
-That is deliberate: the exact revision a server runs is free reconnaissance for anyone who has not
-authenticated, and the card is only ever rendered to someone signed in.
+Run as root from `/opt/beaconmcp`. Set `BACKUP_ROOT` to an existing private backup location outside this checkout. Extend the file list for custom state, secrets, unit overrides, proxy settings and mounts.
 
-## Instructions match your install
+```sh
+set -eu
+umask 077
+backup=$(mktemp -d "${BACKUP_ROOT:?set BACKUP_ROOT}/beaconmcp.XXXXXXXX")
+git rev-parse --verify HEAD > "$backup/revision"
+.venv/bin/python -V > "$backup/python-version"
+systemctl stop beaconmcp
+tar --acls --xattrs -C / -cpf "$backup/service.tar" \
+    opt/beaconmcp/beaconmcp.yaml opt/beaconmcp/.env \
+    opt/beaconmcp/constraints.txt var/lib/beaconmcp \
+    etc/systemd/system/beaconmcp.service usr/local/bin/beaconmcp
+tar -tf "$backup/service.tar" > "$backup/manifest"
+```
 
-Detection is not a guess about how you *should* have installed it:
+This example assumes the [current layout](installation.md#systemd) and GNU tar. Older units may still run as root and keep their files inside `/opt/beaconmcp`. Locate the real state first. Never assume that the new service home contains the previous credentials.
 
-| Detected | What you are told |
-|----------|-------------------|
-| git checkout | `cd <root>` → `git pull --ff-only` (release channel: `git fetch --tags origin` → `git merge --ff-only <tag>`; the tool itself mirrors the tags into `refs/beaconmcp/tags/`, so a re-pointed upstream tag never blocks it) → `<venv>/bin/pip install -e . -c constraints.txt` (the real venv path, when there is one) → `systemctl restart beaconmcp` if a unit file exists |
-| container | `docker compose pull` → `docker compose up -d` |
-| pip distribution | `pip install --upgrade 'beaconmcp @ git+https://github.com/Showdown76py/BeaconMCP.git'` |
-| unknown | Re-run `deploy/install.sh` from a checkout |
+### Docker volume backup
 
-## Upgrading to the mcp 2.x SDK
+From the checkout, set `BACKUP_ROOT` as above. These commands assume the supplied image name and volume. Substitute your actual values. Use `docker stop beaconmcp` in place of `docker compose stop beaconmcp` if you run the container directly.
 
-This release moves the SDK dependency to `mcp>=2.3,<3` (the server now builds on `MCPServer`).
+```sh
+set -eu
+umask 077
+backup=$(mktemp -d "${BACKUP_ROOT:?set BACKUP_ROOT}/beaconmcp.XXXXXXXX")
+git rev-parse --verify HEAD > "$backup/revision"
+docker inspect --format '{{.Image}}' beaconmcp > "$backup/image-id"
+docker volume inspect beaconmcp-state > "$backup/volume.json"
+docker compose stop beaconmcp
+tar -cpf "$backup/config.tar" beaconmcp.yaml .env docker-compose.yml constraints.txt
+docker run --rm --network none --read-only --entrypoint tar \
+    --mount type=volume,src=beaconmcp-state,dst=/state,readonly \
+    beaconmcp:local -C /state -cpf - . > "$backup/state.tar"
+tar -tf "$backup/state.tar" > "$backup/manifest"
+```
 
-1. Git checkout: `beaconmcp_self_update` handles it (the pip step reinstalls with the new `constraints.txt`, the startup gate runs under mcp 2.x before the restart). By hand: `<venv>/bin/pip install -e . -c constraints.txt`, then `systemctl restart beaconmcp`.
-2. Docker: `docker compose pull` then `docker compose up -d`, or rebuild the image if you build it yourself.
-3. Run `beaconmcp check-startup`: your `beaconmcp.yaml` needs no edit, and this proves the server starts with it.
-4. Roll back by checking out the previous commit (or tag) and reinstalling with `-c constraints.txt`, then restart.
+Retain the original image by immutable ID or a separate protected tag before rebuilding. Store a copy in your approved artifact store if the host itself is at risk. Preserve any files outside the volume separately. The current image uses `/state` as its home. Files from an older container’s writable layer can disappear during replacement.
 
-## MCP tools
+### Test a restore
 
-Two tools, registered on every deployment shape:
+In an isolated environment, restore the archive into **new** storage. For Docker, these commands use the same shell variables as the backup example and create a fresh volume.
 
-- **`beaconmcp_check_update`** — read-only. Version, commits behind, changelog, new configuration,
-  and the commands for this install. Cached for a few hours; pass `force=True` for a fresh check.
-- **`beaconmcp_self_update`** — applies it. Requires an interactive approval where available;
-  otherwise, under the non-strict policy described below, requires `confirm=True`.
+```sh
+restore_volume=$(docker volume create)
+docker run --rm -i --network none --read-only --entrypoint tar \
+    --mount "type=volume,src=$restore_volume,dst=/state" \
+    beaconmcp:local -C /state -xpf - < "$backup/state.tar"
+printf 'Restored volume %s\n' "$restore_volume"
+```
 
-Ask your assistant to "check whether BeaconMCP has an update" and it will read the changelog and any
-new settings back to you before touching anything.
+For the packaged service, inspect the archive and extract it under an empty private recovery directory using `tar --acls --xattrs -C "$recovery" -xpf "$backup/service.tar"`. Restore only trusted archives. Check ownership, permissions and contents against your manifest. Run SQLite integrity checks on the restored copies and confirm that the previous binary can list the expected identities in isolation. Keep this recovery environment disconnected from live infrastructure.
 
-For legacy clients whose request transport cannot deliver a server-initiated dialog, the existing
-chat confirmation contract also applies when the client declares form capability. With self-update
-allowed and `server.confirm_strict: false`, ask the user to approve the fresh preview, then pass the
-literal boolean `confirm: true`. Without it the tool only previews. This is a declared confirmation,
-not a signed or independently verified human approval. A dialog that can be delivered still takes
-precedence; refusals, cancellations, timeouts and other elicitation errors are never converted into
-approval. Modern `input_required` confirmations are unchanged. Strict mode refuses this fallback;
-use a client that supports confirmations or the dashboard instead.
+Review the [state migrations](configuration-upgrade.md#preserve-identities-and-persistent-state) before the next step. A startup check uses temporary databases. Only opening a **copy** of your old state in a separate rehearsal can validate the actual migration without changing production.
 
-## What the self-update actually does
+## Review a candidate
 
-In order, stopping at the first failure:
+Compare the exact candidate with the deployed revision. Inspect installation hooks, dependencies, configuration, migration code and local modifications. Confirm you have a backup of any local files, including ignored ones. The following first step is read-only with respect to the working tree. It contacts the configured remote and updates local Git references.
 
-1. **Preflight**: refuses on a non-git install, and refuses when the checkout has uncommitted
-   changes. Local edits are never discarded.
-2. **Fetch and resolve the target**: the tip of the default branch, or the newest release tag.
-3. **Verify the signature** (only with `require_signed: true`): an unsigned or untrusted target is
-   refused before anything changes.
-4. **Fast-forward** to that exact commit (`git merge --ff-only <sha>`). No merges, no rebases, and
-   not whatever the remote points at a second later.
-5. **Reinstall**: `pip install -e . -c constraints.txt` in the detected venv. `constraints.txt` pins
-   every dependency, direct or not, to the set CI tested, so an update never pulls a library
-   release nobody has run. It also pins the build backend (`hatchling`, equal to the pin in
-   `pyproject.toml`): the tool exports `PIP_CONSTRAINT` and `PIP_BUILD_CONSTRAINT` (the file's
-   absolute path) for this step, because `-c` alone does not reach pip's isolated build
-   environment. Do the same when installing by hand.
-6. **Check startup**: runs `beaconmcp check-startup` in a subprocess. The *new* code loads your
-   *actual* configuration, imports every module, builds the HTTP app and answers `/health`, against
-   scratch copies of the token store and dashboard database.
-7. **Restart**: `systemctl restart`, deferred a few seconds so the response reaches you first.
-   Only when the server actually runs under the unit: a `beaconmcp serve` started by hand is told
-   to restart itself instead.
+```sh
+git status --short --branch
+git fetch --no-tags origin
+git rev-parse --verify HEAD
+git log --oneline -20 origin/main
+```
 
-Step 6 is a hard gate before the restart. If the new revision cannot start with your config (a
-setting was renamed, a new one is required, an import is broken) the checkout is reset to exactly
-where it started, dependencies are restored, **nothing is restarted**, and the error is handed back
-to you. An update that bricks the server is worse than no update.
+Use the intended remote branch instead of `origin/main` if it differs. Fetch the exact tag separately for a release. Verify the source and signer according to your policy **before** running new code. Review [Channels and signatures](#channels-and-signatures) below. Run the preflight against the actual candidate in isolation. Compare your existing files with the new examples and [migrate the configuration](configuration-upgrade.md) without replacing it with sample credentials.
 
-### After the restart
+For an in-place Git upgrade, stop the old process and export `REVIEWED_SHA` as the entire approved lowercase commit ID. Run the following in a clean checkout after the backup. A failure is a reason to inspect the checkout.
 
-Some failures only show once the real process runs (a port, a permission, a dependency that only
-breaks at runtime). So the restart itself is done by a watchdog, started as its own transient unit
-with `systemd-run` (a plain child would be killed with the service's cgroup). It:
+```sh
+(
+    set -eu
+    export GIT_NO_REPLACE_OBJECTS=1
+    target=$(git rev-parse --verify "${REVIEWED_SHA:?set REVIEWED_SHA}^{commit}")
+    test "$target" = "$REVIEWED_SHA"
+    changes=$(git status --porcelain --untracked-files=no)
+    test -z "$changes"
+    git merge-base --is-ancestor HEAD "$target"
+    git merge --ff-only --no-overwrite-ignore "$target"
+    test "$(git rev-parse --verify HEAD)" = "$target"
+)
+```
 
-1. verifies the checkout is still at the expected revision and restarts the service;
-2. if restart succeeds, waits up to 90 seconds for `/health` to answer, then requires it to
-   keep answering for 30 seconds with the same main PID and restart count (a process that
-   crashes and is restarted by systemd every few seconds can answer every single probe);
-3. if restart fails or the service does not remain healthy, verifies the expected checkout and
-   runs `git reset --keep <previous revision>`. Unrelated unstaged edits are preserved; staged
-   edits or conflicting local changes stop the rollback rather than risk losing them. The
-   watchdog tries to reinstall the previous pinned dependencies and restarts again even if
-   reinstalling failed, since the previous code may still run with the installed packages.
+Continue only after success. This [fast-forward](https://git-scm.com/docs/git-merge) refuses a divergent branch or a collision with an ignored file. It does not verify a signature by itself. If local patches are required, build and test a reviewed revision containing those changes through your normal release process.
 
-The outcome (`healthy`, `rolled_back`, `rollback_unhealthy`, `rollback_failed`, `rollback_dirty`,
-`rollback_restart_failed`, `rollback_dependencies_failed`, or `superseded` when the checkout has
-moved in the meantime) is written to `.beaconmcp-update.json` at the root of the checkout. The
-watchdog records `revision_verified: false`: stable health and an expected checkout do not prove
-which revision the process is serving. `initial_restart_succeeded`, `rollback_dependencies_restored`
-and `service_healthy` are separate observations (`null` if not established), so failed dependency
-restoration remains visible even if the fallback restart fails or the service remains unhealthy.
-`beaconmcp_check_update` reports this file as `last_update`. While that file still says `pending`
-(the watchdog is waiting), a new update is refused; a `pending` older than the watchdog's longest run
-no longer blocks. If `systemd-run` is missing or refuses the unit, the restart still happens, but
-unwatched, and the status says `unwatched`.
+## Manual upgrades
+
+### Docker Compose
+
+After reviewing the new Dockerfile, Compose definition and any environment overrides, build the local image and test the configuration before replacing the service.
+
+```sh
+docker compose build --pull beaconmcp
+docker compose run --rm --no-deps beaconmcp validate-config
+docker compose run --rm --no-deps beaconmcp check-startup
+docker compose up -d --force-recreate beaconmcp
+docker compose ps
+docker compose exec -T beaconmcp beaconmcp auth list
+```
+
+This project builds `beaconmcp:local` from source. Check the new image ID against the running container. Reuse the intended state volume and read-only YAML mount. Never pass `-v` to `docker compose down` during an upgrade.
+
+For a plain Docker installation, build a reviewed image and repeat the [Docker CLI checks](installation.md#docker-cli) **without creating another client**. Preserve the stopped old container separately under a different name. Start the new one against the intended volume. Keep exactly one active writer.
+
+### Python and systemd
+
+The server uses the MCP 2.x SDK (`mcp>=2.3,<3`) and requires Python 3.11 or newer. Install the candidate's dependencies and build constraints. For the packaged systemd checkout run this from `/opt/beaconmcp` as root. Keep the service stopped until every check succeeds.
+
+```sh
+PIP_CONSTRAINT="$PWD/constraints.txt" PIP_BUILD_CONSTRAINT="$PWD/constraints.txt" \
+    .venv/bin/python -m pip install -e '.[wizard]' -c constraints.txt
+.venv/bin/python -m pip check
+/usr/local/bin/beaconmcp validate-config
+/usr/local/bin/beaconmcp check-startup
+```
+
+Review differences between `deploy/` and the installed unit and wrapper. Updating the checkout does not install changed service definitions. Preserve local settings and apply reviewed unit changes explicitly. If a unit changed, run `systemctl daemon-reload`. Then start the service.
+
+```sh
+systemctl start beaconmcp
+systemctl is-active beaconmcp
+systemctl show beaconmcp --property=MainPID,NRestarts,WorkingDirectory
+```
+
+For a standalone installation use the same pip constraints with the actual interpreter. Omit `[wizard]` if you do not use the editor. Prefer [recreating a virtual environment](https://docs.python.org/3/library/venv.html) at its final path over moving an existing one. For a wheel deployment install the reviewed wheel and its matching constraints through the same deployment system. Run `beaconmcp validate-config` and `beaconmcp check-startup` in the service environment before switching.
+
+## Verify the running service
+
+Check the actual listener, service account, interpreter, working directory and process start time. Verify the image ID for a container or compare the full checkout and recorded startup revisions when available. Run [the local and public probes](installation.md#verify-the-service), sign in again, confirm the expected roles and complete one permitted read. Keep upgrade traffic restricted until these checks pass.
+
+`/health` proves that a BeaconMCP process returned the expected marker. It does not identify a build or prove backend connectivity. A package version can span several commits. If the startup revision is missing or differs from the intended checkout, inspect the running unit and deployment artifacts before making another change.
+
+## Update policy
+
+Configure the following under `features`. The example disables remote Git checks and application through the dashboard and MCP. It matches a newly installed packaged systemd service.
+
+```yaml
+features:
+  updates:
+    enabled: false
+    allow_self_update: false
+    channel: branch
+    require_signed: false
+```
+
+| Policy | Effect |
+| --- | --- |
+| `enabled: false` | No update fetches by this subsystem, no maintenance tools and no dashboard check. Other configured features can still contact their own providers. |
+| `enabled: true` with `allow_self_update: false` | Admins can check a Git installation. Applying the change stays outside BeaconMCP. Checks can contact the Git remote and write Git objects and private refs. |
+| Both switches true | The runtime defaults. Administrators may be offered self-update when the installation and candidate pass the checks. |
+| `require_signed: true` | Enforce the configured trust policy on the selected object. Defaults to `false`. Provision trust before enabling it. |
+
+Restart after changing policy. The bundled Compose image contains a Python package, without a Git checkout. It cannot discover or apply a revision through Git. The packaged service runs with read-only code under an unprivileged user. Keep this separation in place for manual upgrades. Enabling switches alone cannot grant filesystem or service-manager permissions.
 
 ### Channels and signatures
 
-> **What the defaults trust.** With `channel: branch` and `require_signed: false`, an update installs
-> whatever is on the upstream default branch, and the shipped unit runs the service as `root`. Anyone
-> who can push to that branch (or take over the account that can) can run code on this host the next
-> time someone clicks **Update now**. On a host that matters, use `release` with
-> `require_signed: true`, or `allow_self_update: false` and update by hand.
+- `branch`, the default, resolves the current default branch advertised by `origin` and fetches its tip. With signing required, the tip **commit** must pass [Git commit verification](https://git-scm.com/docs/git-verify-commit).
+- `release` mirrors upstream version tags into `refs/beaconmcp/tags/`. The highest numeric `v` tag wins, such as `v2.1.0`. Prerelease suffixes are excluded. With signing required, [Git tag verification](https://git-scm.com/docs/git-verify-tag) must succeed on the annotated tag object and its embedded tag name must match the selected release. A lightweight tag is insufficient.
+- If the remote has no matching tag, the release check reports an error. If the chosen target lacks a trusted signature, application is blocked. There is no automatic fallback to an unsigned target, a previous tag or another channel. A package version or repository tag does not establish that a signed release exists.
 
-```yaml
-features:
-  updates:
-    channel: branch        # or: release
-    require_signed: false  # true: refuse unsigned targets
-```
+Verification runs as the service user with `gpg.minTrustLevel=fully`. Provision and audit the relevant keyring or [SSH allowed signers file](https://git-scm.com/docs/git-config) under that identity. Verify signer fingerprints through an independent channel. The server does not import signing keys. Trusting a shared hosting-platform signing key can accept many authors. A verified target alone cannot establish review of every dependency or the running process.
 
-- `branch` (default) follows every change merged to the default branch.
-- `release` follows only `vX.Y.Z` tags (pre-release tags such as `v2.1.0-rc1` are skipped). No
-  release has been tagged yet, so this channel reports "no release tag" until the first one is
-  published; `branch` stays the default until then.
-- `require_signed: true` makes `git verify-tag` (release) or `git verify-commit` (branch) a hard
-  gate. Git checks the signature against the keys the service user trusts: import the maintainers'
-  GPG keys, or for SSH signatures set `gpg.ssh.allowedSignersFile` in that user's git config.
-  The key must be valid at least "fully" (checked with `-c gpg.minTrustLevel=fully`): a key that is
-  merely present in the keyring has "unknown" validity and the update is refused. Make each
-  maintainer key valid in one of two ways: certify it with a local key you already trust
-  ultimately (`gpg --lsign-key <id>`), or give it ultimate trust (`gpg --edit-key <id> trust`,
-  choice 5, or `echo '<fingerprint>:6:' | gpg --import-ownertrust`). Choice 4 ("I trust fully")
-  is not enough on its own: it is about trusting the owner to certify other keys and leaves the
-  key itself with "unknown" validity. SSH signatures are not affected: listing a key in
-  `gpg.ssh.allowedSignersFile` is the trust decision. Keep the keyring to the maintainers' keys (or
-  point `GNUPGHOME` at a dedicated keyring in the unit). A release tag must
-  also carry its own name: a signed `v2.1.0-rc1` republished as `v2.1.0` is refused.
-  On the branch channel this needs a signed tip commit; merges made through GitHub's web UI are
-  signed by GitHub's key, which you then have to trust. That key signs every web-UI commit of every
-  GitHub user, so on the branch channel the gate only proves the commit went through github.com:
-  it does not stop anyone who can push or merge to the branch.
+## Self-update
 
-Only one update runs at a time. The dashboard button and the MCP tool reach the same code, and two
-`git pull` / `pip install` runs in one checkout would fight over `index.lock`. A second caller is
-told one is already in progress rather than queued behind a pip that may take minutes.
+Use only in a dedicated Git installation whose service identity is intentionally allowed to fetch from the trusted remote, modify that checkout, install dependencies and perform the chosen restart. This effectively grants deployment privileges to the update path. Avoid granting broad root access to enable it. Keep an independent recovery channel.
 
-### From the dashboard
+### Dashboard
 
-The **Update now** button asks for a fresh 2FA code before it runs. Pulling code and restarting the
-process is the most privileged thing the panel can do, so a session alone is not enough — same bar
-as minting an API token.
+An admin opens **Settings → Updates** and chooses **Check for updates**. Review the channel, full target, signatures, changes, blockers and suggested configuration additions. **Review and apply** opens the approval dialog when available.
 
-## Turning it off
+The status request uses `GET /app/api/update`. A forced refresh and `POST /app/api/update/apply` require CSRF verification. Applying an update requires a current built-in TOTP or recent authentication at the SSO provider. A queued dashboard approval expires after five minutes. SSO authentication must still be recent when work starts. A changed target requires another review.
 
-```yaml
-features:
-  updates:
-    enabled: true            # false: never contact the remote, no tools, no notice
-    allow_self_update: true  # false: keep the notice, forbid applying it
-```
+### MCP tools
 
-`enabled: false` is the air-gap switch. `allow_self_update: false` is for deployments where updates
-go through a pipeline: operators still see that one is available, with instructions, but neither the
-dashboard button nor the MCP tool exists.
+1. Call `beaconmcp_check_update` with `force: true` for a fresh comparison. A normal successful check can be cached for six hours and a failed check for 15 minutes. A forced check cannot bypass an active update.
+2. Review `checkout_sha`, `startup_sha`, `latest_sha`, `channel`, `signature_ok`, `commits`, `config` and `blockers`. The preview shows up to 20 non-merge commits. The configuration comparison looks at the candidate examples and your files and environment. It suggests names to review. It does not validate required values or edit your files.
+3. Only after review, call `beaconmcp_self_update` with the **full** `latest_sha` as `expected_sha`. The server accepts exactly 40 or 64 lowercase hexadecimal characters. Short refs and branch or tag names are insufficient. `restart` defaults to `true`.
+4. A supported form asks for confirmation. Decline, cancellation or failure stops the call. A caller without a form may use an explicit boolean `confirm: true` where policy allows it. That flag is a caller assertion, so require a supported form with [strict confirmation](configuration.md#confirmations) when human verification is essential. Keep the tool in the active profile.
 
-## Stale assets after an update
+Check `error` even when `available` is false. A check can fail because the installation cannot query Git or because the remote is unavailable. A missing signature result means verification did not establish trust.
 
-A server that can update itself must not leave browsers running the previous release's JavaScript.
-Starlette serves static files with `ETag`/`Last-Modified` but no `Cache-Control`, which puts
-browsers on *heuristic* freshness: a file untouched for weeks is reused for a long time without ever
-revalidating.
+### Applying a revision
 
-Asset URLs therefore carry a fingerprint of the bundle (`app.css?v=6a69fedf`), recomputed at each
-start from the newest mtime in the static directory — which a `git pull` bumps. New bytes mean a new
-URL, so no cache can satisfy the request from an old entry:
+The updater serializes work and uses a checkout lock on POSIX. It checks tracked changes, verifies the starting revision and resolves the candidate again. A changed target, divergent history, unsafe checkout or unfinished restart can block application. It fast-forwards to the reviewed revision, reinstalls dependencies using the candidate constraints when present and runs `check-startup` in a separate process with the selected configuration.
 
-| Response | `Cache-Control` |
-|----------|-----------------|
-| Asset with `?v=` | `public, max-age=31536000, immutable` |
-| Asset without | `no-cache` (revalidate every time — a legacy or hand-typed URL can never pin stale code) |
-| Any `/app/*` page or API reply | `no-store` (per-session, and it carries the fingerprint) |
+An install or startup failure triggers an attempt to restore the previous checkout and reinstall its dependencies. The updater stops on unexpected checkout changes. The rollback protects local work, including collisions with ignored files. A staged change blocks automatic rollback. The restart monitor can preserve unrelated unstaged edits when they do not conflict. Examine the actual result even when a rollback was attempted.
 
-## Audit trail
+A restart is only scheduled for a recognized systemd service running under systemd when requested. A watched restart runs separately from the service. It normally waits five seconds before restarting, allows 90 seconds to observe a healthy local endpoint and checks for stability over 30 seconds with the same service PID and restart count. A failed monitored start can trigger rollback, dependency restoration and a second start. An unwatched restart has no automatic health rollback. A manually started process requires an operator restart.
 
-Every attempt is logged (see [security.md](security.md#audit-trail)):
+## Read the outcome
 
-| Event | When |
-|-------|------|
-| `dashboard.update.start` / `dashboard.update.finish` | Update applied from the panel |
-| `maintenance.self_update.start` / `maintenance.self_update.finish` | Update applied over MCP |
+Check the whole result, including `steps`, `code`, `rolled_back`, `restart_mode` and `restart_scheduled`. The immediate `ok` or MCP `applied` value can also describe an already-current checkout or a completed file update with no confirmed restart.
 
-The `finish` events carry `ok`, `from_ref`, `to_ref` and `rolled_back`, so a rollback is visible in
-the log without reading the tool output. A rollback done by the post-restart watchdog happens after
-the server answered, so it lands in `.beaconmcp-update.json` and in the journal of its transient
-unit (`journalctl -u 'beaconmcp-update-*'`) instead.
+| Result or code | Operator action |
+| --- | --- |
+| `confirmation_required`, `expected_sha_required` or `target_changed` | Retrieve and review the current candidate before giving new approval. |
+| `policy_blocked`, `busy` or `lock_unavailable` | Check the active policy, other operations and the filesystem. Do not remove locks to force an update. |
+| `restart_required` or `checkout_changed` | Compare the running process, checkout and dependencies. Reconcile local changes before restarting. |
+| `restart_unconfirmed` with `state: unknown` | The scheduling request was interrupted. The files may already have changed and a restart may still run. Inspect the service and monitor **before** another restart or update. |
+| `restart_status_unavailable` | The server could not persist restart status. Verify the unit, code and environment manually. |
 
-The dashboard binds approval to the exact preview commit; MCP callers should pass the preview’s `latest_sha` as `expected_sha`. Rollback refuses changed tracked files or a superseded checkout. The health probe and stable systemd PID do not attest the revision served by the process; successful probe outcomes explicitly mark that limitation.
+A monitored installation records `.beaconmcp-update.json` in the checkout. The next update check exposes it as `last_update`. Inspect the timestamp and source and target revisions. A missing or stale file cannot certify the current process.
+
+| Monitor outcome | Meaning |
+| --- | --- |
+| `pending` | No final outcome yet. Inspect the service and monitor before intervening. |
+| `healthy` | A stable process answered. Verify the intended build independently. |
+| `unwatched`, `restart_not_scheduled` | Check the actual service and complete any required manual restart. |
+| `superseded`, `rollback_dirty` | The checkout changed or contains work the rollback cannot replace. Preserve edits and investigate. |
+| `rolled_back` | The prior checkout passed the monitored recovery checks. Verify database compatibility, dependencies and the actual running revision. |
+| `rollback_failed`, `rollback_dependencies_failed`, `rollback_restart_failed`, `rollback_unhealthy` or `invalid_status` | Treat recovery as incomplete. Inspect the files and logs, then use the independent recovery procedure. |
+
+The audit trail records dashboard and MCP update attempts. The final health-monitor result is separate. A stable PID, successful HTTP response and matching checkout do not independently attest the code loaded by the process.
+
+## Roll back
+
+1. Take the service out of traffic. Check for an active update or monitor and let it settle or coordinate a controlled stop. Stop the service and preserve a separate copy of the failed state and relevant logs.
+2. Identify the last known-good full revision or retained image ID. Recover the old source in a **separate clean checkout** or use that immutable image. Restore the matching constraints and rebuild the previous Python environment at its intended path. Preserve local changes for review.
+3. If the new version opened real state, restore the compatible protected backup into clean storage. Include YAML, environment, session key, client registry, databases, sidecars and trust files. Automatic checkout rollback does **not** reverse database migrations. Never give the new token database to an older binary.
+4. For Docker, mount the tested recovery volume at `/state` and the matching YAML read-only at `/config/beaconmcp.yaml`. Check the image ID and volume mapping before starting. For systemd, restore the correct service user, paths, permissions and unit. Reload systemd if the installed unit changed.
+5. Reconcile changes since the backup, especially client and token revocations, passkeys, TOTP replay state and role restrictions. Restoring a backup can revive access that was removed later. Keep traffic blocked until those changes are reapplied or affected credentials are retired.
+6. Run validation, startup checks and [service verification](#verify-the-running-service). Confirm the intended identity can perform a permitted read and a restricted identity remains restricted. Restore traffic only after these checks pass.
