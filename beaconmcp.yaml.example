@@ -1,38 +1,34 @@
-# BeaconMCP configuration file.
+# copy to beaconmcp.yaml and keep only the capabilities you need
+# configure at least one Proxmox node, SSH host or BMC device
+# if removing SSH or Proxmox, also remove the iLO jump_host below
+# replace the example hosts and use dedicated accounts with the required permissions
 #
-# Path resolution: --config flag > BEACONMCP_CONFIG env > ./beaconmcp.yaml
-#                  > /etc/beaconmcp/config.yaml.
+# place secrets in a private .env beside the YAML or export them before launch
+# placeholders must occupy the entire value and names are case-sensitive
+# verify changes with beaconmcp validate-config and beaconmcp check-startup
+# both checks are offline and the server needs a restart to load changes
 #
-# Secrets use ${VAR_NAME} references resolved against the process environment
-# at load time. Put them in a .env file next to this one (loaded by the CLI)
-# or export them through your init system. Missing references fail fast with
-# the offending YAML path.
-#
-# Capabilities are independent. Configure only what you have:
-#   - Proxmox-only: delete `ssh:` and `bmc:` (or leave them empty).
-#   - SSH-only (VPS fleet, bare-metal, anything reachable by SSH): delete
-#     `proxmox:` and `bmc:`.
-#   - BMC-only: delete `proxmox:` and `ssh:`.
-#   - Any combination: keep what applies.
-# At least one capability must be present or the server refuses to start.
-
+# v1 rejects duplicate keys and unknown settings
+# keep standalone YAML anchors in top-level x-* sections
+# x-ops: &ops
+#   user: ops
+#   key_file: ~/.ssh/beaconmcp
+# use <<: *ops inside an SSH host entry to reuse those fields
 version: 1
 
 server:
-  host: 0.0.0.0
+  # listen locally and terminate public HTTPS at a controlled reverse proxy
+  host: 127.0.0.1
   port: 8420
 
-  # Host header allowlist for DNS-rebinding protection. Include the public
-  # FQDN behind the reverse proxy; localhost entries are useful for local dev.
+  # include the public hostname and the host used for local requests
   allowed_hosts:
     - mcp.example.com
     - "127.0.0.1:*"
     - "localhost:*"
     - "[::1]:*"
-  # CORS origin allowlist. Browser-based MCP clients send a CORS preflight
-  # before calling /mcp; their origin MUST be listed here. Desktop / CLI
-  # clients (Assistant Desktop, Gemini CLI, Cursor, VS Code, Mistral Vibe,
-  # OpenCode, ...) are NOT browser-based and don't need an entry.
+
+  # these origins also allow OAuth callbacks, so remove clients you do not use
   allowed_origins:
     - https://claude.ai
     - https://chatgpt.com
@@ -41,293 +37,168 @@ server:
     - https://www.perplexity.ai
     - https://gemini.google.com
 
-  # Direct peers you operate whose forwarded headers are trusted. Governs both
-  # X-Forwarded-For (auth rate-limit client IP) and X-Forwarded-Host (the host
-  # advertised in the OAuth issuer and the "paste this MCP URL" strings). When
-  # empty, both fall back to the request's own peer / Host and forwarded values
-  # from any peer are ignored.
-  # IPs and CIDRs are accepted.
-  # - Keep loopback entries when your reverse proxy runs on the same host.
-  # - Add `cloudflare` to auto-expand to Cloudflare's published proxy CIDRs.
-  trusted_proxies:
-    - "127.0.0.1"
-    - "::1"
-    # - cloudflare
+  # trust forwarded client IP and host only from immediate proxies you control
+  # for a loopback proxy use ["127.0.0.1", "::1"] and overwrite forwarded headers there
+  # the scheme has broader compatibility rules, so keep the backend private
+  trusted_proxies: []
 
-  # Persistent storage for OAuth clients and TOTP secrets
+  # the service needs a private writable directory for registry replacement and locks
+  # Compose and the system installer configure their own state paths
   clients_file: /opt/beaconmcp/clients.json
-  session_key: ${BEACONMCP_SESSION_KEY}   # optional, generated if omitted
-  # Enable the OAuth Dynamic Client Registration bootstrap flow used by
-  # clients that cannot accept a pre-provisioned client_id/secret pair
-  # (ChatGPT in particular). Each registration is gated by a single-use
-  # slug minted from the dashboard after you type your TOTP. Off by
-  # default — turn on only if you need ChatGPT integration.
+  # tokens_db: /opt/beaconmcp/tokens.db  # defaults to tokens.db beside clients_file
+  # audit_log: /opt/beaconmcp/audit.log  # use "-" for stderr only
+
+  # set BEACONMCP_SESSION_KEY for the dashboard, even when chat is off
+  # to use a different environment variable reference it explicitly here
+  # session_key: ${DASHBOARD_KEY}
+
+  # dynamic registration requires the dashboard
+  # a one-use connector link binds registration to an existing owner
+  # SSO identity rules can also enable open registration with SSO authorization
   allow_dynamic_registration: false
 
-  # Staging directory used by `proxmox_upload_file` / `proxmox_download_file`
-  # to exchange files larger than the QEMU Guest Agent 1MB cap. Files
-  # placed here (e.g. via SCP, rsync, or the dashboard) become available
-  # to the upload tool by basename; downloads land here under the
-  # requested basename. Capped by `transfers_max_mb` (default 500 MB).
-  transfers_dir: ~/.cache/beaconmcp/transfers
-  transfers_max_mb: 500
+  # no access block means existing authenticated identities retain admin rights
+  # to restrict new identities, list owner IDs from beaconmcp auth list
+  # derived connectors inherit the owner's policy
+  # access:
+  #   default_role: observer
+  #   clients:
+  #     beaconmcp_example_ops: operator
+  #     beaconmcp_example_admin: admin
 
-  # SQLite file persisting *named* API tokens (the ones minted on the
-  # dashboard's "API tokens" page) across restarts. Defaults to `tokens.db`
-  # next to `clients_file`. Created owner-only (0600). The
-  # BEACONMCP_TOKENS_DB env var overrides this.
-  # tokens_db: /opt/beaconmcp/tokens.db
-
-  # JSON-lines audit log: every MCP tool call, dashboard login, OAuth
-  # authorize and client revoke. Defaults to /opt/beaconmcp/audit.log;
-  # set to "-" to disable the file and keep stderr only. Created
-  # owner-only (0600). The BEACONMCP_AUDIT_LOG env var overrides this.
-  # audit_log: /opt/beaconmcp/audit.log
-
-  # Lifetime (seconds) of *named* API tokens minted on the dashboard's
-  # "API tokens" page. They persist across restarts, so the default is
-  # 30 days (2592000) rather than the 24 h used for internal OAuth/session
-  # bearers. Set to 0 for tokens that never expire (revoke-only -- make
-  # sure you trust every client you paste one into). The
-  # BEACONMCP_NAMED_TOKEN_TTL env var overrides this.
+  # named tokens persist across restarts and expire after 30 days by default
+  # zero disables expiry for named tokens, so keep revocation access available
   # named_token_ttl: 2592000
-  # Idle lifetime (seconds) of OAuth refresh tokens handed to
-  # authorization_code clients (claude.ai, ChatGPT, Le Chat...). Each
-  # refresh rotates the token and restarts this clock; replaying a
-  # rotated-out token revokes the whole chain. No sign-in outlives 24 h
-  # though: every refresh token expires 24 h after the authorization,
-  # whatever this says, so clients re-enter their TOTP once a day. Default
-  # and maximum 86400 (24 h); 0 (never) is refused. A smaller value only
-  # adds an idle timeout inside the day. The BEACONMCP_REFRESH_TOKEN_TTL
-  # env var overrides this.
+  # OAuth refresh idle timeout in seconds, from 1 to 86400
+  # rotation never extends the original 24-hour sign-in
   # refresh_token_ttl: 86400
 
-  # Sensitive tools that ask "are you sure?" through MCP form elicitation.
-  # Only clients that declare form elicitation show it (Claude Code does;
-  # claude.ai does not today): on the others the tool runs WITHOUT
-  # confirming unless confirm_strict is true. Default:
-  # [bmc_power_off, bmc_power_reset, proxmox_snapshot_rollback,
-  #  proxmox_snapshot_delete, proxmox_backup_restore (force only),
-  #  beaconmcp_self_update,
-  #  proxmox_vm_create / proxmox_vm_config (only with a host-reaching key:
-  #  hookscript, args, cicustom, lxc.*, devN, hostpciN, usbN, parallelN,
-  #  virtiofsN, serialN other than socket, features other than nesting,
-  #  unprivileged=0,
-  #  restore, archive, force, or a disk key (mpN, rootfs, scsiN...) that
-  #  attaches an existing volume, a path or import-from)]
-  # To also confirm shell commands (polling by exec_id alone is exempt),
-  # list the full set you want:
-  # confirm_tools: [bmc_power_off, bmc_power_reset, proxmox_snapshot_rollback,
-  #   proxmox_snapshot_delete, proxmox_backup_restore, beaconmcp_self_update,
-  #   proxmox_vm_create, proxmox_vm_config, ssh_run, proxmox_run]
-
-  # true: refuse a tool that needs confirmation when the client cannot show
-  # the dialog, instead of running it. Default false (run as before).
-  # The dashboard chat and panels keep working in strict mode: their calls
-  # already went through the chat approval card or a panel click.
+  # the default confirmation profile covers selected high-impact operations
+  # extended adds commands, file operations and other lifecycle changes
+  # confirm_tools replaces the profile list, including when explicitly empty
+  # confirm_profile: default
+  # confirm_tools: [bmc_power_reset, ssh_run, proxmox_run, beaconmcp_self_update]
+  #
+  # for selected calls strict mode refuses clients without a form
+  # false allows the normal tool checks to proceed when no form is supported
+  # a failed, declined or cancelled prompt stops the call in either mode
+  # self-update also requires a reviewed full revision and explicit approval
   # confirm_strict: false
 
-  # Optional SSO on /oauth/authorize through an OpenID Connect provider
-  # (Ory Hydra, Keycloak...): a "Continue with SSO" button next to the TOTP
-  # code and passkeys. Deny by default: only accounts matched by an allow
-  # rule may authorize the client the rule names. See docs/configuration.md.
-  # How humans sign in: builtin (client secret + 2FA), both, or sso (SSO
-  # only). Defaults to both when oidc is on, builtin otherwise.
+  # authenticated transfers have separate staging directories under this root
+  # keep it private and separate from credentials and databases
+  transfers_dir: ~/.cache/beaconmcp/transfers
+  transfers_max_mb: 500  # MiB
+
+  # optional SSO, use the exact issuer including any trailing slash
+  # builtin is the default without OIDC, both is the default with OIDC
+  # sso requires at least one identity rule without a client field
   # auth_mode: both
   # oidc:
   #   enabled: true
-  #   issuer: https://hydra.example.com/
+  #   issuer: https://login.example.com/
   #   client_id: beaconmcp
   #   client_secret: ${BEACONMCP_OIDC_CLIENT_SECRET}
+  #   require_email_verified: true
   #   allow:
-  #     - groups: [beaconmcp-users]     # no client: sign in as yourself (no secret)
-  #     - client: beaconmcp_xxxx        # from `beaconmcp auth list`
-  #       emails: [you@example.com]
-  #     - client: "*"                   # every client, DCR ones included (quote it)
-  #       groups: [beaconmcp-admins]    # keep a wildcard to an admin-only group
+  #     - groups: [beaconmcp-users]  # sign in as an individual
+  #     - client: beaconmcp_example_ops
+  #       emails: [operator@example.com]
 
-# -------- Proxmox capability (optional) ------------------------------------
-# Delete this section if you have no Proxmox cluster. Tools starting with
-# `proxmox_` won't be registered.
-#
-# `host:` convention — use the node's **LAN address** whenever BeaconMCP is
-# on the same local network as the cluster. It's the one string that works
-# cleanly for *both* the Proxmox API (port 8006) and SSH inheritance (port
-# 22) — same IP, two services. A `localhost` is fine when BeaconMCP runs
-# directly on that node. Avoid public FQDNs with reverse-proxy ports (e.g.
-# `pve2.example.com:443`): the port pins the API to HTTPS and breaks the
-# `ssh.inherit_proxmox_nodes` shortcut (SSH is on :22, not :443). For a
-# fully remote node, declare it explicitly under `ssh.hosts[]` with its
-# real SSH address (Tailscale IP, VPN tunnel, bastion…).
 proxmox:
-  # TLS verification of the Proxmox API: false (skip), true (system CAs),
-  # or the path of a CA bundle. For the default self-signed cluster cert,
-  # copy /etc/pve/pve-root-ca.pem from a node to this host and use:
-  #   verify_ssl: /etc/beaconmcp/pve-root-ca.pem
-  # The API token is sent on every request, so prefer the CA path.
-  verify_ssl: false
-  # One entry per Proxmox node. N nodes supported; the first one is not special.
-  # Each node needs an API token (Datacenter > Permissions > API Tokens).
+  # true uses trusted CAs, a file path selects your cluster CA bundle
+  # for a private cluster copy /etc/pve/pve-root-ca.pem to this host securely
+  # verify_ssl: /etc/beaconmcp/pve-root-ca.pem
+  verify_ssl: true
   nodes:
     - name: pve1
-      host: 10.0.0.1                           # LAN IP — works for both API and SSH
-      token_id: "root@pam!beaconmcp"           # quotes required: '!' and '@' are YAML-reserved
+      host: pve1.example.com
+      token_id: "ops@pve!beaconmcp"
       token_secret: ${PVE1_TOKEN_SECRET}
-
     - name: pve2
-      host: 10.0.0.2                           # LAN IP of the second node
-      token_id: "root@pam!beaconmcp"
+      host: pve2.example.com:8006
+      token_id: "ops@pve!beaconmcp"
       token_secret: ${PVE2_TOKEN_SECRET}
 
-# -------- SSH capability (optional) ----------------------------------------
-# Delete this section if you have no SSH targets. Each `hosts[]` entry is one
-# addressable target with its own credentials (password OR key_file, exactly
-# one). An `ssh.hosts[]` entry may share a name with a `proxmox.nodes[]`
-# entry — the two live in separate tool namespaces (`ssh_*` vs `proxmox_*`)
-# so there is no routing ambiguity.
-#
-# Typical homelab shortcut: set `inherit_proxmox_nodes: true` + `defaults:`
-# and every Proxmox node becomes SSH-reachable under its own name with the
-# default creds. Explicit `hosts[]` entries still win when they match a node
-# by name or address, so you can override per-node.
 ssh:
-  # Optional helper: a numeric identifier passed to ssh_* tools (e.g. a
-  # Proxmox VMID) is fed into this template, and the resulting IP is matched
-  # against `hosts[].host` to pick the right credentials. Leave unset to
-  # disable the shortcut.
-  vmid_to_ip: "192.168.1.{id}"
+  # optional numeric VMID shortcut, resolved addresses must match explicit or inherited hosts
+  # vmid_to_ip: "192.0.2.{id}"
 
-  # Default credentials used when `inherit_proxmox_nodes: true` synthesizes
-  # one ssh.hosts[] entry per Proxmox node. Provide exactly one of
-  # `password` or `key_file`.
-  defaults:
-    user: root
-    key_file: ~/.ssh/beaconmcp
-    # password: ${SSH_ROOT_PW}
-
-  # When true, each Proxmox node from `proxmox.nodes[]` that isn't already
-  # covered by an explicit `hosts[]` entry (matched by name OR address) is
-  # auto-declared as an SSH target using `defaults`. So `ssh_run(host="pve1")`
-  # just works without repeating credentials per node.
+  # inherited nodes use the API hostname without the API port
+  # override by name if SSH uses another address or credential
   inherit_proxmox_nodes: true
+  defaults:
+    user: ops
+    port: 22
+    key_file: ~/.ssh/beaconmcp
 
-  # Host-key verification. Unset (default): trust on first use. The first
-  # connection to a host records its key in `ssh_known_hosts` next to
-  # clients_file; a different key later is refused (if the host was
-  # reinstalled: ssh-keygen -R <host> -f <that file>).
-  # Set `known_hosts` to an OpenSSH-format file to pin keys yourself,
-  # `strict_host_key_checking: true` to only accept the system
-  # `~/.ssh/known_hosts`, or `strict_host_key_checking: false` to accept
-  # any key (trusted lab networks only).
+  # pin host keys in a trusted OpenSSH file before the first connection
+  # without a file or strict setting the first key is accepted and pinned
+  # setting strict_host_key_checking to false without a file accepts any key
   # known_hosts: /etc/beaconmcp/known_hosts
-  # strict_host_key_checking: true
+  strict_host_key_checking: true
 
+  # provide one key file or one password per host
   hosts:
     - name: vps1
       host: 198.51.100.10
-      port: 22                          # optional, defaults to 22
-      user: root
-      key_file: ~/.ssh/id_ed25519       # OR `password:`, not both
-      # Per-host host-key overrides; unset fields inherit the global
-      # `ssh.known_hosts` / `ssh.strict_host_key_checking` above. Handy to
-      # enforce strict checking on one public-internet host while
-      # other nodes keep the default. Note: once a global `known_hosts` file
-      # is set, a per-host `strict_host_key_checking: false` cannot loosen
-      # back to accept-any-key.
-      # known_hosts: /etc/beaconmcp/vps1_known_hosts
-      # strict_host_key_checking: true
-
+      user: ops
+      key_file: ~/.ssh/id_ed25519
     - name: vps2
       host: 198.51.100.11
-      user: admin
+      user: ops
       password: ${VPS2_PW}
 
-    # Example: a Proxmox node BeaconMCP can't reach on the LAN (remote datacenter,
-    # API behind a Cloudflare tunnel on :443, etc.) — the inherited SSH entry
-    # would point at the API URL which is wrong for SSH. Declare the node here
-    # explicitly with its real SSH address and the override wins.
-    # - name: pve-remote
-    #   host: 100.64.5.3              # Tailscale IP, VPN tunnel, bastion, …
-    #   user: root
-    #   key_file: ~/.ssh/pve_remote
-
-# -------- BMC capability (optional) ----------------------------------------
-# Delete this section if you have no HP iLO / IPMI / iDRAC / Supermicro
-# hardware. `bmc_*` tools won't be registered.
 bmc:
   devices:
     - id: rack1-ilo
-      type: hp_ilo           # hp_ilo | ipmi | idrac (stub) | supermicro (stub)
-      host: 192.168.10.20
-      user: Administrator
+      type: hp_ilo
+      host: ilo.example.com
+      user: ops
       password: ${RACK1_ILO_PASSWORD}
-      # Optional: tunnel the iLO connection through an ssh.hosts[] entry
-      # (useful when the BMC lives on a private management VLAN only
-      # reachable from a bastion). References `ssh.hosts[].name`.
-      jump_host: pve1
+      verify_tls: true
+      jump_host: pve1  # iLO only, references an available SSH host
 
     - id: rack2-bmc
       type: ipmi
-      host: 192.168.10.21
-      user: admin
+      host: 192.0.2.21
+      user: ops
       password: ${RACK2_IPMI_PASSWORD}
-      # no jump_host = direct connection
 
     - id: rack3-idrac
-      type: idrac            # idrac | supermicro | redfish -> Redfish over HTTPS
-      host: 192.168.10.22
-      user: root
+      type: idrac  # idrac, supermicro and redfish use HTTPS
+      host: idrac.example.com
+      user: ops
       password: ${RACK3_IDRAC_PASSWORD}
-      # Verify the BMC's TLS certificate on Redfish calls. Defaults to
-      # false because BMCs ship self-signed certs out of the factory; the
-      # admin password is sent on every request, so turn this on (after
-      # installing a cert the host trusts) for any BMC that is not on a
-      # fully trusted management VLAN.
-      verify_tls: false
+      verify_tls: true
+      # choose one exact system on controllers with multiple members
+      # system_id: "001"
 
 features:
   dashboard:
     enabled: true
-    gemini_api_key: ${GEMINI_API_KEY}     # empty disables the chat panel
+    # omit GEMINI_API_KEY to keep token management and the console without chat
+    # setting a spending cap to zero disables that cap
     limits:
       per_5h_usd: 2.0
       per_week_usd: 10.0
-    public_url: https://mcp.example.com   # used to generate MCP URLs in the UI
-    mcp_mode: local                       # "local" (default) or "remote"
+    public_url: https://mcp.example.com  # replace with the public origin for setup links
+    mcp_mode: local  # remote chat is unsupported
 
-  # Update notifications. When enabled, the server periodically compares
-  # this checkout against the upstream default branch and shows a notice
-  # in the dashboard (signed-in operators only), with instructions matched
-  # to how BeaconMCP was installed here. Also exposes the
-  # beaconmcp_check_update / beaconmcp_self_update MCP tools.
+  # set enabled to false to disable update checks and the maintenance tools
+  # use allow_self_update false for manual deployments
+  # the system installer disables both settings on fresh installs
   updates:
-    # Set to false on an air-gapped or change-controlled deployment: the
-    # server then never contacts the git remote at all.
     enabled: true
-    # Set to false to keep the notification but forbid applying it from
-    # the dashboard or over MCP -- appropriate when updates go through a
-    # deployment pipeline. Manual instructions are still shown.
     allow_self_update: true
-    # What an update moves to. "branch" (default): the tip of the upstream
-    # default branch, i.e. every merged change. "release": the newest
-    # vX.Y.Z tag only. No release has been tagged yet, so "release" reports
-    # "no release tag" until the first one is published.
-    channel: branch
-    # Refuse an update whose target is not signed by a key this host trusts
-    # (git verify-tag for a release, git verify-commit for the branch tip).
-    # Trust comes from the service user's git setup: a GPG keyring where the
-    # key is valid, i.e. lsigned by a local ultimately trusted key or given
-    # ultimate trust (a key that is merely imported is refused, see
-    # docs/updates.md), or gpg.format=ssh with gpg.ssh.allowedSignersFile.
+    channel: branch  # upstream default branch, or release for the newest vX.Y.Z tag
+    # true requires a trusted signed commit on branch or signed annotated release tag
+    # provision Git trust for the service account before enabling this
     require_signed: false
 
-# Free-form infrastructure context exposed as an MCP resource. Edit freely:
-# the LLM reads this to understand your topology, naming conventions, and
-# operational notes.
+# visible to admin tools and prompts, keep secrets out of this block
 infrastructure:
   conventions:
-    vmid_to_ip: "VMIDs map 1:1 to 192.168.1.{VMID}"
-    naming: "VMs are prefixed by role (web-101, db-102)"
+    naming: "VM names use a role prefix, such as web-101."
   notes:
-    - "API tokens must be created on each Proxmox node before use."
-    - "BMC devices are reachable on a private management VLAN."
+    - "Management interfaces use a dedicated network."
