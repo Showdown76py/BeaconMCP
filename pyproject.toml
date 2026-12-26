@@ -13,7 +13,7 @@ dependencies = [
     "proxmoxer",
     "requests",
     "python-hpilo",
-    "asyncssh",
+    "asyncssh>=2.24.2,<3",
     "python-dotenv",
     "pyyaml",
     "pyotp",
