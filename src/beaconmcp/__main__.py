@@ -745,9 +745,12 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     _token_limiter = RateLimiter(limit=30, window_seconds=60.0)
     _login_limiter = RateLimiter(limit=10, window_seconds=60.0)
 
-    from .config import ConfigError
+    from .config import ConfigError, StatePathError
     try:
         settings = config.effective(host=host, port=port or None).server
+    except StatePathError as exc:
+        kind = "token storage" if exc.field == "server.tokens_db" else "state storage"
+        raise OSError(f"Invalid {kind}. {exc}") from exc
     except ConfigError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)

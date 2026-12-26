@@ -1104,6 +1104,12 @@ class ConfigError(Exception):
     pass
 
 
+class StatePathError(ConfigError):
+    def __init__(self, field: str, reason: str) -> None:
+        self.field = field
+        super().__init__(f"{field}: {reason}")
+
+
 class _ConfigLoader(yaml.SafeLoader):
     def construct_document(self, node: yaml.Node) -> Any:
         # inspect the original keys before safe loader expands merge aliases
@@ -1365,18 +1371,18 @@ def _distinct_paths(files: dict[str, Path]) -> None:
     seen = {}
     for key, path in files.items():
         if str(path) == ":memory:":
-            raise ConfigError(f"{key}: expected a persistent file")
+            raise StatePathError(key, "expected a persistent file")
         try:
             resolved = path.resolve()
             if resolved.exists():
                 if not resolved.is_file():
-                    raise ConfigError(f"{key}: expected a file")
+                    raise StatePathError(key, "expected a file")
                 info = resolved.stat()
                 identity = (info.st_dev, info.st_ino)
             else:
                 identity = resolved
         except (OSError, RuntimeError):
-            raise ConfigError(f"{key}: could not resolve the configured path") from None
+            raise StatePathError(key, "could not resolve the configured path") from None
         if identity in seen:
             raise ConfigError(f"{key} and {seen[identity]} must not use the same file")
         seen[identity] = key
