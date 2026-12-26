@@ -72,6 +72,7 @@ class PendingLogin:
     expires_at: float
     # OIDC core 3.1.2.1: asked the IdP for an authentication this recent
     max_age: int | None = None
+    require_issuer: bool = False
 
 
 def _b64url(raw: bytes) -> str:
@@ -197,8 +198,10 @@ class OidcProvider:
         url = self.cfg.issuer.rstrip("/") + "/.well-known/openid-configuration"
         data = await self._request_json(url)
         # OIDC discovery 4.3: the doc must name the issuer we asked for
-        if str(data.get("issuer") or "").rstrip("/") != self.cfg.issuer.rstrip("/"):
+        if data.get("issuer") != self.cfg.issuer:
             raise OidcError("discovery issuer mismatch")
+        if type(data.get("authorization_response_iss_parameter_supported", False)) is not bool:
+            raise OidcError("invalid discovery issuer policy")
         issuer = urlsplit(self.cfg.issuer)
         localhost = ("localhost", "127.0.0.1", "::1")
         local_dev = issuer.scheme == "http" and issuer.hostname in localhost
@@ -273,6 +276,7 @@ class OidcProvider:
                 payload=dict(payload),
                 expires_at=self._clock() + PENDING_TTL,
                 max_age=max_age,
+                require_issuer=meta.get("authorization_response_iss_parameter_supported", False),
             )
         query = {
             "response_type": "code",
@@ -311,6 +315,8 @@ class OidcProvider:
         """code -> tokens -> validated id_token claims. raises OidcError."""
         if not code:
             raise OidcError("callback without code")
+        if self._clock() >= pending.expires_at:
+            raise OidcError("expired sign-in")
         meta = await self.metadata()
         data = {
             "grant_type": "authorization_code",
@@ -329,10 +335,14 @@ class OidcProvider:
                 quote(self.cfg.client_secret, safe=""),
             )
         tokens = await self._request_json(meta["token_endpoint"], data=data, auth=auth)
+        if "error" in tokens:
+            raise OidcError(f"token endpoint error {provider_error(tokens['error'])}")
         id_token = tokens.get("id_token")
         if not isinstance(id_token, str) or not id_token:
             raise OidcError("token response has no id_token (is the openid scope allowed?)")
         claims = await self.validate_id_token(id_token, nonce=pending.nonce)
+        if self._clock() >= pending.expires_at:
+            raise OidcError("expired sign-in")
         if pending.max_age is not None:
             # OIDC core 3.1.2.1 / 2: auth_time is required once max_age is
             # sent, and an IdP that ignored max_age must not pass for fresh
@@ -397,8 +407,9 @@ class OidcProvider:
             or not hmac.compare_digest(got_nonce, nonce)
         ):
             raise OidcError("id_token nonce mismatch")
-        if not isinstance(claims.get("sub"), str) or not claims["sub"]:
-            raise OidcError("id_token without sub")
+        subject = claims.get("sub")
+        if not isinstance(subject, str) or not subject.isascii() or not 1 <= len(subject) <= 255:
+            raise OidcError("id_token has invalid sub")
         return claims
 
     @staticmethod

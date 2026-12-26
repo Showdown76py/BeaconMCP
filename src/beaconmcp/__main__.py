@@ -1429,12 +1429,12 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             return JSONResponse({"error": "not_found"}, status_code=404)
         if _oidc_rate_limited(request) is not None:
             return JSONResponse({"error": "too_many_requests"}, status_code=429)
-        params = request.query_params
+        params = _oauth_fields(request.query_params)
         pending = oidc_provider.take(
             params.get("state", ""), request.cookies.get(OIDC_COOKIE, ""),
         )
         if pending is None:
-            return JSONResponse(
+            return _sensitive_json(
                 {
                     "error": "invalid_request",
                     "error_description": (
@@ -1444,6 +1444,13 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 },
                 status_code=400,
             )
+        if (
+            ("code" in params and "error" in params)
+            or ((pending.require_issuer or "iss" in params) and params.get("iss") != oidc_provider.cfg.issuer)
+        ):
+            response = _sensitive_json({"error": "invalid_request"}, status_code=400)
+            response.delete_cookie(OIDC_COOKIE, path=OIDC_COOKIE_PATH)
+            return response
         if pending.payload.get("flow") == "dashboard":
             return await _oidc_dashboard_callback(request, pending, params)
         normalized = pending.payload

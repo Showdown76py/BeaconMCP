@@ -733,3 +733,142 @@ def test_reassigned_connector_cannot_poll_existing_jobs_and_links(
     assert downloads.claim(saved.token) is None
     assert saved.status == sent.status == "expired"
     assert not staged.exists()
+
+
+@pytest.fixture
+def local_provider(monkeypatch):
+    import httpx
+
+    from beaconmcp import oidc
+    from test_oidc import FakeIdP
+
+    provider = FakeIdP()
+    monkeypatch.setattr(
+        oidc.OidcProvider, "transport", httpx.MockTransport(provider.handler)
+    )
+    return provider
+
+
+async def test_oidc_requires_the_exact_configured_issuer(local_provider):
+    from beaconmcp import oidc
+    from test_oidc import _cfg
+
+    local_provider.discovery_issuer = _cfg().issuer.rstrip("/")
+    with pytest.raises(oidc.OidcError, match="issuer"):
+        await oidc.OidcProvider(_cfg()).metadata()
+    exact = _cfg(issuer=local_provider.discovery_issuer)
+    assert (await oidc.OidcProvider(exact).metadata())["issuer"] == exact.issuer
+
+
+@pytest.mark.parametrize("subject", ["é", "x" * 256])
+async def test_oidc_subject_has_the_protocols_size_and_charset(local_provider, subject):
+    from beaconmcp import oidc
+    from test_oidc import _cfg
+
+    provider = oidc.OidcProvider(_cfg())
+    claims = await provider.validate_id_token(
+        local_provider.id_token("n", sub="x" * 255), nonce="n"
+    )
+    assert len(claims["sub"]) == 255
+    with pytest.raises(oidc.OidcError, match="sub"):
+        await provider.validate_id_token(
+            local_provider.id_token("n", sub=subject), nonce="n"
+        )
+
+
+@pytest.mark.parametrize("issue", ["expired", "delayed", "ambiguous"])
+async def test_oidc_incomplete_or_expired_exchange_never_confirms(
+    local_provider, issue
+):
+    import time
+    from urllib.parse import parse_qs, urlsplit
+
+    import httpx
+
+    from beaconmcp import oidc
+    from test_oidc import _cfg
+
+    now = [time.time()]
+    provider = oidc.OidcProvider(_cfg(), clock=lambda: now[0])
+
+    def handler(request):
+        result = local_provider.handler(request)
+        if request.url.path == "/oauth2/token":
+            if issue == "delayed":
+                now[0] += oidc.PENDING_TTL
+            if issue == "ambiguous":
+                return httpx.Response(
+                    200, json={**result.json(), "error": "private-fixture"}
+                )
+        return result
+
+    provider.transport = httpx.MockTransport(handler)
+    url, binding = await provider.start(
+        redirect_uri="https://rp.invalid/callback", payload={}
+    )
+    state = parse_qs(urlsplit(url).query)["state"][0]
+    pending = provider.take(state, binding)
+    if issue == "expired":
+        now[0] += oidc.PENDING_TTL
+    with pytest.raises(oidc.OidcError) as failure:
+        await provider.finish(pending, local_provider.authorize(url))
+    assert "private-fixture" not in str(failure.value)
+    if issue == "expired":
+        assert not local_provider.token_requests
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["missing", "different", "duplicate_state", "duplicate_code", "mixed", "exact"],
+)
+async def test_oidc_callback_requires_one_decision_and_the_advertised_issuer(
+    tmp_path,
+    monkeypatch,
+    local_provider,
+    case,
+):
+    from urllib.parse import parse_qs, urlsplit
+
+    import httpx
+
+    from beaconmcp import oidc
+    from test_oidc import ISSUER, _authorize_params, _browser, _build
+
+    def handler(request):
+        response = local_provider.handler(request)
+        if request.url.path == "/.well-known/openid-configuration":
+            return httpx.Response(
+                200,
+                json={
+                    **response.json(),
+                    "authorization_response_iss_parameter_supported": True,
+                },
+            )
+        return response
+
+    monkeypatch.setattr(oidc.OidcProvider, "transport", httpx.MockTransport(handler))
+    app, owner = _build(tmp_path, monkeypatch)
+    async with _browser(app) as browser:
+        start = await browser.post("/oauth/oidc/start", data=_authorize_params(owner))
+        url = start.headers["location"]
+        state = parse_qs(urlsplit(url).query)["state"][0]
+        code = local_provider.authorize(url)
+        params = {"state": state, "code": code, "iss": ISSUER}
+        if case == "missing":
+            del params["iss"]
+        elif case == "different":
+            params["iss"] = "https://other.invalid/"
+        elif case == "duplicate_state":
+            params["state"] = [state, state]
+        elif case == "duplicate_code":
+            params["code"] = [code, code]
+        elif case == "mixed":
+            params["error"] = "access_denied"
+        result = await browser.get("/oauth/oidc/callback", params=params)
+        if case == "exact":
+            assert result.status_code == 200 and 'id="ticket"' in result.text
+        else:
+            assert result.status_code == 400
+            assert not local_provider.token_requests
+            assert result.headers["cache-control"] == "no-store"
+            assert "location" not in result.headers
