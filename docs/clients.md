@@ -1,484 +1,157 @@
-# Client setup
+# Connect an MCP client
 
-BeaconMCP exposes a single MCP endpoint (`https://<your-host>/mcp`) and three
-auth paths the dashboard helps you drive:
+Use **Streamable HTTP** and the complete server URL, such as
+`https://lab.example/mcp`. The dashboard's **API access** page at `/app/tokens`
+shows the endpoint, client settings and credential lifetime. Replace the
+example host with a private test instance reachable from the client.
 
-- **OAuth 2.1 (pre-registered client)** — Assistant, Codex, Le Chat, Gemini
-  CLI, Antigravity, OpenCode, Cursor, VS Code. Provision a
-  `client_id` / `client_secret` pair via `beaconmcp auth create` and
-  paste them into the client's config. Standard OAuth 2.1 authorization
-  code + PKCE from there.
-- **OAuth + Dynamic Client Registration** — ChatGPT Web / Mobile. Reserved
-  for clients whose UI won't let you paste credentials. Requires
-  `server.allow_dynamic_registration: true` in `beaconmcp.yaml` and a
-  single-use bootstrap slug minted from `/app/connectors`.
-- **Static bearer token** — Mistral Vibe, any HTTP-only MCP client that
-  can't do OAuth. Fallback only.
+Start with an [observer account](security.md#assign-roles-before-connecting-a-client).
+Check the advertised tools before granting additional access. Support for
+OAuth, confirmation forms and interactive panels varies independently.
 
-> **Running with SSO (`server.auth_mode: sso` or `both` with an identity
-> rule)?** Skip the client id / secret steps below. Add
-> `https://<your-host>/mcp` to the client, leave the OAuth client id and
-> secret empty, and sign in with your identity provider when the browser
-> opens. The client registers itself (needs
-> `server.allow_dynamic_registration: true`). See
-> [configuration.md](configuration.md#sso-openid-connect).
+## Choose a sign-in method
 
-> **Security note — always type the TOTP by hand from your phone.**
-> The TOTP seed belongs in an authenticator app on a device you physically
-> control. Do **not** generate codes programmatically with `oathtool` /
-> `pyotp` / a shell alias, and do **not** store the raw seed in a `.env` or
-> a secrets manager. Every flow below is designed so you read a 6-digit
-> code off your phone. Unattended-service automation is covered separately
-> in [totp-automation.md](totp-automation.md).
+| What the client can do | What to provide |
+| --- | --- |
+| Store a bearer securely and send it on each request | A dedicated named API token and `/mcp`. |
+| Use a pre-registered OAuth client | Its client ID, secret and `/mcp`. The application must support `client_secret_post` and S256 PKCE. |
+| Register an OAuth client automatically | A private connection URL from `/app/connectors`, or `/mcp` for open registration with SSO. |
+| Obtain a short-lived credential for a script | See [credentials for unattended jobs](totp-automation.md). |
 
-> **Redirect + CORS allowlist — both use `server.allowed_origins`.**
-> Every HTTPS `redirect_uri` reaching `/oauth/authorize` or
-> `/oauth/register/c/<slug>` must match an origin in
-> `server.allowed_origins` in `beaconmcp.yaml`. The same list is also the
-> CORS allowlist for browser preflight to `/mcp`. If a web client fails with
-> `invalid_redirect_uri` or CORS errors, add its origin here:
->
-> ```yaml
-> server:
->   allowed_origins:
->     - https://claude.ai
->     - https://chatgpt.com
->     - https://chat.mistral.ai
->     - https://www.perplexity.ai
->     - https://gemini.google.com
-> ```
->
-> Non-origin OAuth redirect forms remain built-in for desktop/CLI clients and
-> do not need an entry: `vscode://`, `vscode-insiders://`, `cursor://`, and
-> loopback callbacks (`http://localhost:*`, `http://127.0.0.1:*`, `http://[::1]:*`).
+### Named token
 
-The dashboard's [`/app/tokens`](../src/beaconmcp/dashboard/templates/tokens.html)
-page presents the same information with copy-pasteable snippets per platform
-— this document is the offline reference.
+Create one token per installation at `/app/tokens`. Save the value when shown.
+Send one `Authorization: Bearer <token>` header with every MCP request.
+Keep the token out of configuration committed to source control.
 
----
+For [Codex](https://developers.openai.com/codex/mcp/), merge this into a private
+`~/.codex/config.toml` and supply the token alone through `BEACONMCP_TOKEN` in
+the environment of the process making the connection.
 
-## Assistant (web, mobile, desktop)
+```toml
+[mcp_servers.beacon]
+url = "https://lab.example/mcp"
+bearer_token_env_var = "BEACONMCP_TOKEN"
+```
 
-Assistant drives the full OAuth 2.1 flow against BeaconMCP, so nothing long-lived is stored on its
-side — you type the TOTP into the authorization page whenever a new token is issued.
-
-1. **Settings → Integrations → Add custom connector.**
-2. Fill in:
-   - **Name:** BeaconMCP
-   - **Remote MCP server URL:** `https://<your-host>/mcp`
-   - **OAuth Client ID** and **OAuth Client Secret** from `beaconmcp auth create`.
-3. **Add.**
-
-On first use, and after each 24-hour token expiry, Assistant redirects to the BeaconMCP
-authorization page. Read the current 6-digit code from your authenticator app and type it in.
-Assistant never holds the TOTP seed, so a leaked session cannot mint a new token without a fresh
-code from your phone.
-
-For the web app, add its origin to `server.allowed_origins` (see the allowlist note above);
-the desktop app uses a loopback callback and needs no entry.
-
-## ChatGPT (OAuth 2.1)
-
-ChatGPT's Developer Mode connector only accepts **OAuth with Dynamic Client
-Registration (RFC 7591)** — it will not take a pre-provisioned
-`client_id` / `client_secret` nor a static bearer header. BeaconMCP supports
-this by minting a one-off bootstrap URL from the dashboard: the URL lets
-ChatGPT register a derived OAuth client tied to your account. 2FA is
-preserved — at authorization time, you still type your own TOTP from your
-phone; the derived client has no TOTP seed of its own.
-
-**One-time setup:**
-
-1. Enable the feature in `beaconmcp.yaml`:
-   ```yaml
-   server:
-     allow_dynamic_registration: true
-   ```
-   Then restart `beaconmcp serve`.
-
-**To add ChatGPT (from your phone, no laptop needed):**
-
-1. In your mobile browser, open `https://<your-host>/app/connectors`, sign in with your TOTP from your authenticator app.
-2. Enter a label (e.g. `ChatGPT iPhone`), type your current TOTP, submit. You get a one-off URL of the shape `https://<your-host>/mcp/c/<slug>`. The URL is **single-use** and expires in 15 min.
-3. In the ChatGPT app: **Settings → Connectors → Add custom**.
-   - **Name:** BeaconMCP
-   - **URL:** paste the `/mcp/c/<slug>` URL.
-   - **Authentication:** OAuth.
-4. ChatGPT fetches the OAuth metadata, POSTs to the slug-gated `/oauth/register/c/<slug>` — BeaconMCP consumes the slug atomically and mints a derived client scoped to your account.
-5. ChatGPT then redirects you to BeaconMCP's authorization page. Type your TOTP from your phone. Access token lifetime: 24 h.
-6. From now on, ChatGPT renews its access token with the refresh token it received, without prompting you, for the rest of the day: a sign-in never outlives 24 h, so you type your TOTP again once a day (or earlier if the client is revoked, or if the refresh token goes unused for `server.refresh_token_ttl`).
-
-**Revocation:** `https://<your-host>/app/connectors` lists every active derived client. Revoke one and ChatGPT loses access immediately. Revoking your human account cascades to every derived client automatically.
-
-**Why not a static bearer?** ChatGPT's connector UI has no "Authorization header" field — only "No authentication" or "OAuth" — and the OAuth path strictly requires DCR. The slug-gated bootstrap is the narrow, audit-friendly way to let it in while keeping your TOTP on your phone.
-
----
-
-## Perplexity (not supported)
-
-> ⚠ Perplexity is deprecating MCP. In March 2026, Perplexity's CTO
-> announced that the company is moving to direct REST APIs and a
-> "Code Mode" execution model, citing OAuth / DCR friction and
-> context-window waste from MCP tool schemas. No setup instructions
-> here — there is no working integration to document.
-
-## ChatGPT Codex (OAuth 2.1, terminal/IDE)
-
-Codex is OpenAI's terminal/IDE MCP client. Unlike the web connector it
-lets you pre-register credentials in `config.toml`, so no slug needed.
-Codex catches the OAuth redirect on an ephemeral local port.
-
-1. On the server: `beaconmcp auth create --name "Codex"`.
-2. Add BeaconMCP to Codex's `config.toml`:
-   ```toml
-   [mcp_servers.beaconmcp]
-   url = "https://<your-host>/mcp"
-   client_id = "beaconmcp_..."
-   client_secret = "sk_..."
-   ```
-3. Run `codex mcp login beaconmcp`. Codex binds a loopback listener and
-   opens your browser on BeaconMCP's authorization page — type your TOTP.
-
-**Remote dev environments** (Codespaces, SSH container): set
-`mcp_oauth_callback_url` in `config.toml` to your ingress URL so the
-redirect hits the right host instead of localhost. A matching port can
-be pinned via `mcp_oauth_callback_port`.
-
----
-
-## OpenCode (OAuth 2.1)
-
-OpenCode accepts a pre-registered `client_id` / `client_secret` in
-`opencode.json`, and also supports DCR as a fallback. Tokens live in
-`~/.local/share/opencode/mcp-auth.json` and refresh automatically.
-
-**Recommended — OAuth 2.1 (pre-registered):**
-
-1. `beaconmcp auth create --name "OpenCode"`.
-2. Add to `opencode.json` (or `~/.config/opencode/opencode.json`):
-   ```json
-   {
-     "mcp": {
-       "beaconmcp": {
-         "type": "remote",
-         "url": "https://<your-host>/mcp",
-         "enabled": true,
-         "oauth": {
-           "clientId": "beaconmcp_...",
-           "clientSecret": "sk_..."
-         }
-       }
-     }
-   }
-   ```
-3. Run `opencode mcp auth beaconmcp`. Type your TOTP in the browser.
-
-**Alternative — DCR** (requires `allow_dynamic_registration: true`):
+For [OpenCode v2](https://opencode.ai/docs/mcp-servers/), the equivalent
+`opencode.jsonc` entry uses `mcp.servers` and disables automatic OAuth for this
+connection.
 
 ```json
 {
   "mcp": {
-    "beaconmcp": {
-      "type": "remote",
-      "url": "https://<your-host>/mcp/c/<slug>",
-      "enabled": true,
-      "oauth": true
-    }
-  }
-}
-```
-
-**Alternative — Bearer:**
-
-```json
-{
-  "mcp": {
-    "beaconmcp": {
-      "type": "remote",
-      "url": "https://<your-host>/mcp",
-      "enabled": true,
-      "oauth": false,
-      "headers": { "Authorization": "Bearer <token>" }
-    }
-  }
-}
-```
-
----
-
-## Gemini
-
-### Gemini CLI (OAuth 2.1, recommended)
-
-Gemini CLI accepts a pre-registered `client_id` / `client_secret` in
-`settings.json`, so no DCR slug is needed. `/mcp auth beaconmcp` then
-opens the browser flow with your TOTP prompt on BeaconMCP's page.
-
-1. `beaconmcp auth create --name "Gemini CLI"`.
-2. Add to `~/.gemini/settings.json`:
-   ```json
-   {
-     "mcpServers": {
-       "beaconmcp": {
-         "httpUrl": "https://<your-host>/mcp",
-         "oauth": {
-           "clientId": "beaconmcp_...",
-           "clientSecret": "sk_..."
-         }
-       }
-     }
-   }
-   ```
-3. In the CLI: `/mcp auth beaconmcp`. Type your TOTP in the browser.
-
-Bearer header is also supported as a fallback:
-
-```bash
-gemini mcp add beaconmcp \
-  --url https://<your-host>/mcp \
-  --header "Authorization: Bearer <token>"
-```
-
-### Gemini Web / Mobile / macOS native app (not supported yet)
-
-Gemini's consumer web UI (gemini.google.com), the iOS / Android apps, and
-the new macOS native app do **not** expose a custom-MCP connector today.
-The only Gemini surfaces that can reach BeaconMCP are **Gemini CLI** and
-**Antigravity**.
-
-### Gemini API (google-genai SDK)
-
-For programmatic Gemini API usage, BeaconMCP is passed as a remote MCP
-tool. Obtain the bearer interactively from the dashboard rather than
-letting the process derive TOTP codes on its own.
-
-```python
-import os
-from google import genai
-
-token = os.environ["BEACONMCP_TOKEN"]
-
-client = genai.Client()
-response = client.models.generate_content(
-    model="gemini-2.0-flash",
-    contents="List the VMs on pve1",
-    config={
-        "tools": [
-            {
-                "mcp_servers": [
-                    {
-                        "url": "https://<your-host>/mcp",
-                        "headers": {"Authorization": f"Bearer {token}"},
-                    }
-                ]
-            }
-        ]
-    },
-)
-```
-
-Long-running services should rotate tokens on a schedule (an operator
-typing the TOTP) rather than embedding the seed.
-
-### Google Antigravity
-
-Antigravity's visual connection manager handles both OAuth 2.1 and
-Bearer. OAuth keeps the TOTP prompt on BeaconMCP's side; Bearer is a
-quick fallback.
-
-**Recommended — OAuth 2.1 (pre-registered):**
-
-1. `beaconmcp auth create --name "Antigravity"`.
-2. In Antigravity: *Customizations → Connections → Add MCP server*. Paste
-   the URL (`https://<your-host>/mcp`) and the OAuth client credentials.
-3. Authorize in the browser popup — your TOTP prompt shows up on
-   BeaconMCP's page.
-
-**Alternative — Bearer:**
-
-Antigravity also reads MCP servers from
-`~/.gemini/antigravity/mcp_config.json` (macOS / Linux) or
-`%USERPROFILE%\.gemini\antigravity\mcp_config.json` (Windows). Top-level
-key is `mcpServers` and the HTTP URL field is **`serverUrl`** (not
-`url`):
-
-```json
-{
-  "mcpServers": {
-    "beaconmcp": {
-      "serverUrl": "https://<your-host>/mcp",
-      "headers": {
-        "Authorization": "Bearer <token>"
+    "servers": {
+      "beacon": {
+        "type": "remote",
+        "url": "https://lab.example/mcp",
+        "headers": {"Authorization": "Bearer {env:BEACONMCP_TOKEN}"},
+        "oauth": false
       }
     }
   }
 }
 ```
 
-If the native HTTP transport misbehaves, fall back to `mcp-remote`:
+Restart the client so it picks up its environment. A named token follows the
+owner's current role. Revoke it from `/app/tokens` when retiring the client.
 
-```json
-{
-  "mcpServers": {
-    "beaconmcp": {
-      "command": "npx",
-      "args": [
-        "-y", "mcp-remote",
-        "https://<your-host>/mcp",
-        "--header", "Authorization: Bearer <token>"
-      ]
-    }
-  }
-}
+### Registered OAuth client
+
+An administrator can provision a dedicated built-in account on an isolated
+instance. Check the [registry path](client-registry-compatibility.md) first.
+Use a private terminal because creation prints the secret, QR code and seed.
+
+```sh
+beaconmcp auth create --name "Lab client" --config ./lab.yaml
 ```
 
----
+Enroll the authenticator. Give the application only its client ID and secret.
+Start the browser sign-in from the client. Verify the BeaconMCP host, client,
+role and full callback address. Enter a fresh code or use an enrolled passkey
+on BeaconMCP, then approve only the connection you started. An eligible SSO
+account can use its provider instead. See [sign-in modes](security.md#sso-openid-connect).
 
-## Mistral
+### Dynamic client registration
 
-### Le Chat (OAuth 2.1)
+Dynamic registration (DCR) is off by default. It requires the dashboard.
+Before enabling it, decide which HTTPS callback origins to trust. For a test
+client at `client.example`, merge these settings into the existing configuration.
 
-Le Chat speaks OAuth 2.1 natively. Same flow as Assistant — point it at
-the bare `/mcp` URL and it handles the rest.
-
-1. In Le Chat: *Intelligence → Connecteurs → Ajouter un connecteur → Connecteur MCP personnalisé*.
-2. Fill in:
-   - **Name:** BeaconMCP
-   - **Description:** (optional)
-   - **MCP Server URL:** `https://<your-host>/mcp`
-3. Validate. Le Chat discovers the OAuth metadata and redirects you to
-   BeaconMCP's authorization page — type your TOTP from your phone.
-   Access token lifetime: 24 h; Le Chat renews it with its refresh
-   token on its own until the sign-in is 24 h old, then asks for your
-   TOTP again (once a day).
-
-Custom connectors are on Le Chat Pro / Enterprise; the free tier may
-hide the panel.
-
-**CORS:** add `https://chat.mistral.ai` to `server.allowed_origins`
-(see the allowlist note at the top of this file).
-
-### Mistral Vibe
-
-> ⚠ Unverified — Vibe's bearer support hasn't been tested against a
-> live BeaconMCP instance. If it doesn't work out of the box, check the
-> latest Vibe docs (the schema has been iterating fast) and report back.
-
-Vibe reads its config from `./.vibe/config.toml` (per-project) or
-`~/.vibe/config.toml` (global). **TOML format**, not JSON:
-
-```toml
-[[mcp_servers]]
-name = "beaconmcp"
-transport = "http"
-url = "https://<your-host>/mcp"
-headers = { "Authorization" = "Bearer <token>" }
+```yaml
+server:
+  allow_dynamic_registration: true
+  allowed_origins:
+    - https://client.example
+features:
+  dashboard:
+    enabled: true
 ```
 
-`transport` accepts `"http"`, `"streamable-http"`, or `"stdio"`. Each
-server is its own `[[mcp_servers]]` array entry.
+- **Private registration**. At `/app/connectors`, label a connection and
+  verify your identity. Copy the full `/mcp/c/<slug>` URL into the client
+  and select OAuth with automatic registration. It can register one client
+  within 15 minutes. Cancel unused links on the same page. Once registered,
+  the URL remains an alias for `/mcp` and still requires a bearer. Revoke the
+  registered connector separately.
+- **Open registration**. Enabling DCR with an SSO identity rule also advertises
+  `/oauth/register` on the main issuer. Anyone who can reach it can submit a
+  registration. An allowed SSO user must approve it within 24 hours to claim it.
+  That account owns the connector. Use one registration per owner.
 
----
+Keep registration links private. A registered connector can request
+authorization, but it has no independent TOTP seed. If the owner changes or
+the client loses its credentials, see [reconnection](client-registry-compatibility.md).
 
-## VS Code (OAuth 2.1)
+## Check the client settings
 
-VS Code routes MCP authentication through its native Authentication
-Provider system — the same flow used for GitHub / Microsoft Entra
-logins. It reads `WWW-Authenticate`, shows a toast to Allow, catches
-the redirect on the `vscode://` (or `vscode-insiders://`) OS URI scheme,
-and stores the resulting token in your OS keychain.
+These are configuration references. The project's tests use the Python MCP
+SDK and HTTP fixtures. They do not certify individual products, subscription
+tiers or client versions.
 
-**Recommended — OAuth 2.1 (pre-registered):**
+| Client | Check before connecting |
+| --- | --- |
+| [ChatGPT](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt) | Review the [OAuth settings](https://developers.openai.com/apps-sdk/build/auth/) and callback shown for that connection. Select DCR when available. A callback on `https://chatgpt.com` requires that explicit origin. |
+| [Claude remote connectors](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) | Select automatic registration or your own OAuth client. The hosted connector must reach the HTTPS endpoint, even from the desktop app. |
+| [Gemini Apps](https://support.google.com/gemini/answer/17209137) and [Antigravity](https://antigravity.google/docs/mcp/) | Check whether the installed surface offers DCR or accepts a registered client. |
+| [Mistral Vibe Work](https://docs.mistral.ai/vibe/work/web/connectors/mcp-connectors) | Check the detected authentication method and permissions for each tool. |
+| [Claude Code](https://code.claude.com/docs/en/mcp), [Gemini CLI](https://geminicli.com/docs/tools/mcp-server/) and [Vibe Code](https://docs.mistral.ai/vibe/code/cli/configuration-reference) | See the dashboard's bearer examples. Gemini CLI calls the HTTP field `httpUrl`. Vibe uses `streamable-http`. |
+| [VS Code](https://code.visualstudio.com/docs/agents/reference/mcp-configuration) and [Cursor](https://cursor.com/docs/context/mcp) | Match the editor's HTTP configuration format. The VS Code example uses input prompts in editor `mcp.json`. The portable Copilot format uses a different schema. |
 
-1. `beaconmcp auth create --name "VS Code"`.
-2. Add to `.vscode/mcp.json` (or `settings.json → "mcp.servers"`):
-   ```json
-   {
-     "inputs": [
-       { "type": "promptString", "id": "beaconmcp-client-id", "description": "client_id" },
-       { "type": "promptString", "id": "beaconmcp-client-secret", "description": "client_secret", "password": true }
-     ],
-     "servers": {
-       "beaconmcp": {
-         "type": "http",
-         "url": "https://<your-host>/mcp",
-         "clientId": "${input:beaconmcp-client-id}",
-         "clientSecret": "${input:beaconmcp-client-secret}"
-       }
-     }
-   }
-   ```
-3. VS Code prompts you on first use — TOTP on BeaconMCP's page, OS
-   keychain stores the bearer afterward.
+## Verify the connection
 
-**Alternative — Bearer:**
+1. Request `tools/list` through the client. An observer should see
+   `security_end_session` and, on a configured Proxmox instance, `cluster_overview`.
+   Shell access and bulk actions should be absent.
+2. Check for an initial OAuth `401` with `WWW-Authenticate` pointing to resource
+   metadata. A persistent `401` after sign-in calls for checking token expiry,
+   duplicate headers and [proxy forwarding](cloudflare.md).
+3. For `invalid_redirect_uri`, compare the actual callback to the
+   [registered URI](client-registry-compatibility.md#match-the-callback).
+   `server.allowed_origins` checks MCP Origin headers and HTTPS callback
+   origins. Its fallback list is `https://claude.ai`, `https://chat.openai.com`
+   and `https://gemini.google.com`. A nonempty YAML list replaces that fallback.
+   Include each approved origin with an explicit port if needed. This setting
+   alone does not provide browser CORS preflight support.
+4. If a permitted call cannot open a [confirmation form](confirmation-profiles.md),
+   switch to a client with form support. A client that can display tools may
+   still lack this capability.
 
-```json
-{
-  "servers": {
-    "beaconmcp": {
-      "type": "http",
-      "url": "https://<your-host>/mcp",
-      "headers": { "Authorization": "Bearer <token>" }
-    }
-  }
-}
-```
+## Protocol notes for developers
 
-Verify with *Command Palette → MCP: List Servers*.
+Let the SDK handle version negotiation. Session-based
+[2025-06-18](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports)
+and [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports)
+clients initialize first and return the issued session ID. With
+[2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http),
+requests carry version and capability metadata, with no protocol session.
+Accept both JSON and server-sent events on `/mcp`. There is no separate `/sse` URL.
 
----
-
-## Cursor (OAuth 2.1)
-
-Cursor is a first-class OAuth 2.1 client since v1.0. It surfaces a
-blue *Connect* button in *Settings → Tools & MCP* and catches the
-redirect via the `cursor://` OS scheme (or a loopback fallback).
-
-**Recommended — OAuth 2.1 (pre-registered):**
-
-1. `beaconmcp auth create --name "Cursor"`.
-2. Add to `~/.cursor/mcp.json` (global) or `.cursor/mcp.json` (per
-   project):
-   ```json
-   {
-     "mcpServers": {
-       "beaconmcp": {
-         "url": "https://<your-host>/mcp",
-         "clientId": "${env:BEACONMCP_CLIENT_ID}",
-         "clientSecret": "${env:BEACONMCP_CLIENT_SECRET}"
-       }
-     }
-   }
-   ```
-3. Export the credentials in your shell. Reload Cursor; click *Connect*
-   when "Needs authentication" appears.
-
-**Alternative — Bearer:**
-
-```json
-{
-  "mcpServers": {
-    "beaconmcp": {
-      "url": "https://<your-host>/mcp",
-      "headers": { "Authorization": "Bearer ${env:BEACONMCP_TOKEN}" }
-    }
-  }
-}
-```
-
-Cursor expands `${env:VAR}` natively so the bearer can live in your
-shell environment rather than in the repo.
-
----
-
-## Other MCP-over-HTTP clients
-
-Any client that can send a bearer on `https://<your-host>/mcp` works the
-same way: create a token from `/app/tokens` after typing your TOTP,
-configure the client to send `Authorization: Bearer <token>`, revoke from
-the same page when you are done. If the client natively speaks OAuth 2.1
-(like Assistant) or OAuth + DCR (like ChatGPT / OpenCode), prefer those flows
-— they keep the TOTP prompt at the authorization page instead of relying
-on a stored bearer.
+Follow [MCP authorization discovery](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization)
+and the advertised registration endpoint. BeaconMCP supports pre-registration
+and [DCR](https://www.rfc-editor.org/rfc/rfc7591.html). It does not resolve
+Client ID Metadata Documents. For browser sign-in use `response_type=code`,
+[S256 PKCE](https://www.rfc-editor.org/rfc/rfc7636.html), and a unique `state`.
+Post client credentials in the token request body. If sending `resource`, use
+the exact `/mcp` URL or that connector's own full registration URL. See
+[token lifetimes and rotation](security.md#tokens).
