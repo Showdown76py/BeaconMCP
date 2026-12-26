@@ -182,8 +182,9 @@ def _publish_staged(part: Path, dest: Path, overwrite: bool) -> None:
     if overwrite:
         part.replace(dest)
     else:
+        owned = part.lstat()
         transfers.publish_noclobber(part, dest)
-        part.unlink(missing_ok=True)
+        transfers.unlink_owned(part, owned)
 
 
 def _staging_dir(client: ProxmoxClient) -> Path:
@@ -242,7 +243,7 @@ def _staging_path(client: ProxmoxClient, name: str) -> Path:
     """
     if not isinstance(name, str) or not name or name in (".", ".."):
         raise ValueError("staging filename must be a non-empty basename")
-    if name in (transfers.DOWNLOAD_SUBDIR, transfers.CLIENT_SUBDIR) or transfers.internal_name(name):
+    if transfers.internal_name(name):
         raise ValueError("staging filename is reserved")
     if "/" in name or "\\" in name or "\x00" in name or name.startswith(".."):
         raise ValueError(
@@ -1336,10 +1337,9 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 )
                 if pulled.get("status") != "success":
                     return pulled
-                filename = transfers.safe_filename(source)
                 try:
                     link = store.issue(
-                        node=node, vmid=vmid, source=source, filename=filename,
+                        node=node, vmid=vmid, source=source, filename=source,
                         staged_path=staged, size=int(pulled["bytes"]),
                         sha256=pulled.get("sha256"), max_total_bytes=max_total,
                         link_id=new_id, ttl=expires_in, expected=published[staged],
@@ -1367,7 +1367,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             "vmid": vmid,
             "vm_type": pulled["vm_type"],
             "source": source,
-            "filename": filename,
+            "filename": link.filename,
             "size": link.size,
             "sha256": link.sha256,
             "checksum_verified": pulled.get("checksum_verified", False),

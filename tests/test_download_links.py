@@ -442,6 +442,20 @@ def test_safe_filename_drops_directories() -> None:
     assert transfers.safe_filename("C:\\x\\shot.png") == "shot.png"
 
 
+@pytest.mark.parametrize(("raw", "name"), [
+    ("A\ud800\x85B.txt", "AB.txt"),
+    ("a:b?.bin", "a_b_.bin"),
+    ("PRN", "_PRN"),
+    ("cOn.txt", "_cOn.txt"),
+    ("Lpt1.zip", "_Lpt1.zip"),
+    ("conduit.txt", "conduit.txt"),
+])
+def test_attachment_name_is_portable_and_header_safe(raw, name):
+    cleaned = transfers.safe_filename(raw)
+    assert cleaned == name
+    assert transfers.content_disposition(cleaned) == f'attachment; filename="{name}"'
+
+
 # --- proxmox_download_link + HTTP route ---------------------------------------
 
 
@@ -756,6 +770,16 @@ def _age(path: Path, seconds: float) -> None:
     os.utime(path, (t, t))
 
 
+def test_sweep_requires_the_exact_orphan_name(tmp_path):
+    directory = tmp_path / transfers.DOWNLOAD_SUBDIR
+    directory.mkdir()
+    unrelated = directory / "dlink-0123456789ab\n"
+    unrelated.write_bytes(PAYLOAD)
+    _age(unrelated, transfers.ORPHAN_AGE + 60)
+    assert transfers.sweep_orphan_downloads(tmp_path) == 0
+    assert unrelated.read_bytes() == PAYLOAD
+
+
 def test_startup_sweep_removes_only_old_orphans_and_spares_live_files(tmp_path: Path) -> None:
     # check-startup imports the server module (and so runs this sweep) next to
     # a live server: a recent file may belong to a pending link and must live.
@@ -800,6 +824,31 @@ async def test_staged_files_live_out_of_reach_of_the_transit_tools(env) -> None:
     )
     assert clobber["status"] == "error"
     assert (await env.http.get(res["url"])).content == PAYLOAD
+
+
+@pytest.mark.parametrize("name", [
+    ".DLINKS", ".CLIENTS", "Upload-0123456789AB", "fETCH-0123456789AB.PART",
+    ".STAGE-" + "0" * 32 + ".PART",
+])
+async def test_staging_reserves_case_variants_on_all_volumes(env, name):
+    result = await env.tools["proxmox_download_file"](NODE, VM, SRC, name, overwrite=True)
+    assert result["status"] == "error" and "reserved" in result["error"]
+    assert not env.staging.exists() or not list(env.staging.iterdir())
+
+
+async def test_cleanup_after_rename_preserves_a_recreated_partial_path(env, monkeypatch):
+    replacements = []
+
+    def publish(part, dest):
+        part.rename(dest)
+        part.write_bytes(b"other writer")
+        replacements.append(part)
+
+    monkeypatch.setattr(transfers, "publish_noclobber", publish)
+    result = await env.tools["proxmox_download_file"](NODE, VM, SRC, "final")
+    assert result["status"] == "success"
+    assert (env.staging / "final").read_bytes() == PAYLOAD
+    assert replacements[0].read_bytes() == b"other writer"
 
 
 # --- which paths skip the bearer ------------------------------------------------

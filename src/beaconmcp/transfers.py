@@ -245,7 +245,9 @@ _INTERNAL_NAME = re.compile(r"(?:upload|fetch)-[0-9a-f]{12}(?:\.part)?|\.stage-[
 
 
 def internal_name(name: str) -> bool:
-    return _INTERNAL_NAME.fullmatch(name) is not None
+    # a shared volume may ignore case or trailing dots and spaces
+    folded = name.rstrip(" .").casefold()
+    return folded in (DOWNLOAD_SUBDIR, CLIENT_SUBDIR) or _INTERNAL_NAME.fullmatch(folded) is not None
 
 
 def same_staged_file(current: os.stat_result, original: os.stat_result) -> bool:
@@ -582,7 +584,7 @@ def sweep_orphan_downloads(transfers_dir: Path, now: float | None = None) -> int
         except OSError:
             continue
         for entry in entries:
-            if not _STAGED_RE.match(entry.name):
+            if not _STAGED_RE.fullmatch(entry.name):
                 continue
             try:
                 if not entry.is_symlink() and entry.is_file() and now - entry.stat().st_mtime > ORPHAN_AGE:
@@ -593,7 +595,8 @@ def sweep_orphan_downloads(transfers_dir: Path, now: float | None = None) -> int
     return removed
 
 
-_HIDDEN_CATEGORIES = frozenset({"Cf", "Zl", "Zp"})
+_HIDDEN_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+_WINDOWS_DEVICE = re.compile(r"con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³]")
 
 
 def safe_filename(raw: Any) -> str:
@@ -604,15 +607,14 @@ def safe_filename(raw: Any) -> str:
     """
     name = re.split(r"[\\/]", str(raw))[-1]
     name = "".join(
-        "_" if c in '"\\' else c
+        "_" if c in '<>:"\\|?*' else c
         for c in name
-        if ord(c) >= 32 and ord(c) != 127
-        # Format characters (bidi overrides like U+202E, zero-width) and line
-        # or paragraph separators can make `invoice\u202egnp.exe` read as a .png.
-        and unicodedata.category(c) not in _HIDDEN_CATEGORIES
+        if unicodedata.category(c) not in _HIDDEN_CATEGORIES
     )
-    name = name.strip().strip(".").strip()[:_MAX_FILENAME]
-    return name or "download"
+    name = name.strip().strip(".").strip()
+    if _WINDOWS_DEVICE.fullmatch(name.partition(".")[0].rstrip().casefold()):
+        name = "_" + name
+    return name[:_MAX_FILENAME].rstrip(" .") or "download"
 
 
 def content_disposition(filename: str) -> str:
@@ -761,7 +763,7 @@ class DownloadLinkStore:
                 node=node,
                 vmid=vmid,
                 source=source,
-                filename=filename,
+                filename=safe_filename(filename),
                 staged_path=staged_path,
                 _file_info=info,
                 size=size,
