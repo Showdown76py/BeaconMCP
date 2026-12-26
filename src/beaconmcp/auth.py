@@ -43,7 +43,7 @@ import pyotp
 
 from .access import ROLES, Consent
 from .sqlite_state import prepare_database
-from .utils import load_json_object
+from .utils import load_json_object, valid_timestamp
 
 try:
     import fcntl
@@ -1191,6 +1191,8 @@ class TokenStore:
         ):
             if client in self._unpruned_clients:
                 continue
+            if not valid_timestamp(created) or not (valid_timestamp(expires) or expires == math.inf):
+                raise sqlite3.DatabaseError("invalid named token lifetime")
             tokens[key] = AccessToken(key, client, expires, name=name, prefix=prefix, created_at=created)
         for key, client, family, expires, created, owner, role in db.execute(
             "SELECT token_hash, client_id, family_id, expires_at, created_at, owner_id, consent_role "
@@ -1198,6 +1200,8 @@ class TokenStore:
         ):
             if client in self._unpruned_clients:
                 continue
+            if not valid_timestamp(created) or not valid_timestamp(expires):
+                raise sqlite3.DatabaseError("invalid OAuth token lifetime")
             oauth[key] = AccessToken(
                 key, client, expires, created_at=created, family_id=family,
                 consent=self._saved_consent(client, owner, role),
@@ -1208,6 +1212,11 @@ class TokenStore:
         ):
             if client in self._unpruned_clients:
                 continue
+            if (
+                not all(valid_timestamp(value) for value in (created, expires, end))
+                or expires > end or type(used) is not int or used not in (0, 1)
+            ):
+                raise sqlite3.DatabaseError("invalid refresh token state")
             item = RefreshToken(
                 key, client, family, expires, created, end,
                 consent=self._saved_consent(client, owner, role), used=bool(used),
@@ -1523,10 +1532,17 @@ class TokenStore:
     def prune_unknown_clients(self, known_client_ids: set[str]) -> int:
         """Drop tokens held by clients that no longer exist."""
         with self._lock:
+            if self._db is not None:
+                try:
+                    self._reload_tokens(self._db)
+                except sqlite3.Error:
+                    # still retire cached credentials while storage is unavailable
+                    self._data_version = None
+                    _logger.error("token refresh unavailable during registry cleanup")
             owners = {at.client_id for at in self._oauth_tokens.values()}
             owners |= {at.client_id for at in self._tokens.values()}
             owners |= {rt.client_id for rt in self._refresh_tokens.values()}
-            stale = owners - known_client_ids
+            stale = (owners - known_client_ids) | self._unpruned_clients
             for cid in stale:
                 self.revoke_client(cid)
             return len(stale)

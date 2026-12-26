@@ -14,6 +14,7 @@ from typing import Optional
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
+from ..utils import valid_timestamp
 from .db import Database
 
 
@@ -162,7 +163,7 @@ class SessionStore:
             """,
             (session_id,),
         ).fetchone()
-        if row is None:
+        if row is None or not valid_timestamp(row["expires_at"]):
             return None
         if not include_expired and row["expires_at"] <= time.time():
             self.delete(session_id)
@@ -170,6 +171,11 @@ class SessionStore:
         return self._session(row)
 
     def _session(self, row: sqlite3.Row) -> Session | None:
+        if not all(valid_timestamp(row[key]) for key in ("created_at", "last_seen_at", "expires_at")):
+            return None
+        for key in ("auth_time", "mcp_bearer_expires_at"):
+            if row[key] is not None and not valid_timestamp(row[key]):
+                return None
         bearer = self._decrypt(row, "mcp_bearer")
         if bearer is None:
             return None
@@ -186,11 +192,13 @@ class SessionStore:
 
     def get_client_secret(self, session_id: str) -> str | None:
         row = self._db.conn().execute(
-            "SELECT session_id, client_id, client_secret_enc FROM sessions "
+            "SELECT session_id, client_id, client_secret_enc, expires_at FROM sessions "
             "WHERE session_id = ? AND expires_at > ?",
             (session_id, time.time()),
         ).fetchone()
-        return self._decrypt(row, "client_secret_enc") if row else None
+        if row is None or not valid_timestamp(row["expires_at"]):
+            return None
+        return self._decrypt(row, "client_secret_enc")
 
     def update_bearer(
         self, session_id: str, *, mcp_bearer: str, bearer_ttl_seconds: int,
@@ -198,10 +206,10 @@ class SessionStore:
     ) -> bool:
         conn = self._db.conn()
         row = conn.execute(
-            "SELECT session_id, client_id, mcp_bearer FROM sessions WHERE session_id = ?",
+            "SELECT session_id, client_id, mcp_bearer, expires_at FROM sessions WHERE session_id = ?",
             (session_id,),
         ).fetchone()
-        if row is None:
+        if row is None or not valid_timestamp(row["expires_at"]):
             return False
         previous = self._decrypt(row, "mcp_bearer")
         if previous is None or (expected_bearer is not _UNSET and previous != expected_bearer):
@@ -212,10 +220,10 @@ class SessionStore:
             """
             UPDATE sessions
                SET mcp_bearer = ?, mcp_bearer_expires_at = ?, last_seen_at = ?
-             WHERE session_id = ? AND expires_at > ? AND mcp_bearer = ? AND client_id = ?
+             WHERE session_id = ? AND expires_at > ? AND expires_at = ? AND mcp_bearer = ? AND client_id = ?
             """,
             (bearer, now + bearer_ttl_seconds, now, session_id, now,
-             row["mcp_bearer"], row["client_id"]),
+             row["expires_at"], row["mcp_bearer"], row["client_id"]),
         )
         return changed.rowcount == 1
 

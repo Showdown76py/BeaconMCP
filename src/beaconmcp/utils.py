@@ -16,10 +16,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import re
 import time
 from datetime import datetime, timezone
 from typing import Any
+
+
+def valid_timestamp(value: object) -> bool:
+    return type(value) is int or (type(value) is float and math.isfinite(value))
 
 
 def load_json_object(data: str | bytes | bytearray) -> dict[str, Any]:

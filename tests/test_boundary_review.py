@@ -1062,3 +1062,108 @@ async def test_bootstrap_discovery_does_not_cache_the_registration_capability(
             response = await browser.get(path)
             assert response.status_code == expected
             assert response.headers["cache-control"] == "no-store"
+
+
+def test_pruning_observes_tokens_created_by_a_peer(tmp_path):
+    from beaconmcp.auth import TokenStore
+
+    path = tmp_path / "tokens.db"
+    watching = TokenStore(path, require_persistence=True)
+    peer = TokenStore(path, require_persistence=True)
+    grant = peer.issue_oauth("gone", refresh=True)
+    named, _ = peer.issue("gone", name="workstation")
+    retained, _ = peer.issue("current", name="workstation")
+    assert watching.prune_unknown_clients({"current"}) == 1
+    assert peer.validate_for_request(grant.access_token) is None
+    assert peer.family_of(grant.refresh_token) is None
+    assert peer.validate_for_request(named) is None
+    assert peer.validate_for_request(retained) == "current"
+
+
+def test_repeated_pruning_retries_a_transient_storage_failure(tmp_path):
+    import sqlite3
+
+    from beaconmcp.auth import TokenStore
+
+    path = tmp_path / "tokens.db"
+    watching = TokenStore(path, require_persistence=True)
+    named, _ = watching.issue("gone", name="external")
+    watching._db.execute("PRAGMA busy_timeout=0")
+    with sqlite3.connect(path) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        assert watching.prune_unknown_clients(set()) == 1
+        assert watching.validate_for_request(named) is None
+    assert watching.prune_unknown_clients(set()) == 1
+    assert (
+        TokenStore(path, require_persistence=True).validate_for_request(named) is None
+    )
+    assert watching.prune_unknown_clients(set()) == 0
+
+
+@pytest.mark.parametrize(
+    "table, field, invalid",
+    [
+        ("named_tokens", "expires_at", "unknown"),
+        ("named_tokens", "created_at", "unknown"),
+        ("oauth_tokens", "expires_at", "unknown"),
+        ("oauth_tokens", "expires_at", float("inf")),
+        ("refresh_tokens", "family_expires_at", "unknown"),
+        ("refresh_tokens", "used", 2),
+    ],
+)
+def test_bad_token_records_cannot_activate_a_cached_session(
+    tmp_path, table, field, invalid
+):
+    import sqlite3
+
+    from beaconmcp.auth import TokenStore, TokenStoreUnavailable
+
+    path = tmp_path / "tokens.db"
+    store = TokenStore(path, require_persistence=True)
+    named, _ = store.issue("operator", name="named")
+    store.issue_oauth("operator", refresh=table == "refresh_tokens")
+    with sqlite3.connect(path) as db:
+        db.execute(f"UPDATE {table} SET {field} = ?", (invalid,))
+    with pytest.raises(TokenStoreUnavailable):
+        store.validate_for_request(named)
+    with pytest.raises(TokenStoreUnavailable):
+        TokenStore(path, require_persistence=True)
+
+
+@pytest.mark.parametrize(
+    "field,invalid",
+    [
+        ("expires_at", "unknown"),
+        ("expires_at", float("inf")),
+        ("last_seen_at", "unknown"),
+        ("mcp_bearer_expires_at", "unknown"),
+        ("auth_time", "unknown"),
+    ],
+)
+def test_unreadable_session_clocks_cannot_authenticate_or_renew(
+    tmp_path, field, invalid
+):
+    from beaconmcp.dashboard.db import Database
+    from beaconmcp.dashboard.session import SessionStore
+
+    db = Database(tmp_path / "dashboard.db")
+    store = SessionStore(db, key=b"x" * 32)
+    session = store.create(
+        client_id="operator",
+        client_secret="fixture",
+        mcp_bearer="sample",
+        bearer_ttl_seconds=60,
+        user_agent="fixture",
+    )
+    db.conn().execute(f"UPDATE sessions SET {field} = ?", (invalid,))
+    assert store.load(session.session_id, include_expired=True) is None
+    assert store.load(session.session_id) is None
+    assert store.list_for_client("operator") == []
+    if field == "expires_at":
+        assert store.get_client_secret(session.session_id) is None
+        assert not store.update_bearer(
+            session.session_id,
+            mcp_bearer="replacement",
+            bearer_ttl_seconds=60,
+        )
+    assert store.retire(session.session_id) == ("operator", "sample")
