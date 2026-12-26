@@ -715,7 +715,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     from .server import config, transport_security
     from . import updates
 
-    updates.configure(config.features.updates, health_url=_local_health_url(host, port))
+    updates.configure(config.features.updates, health_url=_local_health_url(host, port), capture_startup=serve)
     # The same list the SDK enforces for CORS, including its built-in default
     # when beaconmcp.yaml leaves server.allowed_origins empty: OAuth
     # redirects to claude.ai must keep working out of the box.

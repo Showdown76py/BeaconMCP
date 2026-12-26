@@ -95,12 +95,16 @@ class _Runtime:
     settings: UpdatesConfig = field(default_factory=UpdatesConfig)
     #: Where the post-restart watchdog polls the new process.
     health_url: str | None = None
+    startup_root: Path | None = None
+    startup_sha: str | None = None
 
 
 _runtime = _Runtime()
 
 
-def configure(settings: UpdatesConfig | None = None, *, health_url: str | None = None) -> None:
+def configure(
+    settings: UpdatesConfig | None = None, *, health_url: str | None = None, capture_startup: bool = False,
+) -> None:
     """Record the update settings and the server's own /health URL.
 
     Called once by ``beaconmcp serve``; the dashboard and the MCP tools then
@@ -108,7 +112,13 @@ def configure(settings: UpdatesConfig | None = None, *, health_url: str | None =
     """
     global _runtime
     with _check_lock:
-        _runtime = _Runtime(settings=replace(settings or UpdatesConfig()), health_url=health_url)
+        runtime = _Runtime(settings=replace(settings or UpdatesConfig()), health_url=health_url)
+        if capture_startup and runtime.settings.enabled:
+            root = detect_installation().root
+            if root is not None:
+                runtime.startup_root = root
+                runtime.startup_sha = _startup_source(root)
+        _runtime = runtime
         invalidate_cache()
 
 
@@ -269,6 +279,26 @@ def _git(root: Path, *args: str, timeout: int = _GIT_TIMEOUT) -> tuple[int, str,
         return 1, "", str(exc)
 
 
+def _startup_source(root: Path) -> str | None:
+    # capture once while starting, head may change before the process restarts
+    code, status, _ = _git(
+        root, "--no-optional-locks", "-c", "core.fsmonitor=false", "status",
+        "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=normal",
+        "--", "src/beaconmcp", "pyproject.toml", "constraints.txt", timeout=3,
+    )
+    lines = status.splitlines()
+    if code or any(not line.startswith("# ") for line in lines):
+        return None
+    sha = next((line[13:] for line in lines if line.startswith("# branch.oid ")), None)
+    return sha if valid_revision(sha) else None
+
+
+def _restart_needed(root: Path, head: str, runtime: _Runtime) -> str | None:
+    if runtime.startup_root == root and runtime.startup_sha != head:
+        return "Verify the local source and restart the service before another update."
+    return None
+
+
 def working_tree_dirty(root: Path) -> bool:
     """True when tracked files have uncommitted modifications."""
     code, out, _ = _git(root, "status", "--porcelain", "--untracked-files=no")
@@ -423,6 +453,8 @@ class UpdateInfo:
     install_kind: str = "unknown"
     branch: str | None = None
     current_ref: str | None = None
+    checkout_sha: str | None = None
+    startup_sha: str | None = None
     latest_ref: str | None = None
     latest_sha: str | None = None
     behind: int = 0
@@ -457,6 +489,8 @@ class UpdateInfo:
             "install_kind": self.install_kind,
             "branch": self.branch,
             "current_ref": self.current_ref,
+            "checkout_sha": self.checkout_sha,
+            "startup_sha": self.startup_sha,
             "latest_ref": self.latest_ref,
             "latest_sha": self.latest_sha,
             "behind": self.behind,
@@ -850,15 +884,20 @@ def _check_uncached(
         return info
     info.last_update = last_update_status(root)
 
-    code, head, _ = _git(root, "rev-parse", "--short", "HEAD")
-    if code != 0:
+    code, head, _ = _git(root, "rev-parse", "HEAD")
+    if code != 0 or not valid_revision(head):
         info.error = "could not read the local revision"
         return info
-    info.current_ref = head
+    info.current_ref = head[:7]
+    info.checkout_sha = head
+    if root == _runtime.startup_root:
+        info.startup_sha = _runtime.startup_sha
+    if reason := _restart_needed(root, head, _runtime):
+        info.blockers.append(reason)
     target, error = _resolve_target(root, settings.channel)
     if target is None:
         info.error = error
-        info.blockers = _self_update_blockers(install, root)
+        info.blockers.extend(_self_update_blockers(install, root))
         return info
     info.latest_ref = target.sha[:7]
     info.latest_sha = target.sha
@@ -870,7 +909,7 @@ def _check_uncached(
     counts = _ahead_behind(root, target.sha)
     if counts is None:
         info.error = f"could not compare this checkout with {target.name} (git rev-list failed)"
-        info.blockers = _self_update_blockers(install, root)
+        info.blockers.extend(_self_update_blockers(install, root))
         return info
     ahead, behind = counts
     info.behind = behind
@@ -905,7 +944,7 @@ def _check_uncached(
                 )
 
     info.drift = config_drift(root, target.sha, config_path)
-    info.blockers = _self_update_blockers(install, root)
+    info.blockers.extend(_self_update_blockers(install, root))
     if reason := _policy_error(settings, applying=True):
         info.blockers.append(reason)
     in_flight = _watchdog_in_flight(root)
@@ -1371,6 +1410,7 @@ def apply_update(
             install=install,
             settings=settings,
             health_url=runtime.health_url,
+            runtime=runtime,
             expected_sha=expected_sha,
         )
     finally:
@@ -1388,6 +1428,7 @@ def _apply_update_locked(
     install: Installation,
     settings: UpdatesConfig,
     health_url: str | None,
+    runtime: _Runtime,
     expected_sha: str | None = None,
 ) -> UpdateResult:
     result = UpdateResult(ok=False)
@@ -1411,6 +1452,11 @@ def _apply_update_locked(
         result.steps.append(UpdateStep("read-head", False, result.message))
         return result
     result.from_ref = from_ref[:12]
+    if reason := _restart_needed(root, from_ref, runtime):
+        result.code = "restart_required"
+        result.message = reason
+        result.steps.append(UpdateStep("startup-source", False, reason))
+        return result
 
     def checkout_changed(stage: str) -> UpdateResult:
         result.code = "checkout_changed"

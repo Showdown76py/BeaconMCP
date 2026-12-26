@@ -11,7 +11,6 @@ import asyncio
 import hashlib
 import json
 import math
-import re
 import sqlite3
 import time
 from dataclasses import dataclass
@@ -227,6 +226,7 @@ def _render(
     context.setdefault("chat_enabled", deps.engine is not None)
     context.setdefault("connectors_enabled", deps.dyn_reg is not None)
     context.setdefault("console", deps.console)
+    context.setdefault("updates_enabled", deps.updates_enabled)
     response = _TEMPLATES.TemplateResponse(
         request, template, context, status_code=status_code
     )
@@ -525,6 +525,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             # while the signed-in cookie is what saves them the full login.
             "bearer_expires_at": time.time() + bearer_ttl,
             "session_expires_at": session.expires_at,
+            "may_check_updates": deps.updates_enabled and _role(session) == "admin",
             "passkeys_enabled": _passkeys_ready(deps),
             "secure_context": is_secure_context(request, deps.trusted_proxies),
             "passkey_count": (
@@ -1025,6 +1026,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             "connectors.html",
             request,
             deps,
+            role=_role(session),
             client_id=session.client_id,
             client_name=(
                 deps.client_store.get_name(session.client_id)  # type: ignore[attr-defined]
@@ -1448,10 +1450,16 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         from .. import updates as updates_mod
 
         force = request.query_params.get("force") == "1"
-        # The check shells out to git (network); keep it off the event loop.
+        if force and not await csrf.verify(request):
+            return _json({"error": "csrf"}, status=403)
         info = await asyncio.to_thread(
             updates_mod.check_for_update, force=force, config_path=deps.config_path,
         )
+        current = _require_active_session(request, deps)
+        if isinstance(current, Response):
+            return current
+        if current.session_id != session.session_id or _role(current) != "admin":
+            return _role_denied(current, "beaconmcp_check_update")
         payload = info.to_json()
         payload["enabled"] = True
         payload["self_update_allowed"] = deps.allow_self_update
@@ -1486,18 +1494,26 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                 status=403,
             )
 
+        from .. import updates as updates_mod
+
         body = await _read_json(request)
-        totp = str(body.get("totp") or "").strip()
-        step_up, status = await _step_up_error(deps, session, totp, request)
+        expected_sha = body.get("expected_sha")
+        if "expected_sha" not in body and body.get("totp"):
+            return _json({"ok": False, "error": "Review a revision before 2FA approval."}, status=401)
+        if not updates_mod.valid_revision(expected_sha):
+            return _json({"ok": False, "error": "Recheck the update before approving it."}, status=400)
+        totp = body.get("totp", "")
+        if not isinstance(totp, str):
+            return _json({"ok": False, "error": "Enter a six-digit 2FA code."}, status=400)
+        step_up, status = await _step_up_error(deps, session, totp.strip(), request)
         if step_up is not None:
             return _json({"ok": False, "error": step_up}, status=status)
 
-        from .. import updates as updates_mod
-
-        expected_sha = body.get("expected_sha")
-        if not isinstance(expected_sha, str) or not re.fullmatch(r"[a-f0-9]{40}|[a-f0-9]{64}", expected_sha):
-            return _json({"ok": False, "error": "Recheck the update before approving it."}, status=400)
-
+        current = _require_active_session(request, deps)
+        if isinstance(current, Response):
+            return current
+        if current.session_id != session.session_id or _role(current) != "admin":
+            return _role_denied(current, "beaconmcp_self_update")
         audit.emit("dashboard.update.start", client_id=session.client_id)
         result = await asyncio.to_thread(
             updates_mod.apply_update, config_path=deps.config_path, expected_sha=expected_sha,
@@ -2019,6 +2035,7 @@ def _render_tokens_page(
         "tokens.html",
         request,
         deps,
+        role=deps.access.role(session.client_id) if deps.access else "admin",
         client_id=session.client_id,
         client_name=client_name,
         guides=GUIDES,

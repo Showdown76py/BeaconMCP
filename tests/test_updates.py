@@ -2193,3 +2193,88 @@ def test_failed_command_output_never_crosses_the_update_api(checkout, upstream, 
     assert not result.ok and result.rolled_back
     assert "fixture-secret" not in repr(result.to_json())
     assert "BEACONMCP_NEW_KEY" in result.message
+
+
+def test_process_start_is_distinct_from_current_checkout(checkout, upstream, monkeypatch, stub_side_effects):
+    monkeypatch.setattr(updates, "detect_installation", lambda: _install(checkout))
+    initial = _head(checkout)
+    updates.configure(capture_startup=True)
+    _advance(upstream, "new server")
+    target = _head(upstream)
+    info = updates.check_for_update(install=_install(checkout)).to_json()
+    assert info["startup_sha"] == initial == info["checkout_sha"]
+    assert info["latest_sha"] == target
+    assert info["can_self_update"]
+
+    _run("git", "merge", "--ff-only", target, cwd=checkout)
+    _advance(upstream, "later")
+    info = updates.check_for_update(install=_install(checkout)).to_json()
+    assert info["startup_sha"] == initial
+    assert info["checkout_sha"] == target
+    assert not info["can_self_update"]
+    assert any("restart" in blocker.lower() for blocker in info["blockers"])
+    result = updates.apply_update(install=_install(checkout), expected_sha=_head(upstream))
+    assert not result.ok and result.code == "restart_required"
+    assert _head(checkout) == target
+    updates.configure(capture_startup=True)
+    assert updates.check_for_update(install=_install(checkout)).to_json()["startup_sha"] == target
+
+
+@pytest.mark.parametrize("filename", ["pyproject.toml", "src/beaconmcp/extra.py"])
+def test_dirty_start_cannot_claim_a_running_revision(monkeypatch, checkout, filename):
+    monkeypatch.setattr(updates, "detect_installation", lambda: _install(checkout))
+    path = checkout / filename
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("test-only local changes")
+    updates.configure(capture_startup=True)
+    view = updates.check_for_update(install=_install(checkout)).to_json()
+    assert view["startup_sha"] is None
+    assert view["checkout_sha"] == _head(checkout)
+    assert not view["can_self_update"]
+
+
+def test_disabled_checks_do_not_inspect_git_on_start(monkeypatch):
+    monkeypatch.setattr(updates, "_git", lambda *a, **k: pytest.fail("disabled checks must not spawn git"))
+    updates.configure(UpdatesConfig(enabled=False), capture_startup=True)
+
+
+def test_update_rejects_an_invalid_target_before_spending_the_second_factor(tmp_path, monkeypatch):
+    client, deps = _make_client(tmp_path, monkeypatch)
+    token = _sign_in(client)
+    monkeypatch.setattr(deps.client_store, "check_totp", lambda *a: pytest.fail("spent a fresh 2FA code"))
+    for sha in [None, "1234567", "a" * 39, "A" * 40, ["a" * 40]]:
+        response = client.post(
+            "/app/api/update/apply", json={"expected_sha": sha, "totp": "123456"},
+            headers={"X-CSRF-Token": token},
+        )
+        assert response.status_code == 400
+
+
+def test_bad_factor_cannot_approve_a_valid_revision(tmp_path, monkeypatch):
+    client, _ = _make_client(tmp_path, monkeypatch)
+    token = _sign_in(client)
+    monkeypatch.setattr(updates, "apply_update", lambda **kwargs: pytest.fail("unapproved update"))
+    response = client.post(
+        "/app/api/update/apply", json={"expected_sha": "a" * 40, "totp": "000000"},
+        headers={"X-CSRF-Token": token},
+    )
+    assert response.status_code == 401 and "2FA" in response.json()["error"]
+
+
+def test_update_force_requires_csrf_and_check_revalidates_its_session(tmp_path, monkeypatch):
+    client, deps = _make_client(tmp_path, monkeypatch)
+    token = _sign_in(client)
+    checks = []
+
+    def check_for_update(**kwargs):
+        checks.append(kwargs["force"])
+        deps.token_store._tokens.clear()
+        return updates.UpdateInfo(checked_at=time.time(), available=True, latest_sha="a" * 40)
+
+    monkeypatch.setattr(updates, "check_for_update", check_for_update)
+    assert client.get("/app/api/update?force=1").status_code == 403
+    assert not checks
+    response = client.get("/app/api/update?force=1", headers={"X-CSRF-Token": token})
+    assert response.status_code == 401
+    assert "latest_sha" not in response.json()
+    assert checks == [True]
