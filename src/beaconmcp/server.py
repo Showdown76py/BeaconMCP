@@ -117,6 +117,9 @@ transport_security = TransportSecuritySettings(
 
 def _require_access(name: str, args: dict) -> None:
     role = access.current_role(config.server.access)
+    if name in TOOL_ANNOTATIONS and not configured(name, config):
+        audit.emit("access.unavailable", client_id=current_client_id(), tool=name)
+        raise ToolError("This tool is unavailable in the active configuration.")
     if not access.allows(role, name, args):
         audit.emit("access.denied", client_id=current_client_id(), role=role,
                    tool=name if name in TOOL_ANNOTATIONS else "unknown")

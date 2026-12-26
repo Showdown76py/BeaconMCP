@@ -64,3 +64,27 @@ def test_context_accepts_free_form_infrastructure_metadata(monkeypatch, metadata
     if type(metadata["notes"]) is not bool:
         assert "Check the storage pool." in context
     assert "proxmox_task_status" in context
+
+
+@pytest.mark.parametrize("name", sorted(BULK_TRANSFERS | {"ssh_run", "ssh_list_sessions"}))
+async def test_unavailable_tools_stop_before_sdk_dispatch(stack, name, monkeypatch):
+    from beaconmcp import server
+
+    dispatched = []
+
+    async def record(*args):
+        dispatched.append(args)
+
+    monkeypatch.setattr(server.config.features, "ssh_enabled", False)
+    monkeypatch.setattr(server.MCPServer, "call_tool", record)
+    assert name not in {item.name for item in await server.mcp.list_tools()}
+    with pytest.raises(server.ToolError, match="unavailable"):
+        await server.mcp.call_tool(name, {})
+    assert not dispatched
+
+
+def test_file_copies_with_a_mutable_source_do_not_advertise_safe_retries():
+    from beaconmcp.tool_annotations import TOOL_ANNOTATIONS
+
+    for name in ("proxmox_upload_file", "proxmox_download_file", "proxmox_fetch_url"):
+        assert TOOL_ANNOTATIONS[name].idempotent_hint is False, name
