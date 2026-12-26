@@ -477,3 +477,32 @@ def test_metering_failure_surfaces_and_stops_before_another_tool(tmp_path, monke
     response = client.post("/app/api/chat/stream", headers=headers, json={"conversation_id": cid, "content": "hi"})
     assert "meter_unavailable" in response.text and "private file error" not in response.text
     assert "event: tool_call" not in response.text
+
+
+def test_budget_guide_uses_keys_accepted_by_yaml_loader(tmp_path):
+    import re
+
+    import yaml
+
+    from beaconmcp.config import Config
+
+    deps = _build_deps(tmp_path, engine=None, budget=Budget(1.0, 5.0))
+    with TestClient(Starlette(routes=build_dashboard_routes(deps)), follow_redirects=False) as client:
+        _login(client)
+        page = client.get("/app/usage")
+    assert page.status_code == 200
+    keys = re.findall(r"<code>(features\.dashboard\.[\w.]+)</code>", page.text)
+    config = {"version": 1, "ssh": {"hosts": [
+        {"name": "lab", "host": "lab.invalid", "user": "test", "password": "fixture"},
+    ]}}
+    assert len(keys) == 2
+    for key in keys:
+        target = config
+        *levels, field = key.split(".")
+        for level in levels:
+            target = target.setdefault(level, {})
+        target[field] = 1.25 if "5h" in field else 4.5
+    location = tmp_path / "beaconmcp.yaml"
+    location.write_text(yaml.safe_dump(config))
+    dashboard = Config.load(location).features.dashboard
+    assert (dashboard.limit_5h_usd, dashboard.limit_week_usd) == (1.25, 4.5)
