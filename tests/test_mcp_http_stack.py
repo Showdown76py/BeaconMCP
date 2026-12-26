@@ -505,6 +505,31 @@ def test_dashboard_disabled_with_dynamic_registration_names_yaml_key(tmp_path, m
     assert "BEACONMCP_DASHBOARD_ENABLED" in message
 
 
+@pytest.mark.parametrize("name, media_type", [
+    ("mark.svg", "image/svg+xml"),
+    ("favicon.svg", "image/svg+xml"),
+    ("favicon-32.png", "image/png"),
+    ("apple-touch-icon.png", "image/png"),
+    ("wordmark-dark.svg", "image/svg+xml"),
+    ("wordmark-light.svg", "image/svg+xml"),
+])
+async def test_public_brand_assets_are_inert(stack, name, media_type):
+    async with _client(stack["app"]) as client:
+        response = await client.get(f"/app/brand/{name}")
+    assert response.status_code == 200
+    assert response.headers["content-type"] == media_type
+    assert response.headers["x-content-type-options"] == "nosniff"
+    assert "default-src 'none'" in response.headers["content-security-policy"]
+    assert response.content == (ROOT / "src" / "beaconmcp" / "assets" / name).read_bytes()
+
+
+@pytest.mark.parametrize("path", ["logo.webp", "client_logos/SOURCE.md", "unknown.svg"])
+async def test_brand_endpoint_exposes_only_the_icon_set(stack, path):
+    async with _client(stack["app"]) as client:
+        response = await client.get(f"/app/brand/{path}")
+    assert response.status_code == 404
+
+
 async def test_end_session_revokes_the_request_bearer_after_rotation(stack) -> None:
     from beaconmcp import auth
 

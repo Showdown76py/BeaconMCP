@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% from "icons.html" import icon %}
+{% block title %}{{ caption }} · BeaconMCP{% endblock %}
+{% block body_class %}console-page{% endblock %}
+{% block head %}<meta name="csrf-token" content="{{ csrf_token }}">{% endblock %}
+{% block body %}
+{% include "console_nav.html" %}
+<main class="console-wrap" id="console-view" tabindex="-1" data-console-view="{{ console_view }}"
+      data-proxmox="{{ 'yes' if console.nodes else 'no' }}" data-ssh="{{ 'yes' if console.hosts else 'no' }}">
+  <header class="console-header">
+    <div><h1>{{ caption }}</h1>{% block intro %}{% endblock %}</div>
+    {% if refreshable %}<button type="button" class="btn" id="console-refresh">{{ icon("refresh") }} Refresh</button>{% endif %}
+  </header>
+  {% if refreshable %}
+    <p class="console-status" id="console-status" role="status"></p>
+    <noscript><p class="notice">Enable JavaScript for live measurements and refresh controls.</p></noscript>
+  {% endif %}
+  {% block content %}{% endblock %}
+</main>
+{% if refreshable or console.devices and console_view == 'overview' %}
+  <script src="/app/static/console.js?v={{ asset_v }}"></script>
+{% endif %}
+{% endblock %}

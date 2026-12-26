@@ -1,0 +1,19 @@
+{% macro icon(name) -%}
+<svg class="symbol" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+     stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+  {% if name == 'overview' %}<rect x="3" y="3" width="7" height="10" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="3" y="17" width="7" height="4" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/>
+  {% elif name == 'operations' %}<path d="M2 12h5l3-9 4 18 3-9h5"/>
+  {% elif name == 'chat' %}<path d="M8 18 3 21V7a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3Z"/><path d="M8 9h8M8 13h5"/>
+  {% elif name == 'access' %}<circle cx="8" cy="15" r="5"/><path d="m12 11 8-8 2 2m-6 2 3 3M7 16h.1"/>
+  {% elif name == 'connectors' %}<path d="m9 15 6-6m-4-2 2-2a4.25 4.25 0 0 1 6 6l-2 2m-4 4-2 2a4.25 4.25 0 0 1-6-6l2-2"/>
+  {% elif name == 'usage' %}<path d="M4 20V9m5 11V4m6 16v-7m5 7V7"/>
+  {% elif name == 'settings' %}<path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/>
+  {% elif name == 'theme' %}<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 0 0 17Z" fill="currentColor"/>
+  {% elif name == 'logout' %}<path d="M10 4H4v16h6M9 12h12m-5-5 5 5-5 5"/>
+  {% elif name == 'menu' %}<path d="M3 6h18M3 12h18M3 18h18"/>
+  {% elif name == 'refresh' %}<path d="M20 5v5h-5M4 19v-5h5m-5-4a8 8 0 0 1 15-2l1 2M4 14l1 2a8 8 0 0 0 15-2"/>
+  {% elif name == 'close' %}<path d="m5 5 14 14m0-14L5 19"/>
+  {% elif name == 'search' %}<circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/>
+  {% endif %}
+</svg>
+{%- endmacro %}

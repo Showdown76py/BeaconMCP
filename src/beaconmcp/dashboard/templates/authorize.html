@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>Connect a client · BeaconMCP</title>
+  <link rel="icon" href="{{ icon }}" type="image/svg+xml">
+  <style>{{ styles|safe }}</style>
+  <script>{{ theme|safe }}</script>
+</head>
+<body class="auth-journey">
+<main class="auth-layout auth-review">
+  {% set standalone = true %}
+  {% include "auth_brand.html" %}
+  {% if failure %}
+  <h1>Authorization stopped</h1>
+  <p class="auth-intro">{{ failure }}</p>
+  <p>Start again from the app you want to connect.</p>
+  {% else %}
+  {% macro fields() %}
+    {% for name, value in params.items() %}
+    <input type="hidden" name="{{ name }}" value="{{ value }}">
+    {% endfor %}
+  {% endmacro %}
+  {% macro callback() %}
+    <span class="auth-url" dir="ltr">{{ before }}<strong>{{ destination }}</strong>{{ after }}</span>
+  {% endmacro %}
+  <article class="auth-card" data-passkeys="{{ 'true' if passkeys_on else 'false' }}">
+    <div class="auth-request">
+      {% if logo_url %}<img src="{{ logo_url }}" width="36" height="36" alt="">{% endif %}
+      <div>
+        <h1>Connect {{ client_name }}</h1>
+        <p>{{ kinds|join(" · ") or "BeaconMCP" }}</p>
+      </div>
+    </div>
+    <p class="auth-scope">Requested access</p>
+    <ul class="auth-permissions">
+      <li>{{ "Read infrastructure status" if kinds else "Read service information" }}</li>
+      {% if "Proxmox" in kinds %}
+      <li>Manage VMs, containers, backups and files</li>
+      {% endif %}
+      {% if "SSH" in kinds or "Proxmox" in kinds %}
+      <li>Run shell commands on {{ shell_targets }}</li>
+      {% endif %}
+      {% if "BMC" in kinds %}
+      <li>Power off or reset physical servers
+        {% if power_confirmed %}
+        <small>{{ "Requires confirmation in a compatible client" if strict else "Confirmed in your client when it supports it" }}</small>
+        {% endif %}
+      </li>
+      {% endif %}
+      {% if self_updates %}<li>Update and restart BeaconMCP</li>{% endif %}
+    </ul>
+
+    <section id="step-verify"{% if approved %} hidden{% endif %}>
+      <div class="auth-destination">
+        <p>Redirects to {{ callback() }}</p>
+        <p>Client ID <code>{{ client_id }}</code></p>
+      </div>
+      <div class="auth-notice" id="auth-error" role="alert"{% if not banner %} hidden{% endif %}>{{ banner }}</div>
+      {% if oidc_label %}
+      <form method="post" action="/oauth/oidc/start" id="oidc-form">
+        {{ fields() }}
+        <button type="submit" class="{{ 'auth-secondary' if builtin_on else 'auth-primary' }}" id="oidc-btn">Continue with {{ oidc_label }}</button>
+      </form>
+      {% elif not builtin_on %}
+      <p class="auth-note">Sign-in is unavailable for this client. Ask your administrator to check its access.</p>
+      {% endif %}
+      {% if builtin_on %}
+      {% if passkeys_on %}
+      <p class="auth-note" id="passkey-unsupported" hidden>Passkeys require a supported browser and a secure hostname, such as your usual HTTPS domain or localhost.</p>
+      <div id="passkey-block" hidden>
+        <button type="button" class="auth-secondary" id="passkey-btn">Use a registered passkey</button>
+      </div>
+      {% endif %}
+      <form method="post" action="/oauth/authorize" id="authorize-form">
+        {{ fields() }}
+        <div class="auth-field" id="totp-inputs">
+          <label for="totp">Verification code</label>
+          <p class="auth-note" id="code-hint">Enter the 6-digit code from your authenticator app.</p>
+          <div class="auth-entry">
+            <input id="totp" name="totp" type="text" inputmode="numeric" dir="ltr"
+                   maxlength="6" minlength="6" pattern="[0-9]{6}" required
+                   autocomplete="one-time-code" spellcheck="false"
+                   aria-describedby="code-hint auth-error"{% if locked %} disabled{% endif %}>
+            <button type="submit" class="auth-primary" id="verify-btn"{% if locked %} disabled{% endif %}>Verify code</button>
+          </div>
+        </div>
+      </form>
+      {% else %}
+      <div id="authorize-form" hidden></div>
+      {% endif %}
+      <p class="auth-note">Check the destination. Close this tab if you didn’t start the request.</p>
+    </section>
+
+    <section id="step-done"{% if not approved %} hidden{% endif %}>
+      <h2 tabindex="-1" id="review-title">{{ "SSO sign-in confirmed" if via_oidc else "Two-factor confirmed" }}</h2>
+      <div class="auth-destination" id="redirect-check">
+        <p>Allow access only if you recognize this destination.</p>
+        <div class="rc-host" id="redirect-host">{{ destination }}</div>
+        {{ callback() }}
+        <p>Client ID <code>{{ client_id }}</code></p>
+      </div>
+      <dl class="auth-times">
+        <div><dt>Decide by</dt><dd id="ticket-expiry">{{ ticket_expiry }}</dd></div>
+        <div><dt>Estimated access expiry</dt><dd id="access-expiry">{{ access_expiry }}</dd></div>
+      </dl>
+      <div class="auth-decisions">
+        <form method="post" action="/oauth/authorize/finalize" id="finish-form">
+          <input type="hidden" name="ticket" id="ticket" value="{{ ticket }}">
+          <input type="hidden" name="decision" value="allow">
+          <button type="submit" class="auth-primary" id="finish-btn">Allow access</button>
+        </form>
+        <form method="post" action="/oauth/authorize/finalize" id="deny-form">
+          <input type="hidden" name="ticket" id="deny-ticket" value="{{ ticket }}">
+          <input type="hidden" name="decision" value="deny">
+          <button type="submit" class="auth-secondary" id="deny-btn">Deny</button>
+        </form>
+      </div>
+      <p class="auth-note">Both choices return you to the client. If you don’t recognize it, close this tab.</p>
+      {% if passkeys_on %}
+      <div id="passkey-add-block" hidden>
+        <button type="button" class="auth-link" id="add-passkey-btn" aria-describedby="passkey-add-hint">Add a passkey</button>
+        <p class="auth-note" id="passkey-add-hint">A passkey replaces your code next time. It stays registered even if you deny access.</p>
+      </div>
+      <div class="auth-notice" id="passkey-error" role="alert" hidden></div>
+      <div class="auth-notice" id="passkey-ok" role="status" hidden></div>
+      {% endif %}
+    </section>
+  </article>
+  {% endif %}
+</main>
+{% if not failure %}<script>{{ script|safe }}</script>{% endif %}
+</body>
+</html>

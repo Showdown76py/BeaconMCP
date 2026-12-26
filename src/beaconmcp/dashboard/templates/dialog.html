@@ -1,0 +1,13 @@
+{% from "icons.html" import icon %}
+<dialog class="detail" id="detail" aria-labelledby="detail-title">
+  <div class="detail-heading">
+    <h2 id="detail-title"></h2>
+    <form method="dialog"><button class="btn" aria-label="Close details" autofocus>{{ icon("close") }}</button></form>
+  </div>
+  <div class="detail-body">
+    <p class="console-muted" id="detail-context"></p>
+    <p id="detail-status" role="status"></p>
+    <dl id="detail-values" class="facts"></dl>
+    <button class="btn" type="button" id="detail-refresh">{{ icon("refresh") }} Check again</button>
+  </div>
+</dialog>

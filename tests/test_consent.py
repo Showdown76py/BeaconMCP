@@ -140,3 +140,38 @@ async def test_empty_query_gets_an_unambiguous_decision(pending):
             FINALIZE, data={"ticket": ticket, "decision": "deny"}
         )
         assert result.headers["location"].startswith(REDIRECT + "?error=access_denied")
+
+
+async def test_stale_native_review_instructs_restart_without_leaking_ticket(pending):
+    app, params, seed = pending
+    async with _browser(app) as browser:
+        ticket = await _verify(browser, params, seed)
+        await browser.post(FINALIZE, data={"ticket": ticket, "decision": "deny"})
+        stale = await browser.post(
+            FINALIZE, data={"ticket": ticket}, headers={"Accept": "text/html"}
+        )
+        assert stale.status_code == 400
+        assert stale.headers["content-type"].startswith("text/html")
+        assert "Start again" in stale.text and ticket not in stale.text
+        assert "location" not in stale.headers
+        assert stale.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("decision", ["allow", "deny"])
+async def test_live_registry_required_on_both_decisions(pending, tmp_path, decision):
+    app, params, seed = pending
+    registry = tmp_path / "clients.json"
+    backup = tmp_path / "offline.json"
+    async with _browser(app) as browser:
+        ticket = await _verify(browser, params, seed)
+        registry.rename(backup)
+        result = await browser.post(
+            FINALIZE, data={"ticket": ticket, "decision": decision}
+        )
+        assert result.status_code == 503
+        assert "location" not in result.headers
+        assert result.json()["error"] == "temporarily_unavailable"
+        assert result.headers["cache-control"] == "no-store"
+        backup.rename(registry)
+        replay = await browser.post(FINALIZE, data={"ticket": ticket})
+        assert replay.status_code == 400

@@ -8,156 +8,135 @@
 {% block body %}
 <main class="auth-layout">
   {% include "auth_brand.html" %}
-  <div class="auth-content">
-    <div class="auth-card"
-         data-passkeys-enabled="{{ 'true' if passkeys_enabled else 'false' }}"
-         data-secure-context="{{ 'true' if secure_context else 'false' }}"
-         data-locked="{{ 'true' if locked else 'false' }}">
-      {% if banner %}
-      <div class="banner banner-{{ banner_kind|default('error') }}" role="alert">{{ banner }}</div>
-      {% endif %}
-      {# Retain the built-in mode anchor; SSO-only never renders the credentials form. #}
-      <div id="builtin-login"{% if not builtin_login %} hidden{% endif %}>
+  {% if expired %}
+  <div class="auth-card">
+    <h1>This form expired</h1>
+    <p class="auth-intro">{% if logout %}We could not sign you out. Reopen BeaconMCP and sign out again.{% else %}Reopen BeaconMCP to continue with a fresh form.{% endif %}</p>
+    <a class="auth-primary" href="/app/login">Reopen BeaconMCP</a>
+  </div>
+  {% else %}
+  <div class="auth-card"
+       data-passkeys-enabled="{{ 'true' if passkeys_enabled else 'false' }}"
+       data-secure-context="{{ 'true' if secure_context else 'false' }}"
+       data-locked="{{ 'true' if locked else 'false' }}"
+       data-code-locked="{{ 'true' if code_locked else 'false' }}">
+    <div id="builtin-login"{% if not builtin_login %} hidden{% endif %}>
       {% if builtin_login %}
       <ol class="auth-progress" id="auth-progress" aria-label="Sign-in steps" hidden>
         <li aria-current="step">Credentials</li>
         <li>Verification</li>
-        <li>Ready</li>
+        <li>Access</li>
       </ol>
-      <form method="POST" action="/app/login" autocomplete="on" id="login-form">
+      <form method="post" action="/app/login" id="login-form">
         <input type="hidden" name="csrf_token" id="csrf-token" value="{{ csrf_token }}">
         {% if next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
         <section id="step-1" aria-labelledby="credentials-title">
           <h1 id="credentials-title" tabindex="-1">Sign in</h1>
-          <p class="sub">Use the client credentials issued by your administrator.</p>
-          <div class="form-group">
+          <p class="auth-intro">Enter your BeaconMCP client credentials.</p>
+          <div class="auth-notice" id="step-1-error" role="alert"{% if not banner %} hidden{% endif %}>{{ banner or "" }}</div>
+          <div class="auth-field">
             <label for="client_id">Client ID</label>
-            <div class="form-input-wrap">
-              <input id="client_id" type="text" name="client_id" class="mono"
-                     placeholder="beaconmcp_…" autocomplete="username" required
-                     spellcheck="false" autocapitalize="none"
-                     value="{{ client_id|default('') }}"
-                     {% if locked %}disabled{% endif %}>
-            </div>
+            <input id="client_id" type="text" name="client_id" class="auth-mono"
+                   autocomplete="username" required spellcheck="false" autocapitalize="none"
+                   value="{{ client_id|default('') }}" {% if locked %}disabled{% endif %}>
           </div>
-          <div class="form-group">
+          <div class="auth-field">
             <label for="client_secret">Client secret</label>
-            <div class="form-input-wrap">
+            <div class="auth-secret">
               <input id="client_secret" type="password" name="client_secret"
-                     placeholder="Enter your client secret" autocomplete="current-password"
+                     autocomplete="current-password" spellcheck="false" autocapitalize="none"
                      required {% if locked %}disabled{% endif %}>
-              <button class="trail-btn" type="button" id="toggle-pw" aria-label="Show client secret" hidden>
-                <span>Show</span>
-              </button>
+              <button type="button" id="toggle-pw" aria-label="Show client secret"
+                      aria-controls="client_secret" hidden>Show</button>
             </div>
           </div>
-          <button type="button" class="btn-primary" id="to-step-2" hidden {% if locked %}disabled{% endif %}>
-            Continue to verification
-            <svg class="btn-icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
+          <button type="button" class="auth-primary" id="to-step-2" hidden {% if locked %}disabled{% endif %}>
+            Continue
+            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
           </button>
-          <p class="auth-help">No credentials yet? Ask your administrator.</p>
+          <details class="auth-help">
+            <summary>Where do I find my credentials?</summary>
+            <p>Ask your administrator for a client ID, a secret and an authenticator setup code. If you run this server, create a client on it with <code>beaconmcp auth create --name "Dashboard"</code>.</p>
+          </details>
         </section>
 
-        {# Without JS both credentials and the native code input remain visible.
-           JS progressively turns this into the same two-factor flow. #}
         <section id="step-2" aria-labelledby="verification-title">
-          <h2 id="verification-title" tabindex="-1">Verify your sign-in</h2>
-          <p class="sub">Enter a current six-digit code from your authenticator app.</p>
-          <div class="auth-client-context" id="client-context" hidden>
-            <span class="auth-context-label">Client ID</span>
-            <span class="mono" id="client-verified"></span>
+          <h1 id="verification-title" tabindex="-1">Verify your sign-in</h1>
+          <div class="auth-client" id="client-context" hidden>
+            <div>Client ID<code id="client-verified"></code></div>
+            <button type="button" class="auth-link" id="back-to-1" aria-label="Edit credentials" hidden>Edit</button>
           </div>
-          <div class="form-group">
+          <div class="auth-field">
             <label for="totp">Verification code</label>
-            <div class="form-input-wrap">
-              <input id="totp" name="totp" type="text" inputmode="numeric"
-                     maxlength="6" minlength="6" pattern="[0-9]{6}" required
-                     autocomplete="one-time-code" spellcheck="false"
-                     placeholder="Enter six digits" aria-describedby="step-2-error"
-                     {% if locked %}disabled{% endif %}>
-            </div>
-            <div class="banner banner-error" role="alert" id="step-2-error" hidden></div>
+            <p class="auth-note" id="code-hint">Enter the 6-digit code from your authenticator app.</p>
+            <input id="totp" name="totp" type="text" inputmode="numeric" dir="ltr"
+                   maxlength="6" minlength="6" pattern="[0-9]{6}" required
+                   autocomplete="one-time-code" spellcheck="false"
+                   aria-describedby="code-hint step-2-error" {% if locked or code_locked %}disabled{% endif %}>
           </div>
-          <button type="submit" class="btn-primary" id="verify-btn" {% if locked %}disabled{% endif %}>
-            <span class="btn-label">Verify and sign in</span>
+          <div class="auth-notice" role="alert" id="step-2-error" hidden></div>
+          <button type="submit" class="auth-primary" id="verify-btn" {% if locked or code_locked %}disabled{% endif %}>
+            Verify and sign in
           </button>
           {% if passkeys_enabled %}
           <div id="passkey-login-block" hidden>
-            <div class="alt-divider"><span>or</span></div>
-            <button type="button" class="btn-ghost" id="passkey-login-btn" {% if locked %}disabled{% endif %}>
-              <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="12" r="5"/><path d="M13 12h8m-3 0v4m3-4v3"/></svg>
-              <span class="btn-label">Use a registered passkey</span>
+            <button type="button" class="auth-secondary" id="passkey-login-btn" {% if locked %}disabled{% endif %}>
+              Use a registered passkey
             </button>
-            <p class="hint" id="passkey-login-hint">A passkey replaces the six-digit code, not your client secret.</p>
           </div>
-          <p class="hint" id="passkey-unsupported" hidden>Passkeys aren't available in this browser or connection. Use your authenticator code instead.</p>
+          <p class="auth-note" id="passkey-unsupported" hidden>Use a code here. Passkeys require a compatible browser and your usual HTTPS hostname or localhost.</p>
           {% endif %}
-          <button type="button" class="back-btn" id="back-to-1" hidden>
-            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m12 5-7 7 7 7M5 12h14"/></svg>
-            Edit credentials
-          </button>
         </section>
       </form>
       {% endif %}
-      </div>
-
-      {% if sso_label %}
-      <section id="sso-block">
-        {% if builtin_login %}
-        <div class="alt-divider"><span>or</span></div>
-        {% else %}
-        <h1>Sign in</h1>
-        <p class="sub">Use your organization account.</p>
-        {% endif %}
-        <a href="/app/sso{% if next %}?next={{ next|urlencode }}{% endif %}"
-           class="{{ 'btn-ghost' if builtin_login else 'btn-primary' }}" id="sso-btn">
-          <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M13 4h7v7m0-7-9 9m-1-9H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-5"/></svg>
-          Continue with {{ sso_label }}
-        </a>
-      </section>
-      {% endif %}
-      {% if builtin_login %}
-      <section id="step-3" hidden aria-labelledby="ready-title">
-        <div class="success-mark" aria-hidden="true">
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7"/></svg>
-        </div>
-        <h2 id="ready-title" tabindex="-1">You're signed in</h2>
-        <p class="sub">Client: <strong id="success-client">—</strong></p>
-        <dl class="expiry-card">
-          <div class="expiry-row">
-            <dt>MCP access expires</dt>
-            <dd id="bearer-expiry">—</dd>
-          </div>
-          <div class="expiry-row">
-            <dt>Browser session ends</dt>
-            <dd id="session-expiry">—</dd>
-          </div>
-        </dl>
-        <p class="hint" id="expiry-note">Renew MCP access using your two-factor code. Sign in again when the browser session expires.</p>
-        <button type="button" class="btn-primary" id="finish-btn">
-          <span class="btn-label">Open BeaconMCP</span>
-          <svg class="btn-icon" aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14M12 5l7 7-7 7"/></svg>
-        </button>
-        <div id="passkey-add-block" hidden>
-          <button type="button" class="btn-ghost" id="add-passkey-btn">
-            <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8" cy="12" r="5"/><path d="M13 12h8m-3 0v4m3-4v3"/></svg>
-            <span class="btn-label">Add a passkey</span>
-          </button>
-          <p class="hint" id="passkey-add-hint">Optional. Use your passkey instead of the code next time. Your client secret is still required.</p>
-        </div>
-        <p class="hint" id="passkey-add-unsupported" hidden>Passkeys require a compatible browser and a secure connection.</p>
-        <div class="banner banner-error" role="alert" id="step-3-error" hidden></div>
-        <div class="banner banner-success" role="status" id="step-3-ok" hidden></div>
-        <a class="update-note" id="update-note" href="/app/tokens" hidden></a>
-      </section>
-      {% endif %}
-      <p class="auth-session-note">
-        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V6a4 4 0 0 1 8 0v4m-4 4v3"/></svg>
-        <span>This browser may stay signed in for up to 90 days. Sign out when you finish on a shared device.</span>
-      </p>
     </div>
+
+    {% if sso_label %}
+    <section id="sso-block">
+      {% if builtin_login %}
+      <div class="auth-divider">or</div>
+      {% else %}
+      <h1>Sign in</h1>
+      <p class="auth-intro">Use your organization’s account to open BeaconMCP.</p>
+      {% if banner %}<div class="auth-notice" role="alert">{{ banner }}</div>{% endif %}
+      {% endif %}
+      <a href="/app/sso{% if next %}?next={{ next|urlencode }}{% endif %}"
+         class="{{ 'auth-secondary' if builtin_login else 'auth-primary' }}" id="sso-btn">
+        Continue with {{ sso_label }}
+        <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 18 6M7 6h11v11"/></svg>
+      </a>
+    </section>
+    {% elif not builtin_login %}
+    <h1>Sign-in unavailable</h1>
+    <p class="auth-intro">Ask your administrator to check single sign-on for this server.</p>
+    {% endif %}
+
+    {% if builtin_login %}
+    <section id="step-3" hidden aria-labelledby="ready-title">
+      <h1 id="ready-title" tabindex="-1">You’re signed in</h1>
+      <p class="auth-intro">Connected as <strong id="success-client"></strong>.</p>
+      <dl class="auth-times">
+        <div><dt>MCP access expires</dt><dd id="bearer-expiry"></dd></div>
+        <div><dt>Browser session ends</dt><dd id="session-expiry"></dd></div>
+      </dl>
+      <p class="auth-note">Use a fresh code to renew MCP access. When the browser session ends, sign in again.</p>
+      <button type="button" class="auth-primary" id="finish-btn">Open BeaconMCP</button>
+      <div id="passkey-add-block" hidden>
+        <button type="button" class="auth-secondary" id="add-passkey-btn">Add a passkey</button>
+        <p class="auth-note" id="passkey-add-hint">A passkey can replace the verification code. You’ll still need your client secret.</p>
+      </div>
+      <p class="auth-note" id="passkey-add-unsupported" hidden>Passkeys require a compatible browser and your usual HTTPS hostname or localhost.</p>
+      <div class="auth-notice" role="alert" id="step-3-error" hidden></div>
+      <div class="auth-notice" role="status" id="step-3-ok" hidden></div>
+      <a class="auth-update" id="update-note" href="/app/tokens" hidden></a>
+    </section>
+    {% endif %}
   </div>
+  <p class="auth-foot">Sessions can last up to 90 days. <span>Sign out after using a shared device.</span></p>
+  {% endif %}
 </main>
+{% if builtin_login %}
 <script src="/app/static/webauthn.js?v={{ asset_v }}"></script>
 <script src="/app/static/login.js?v={{ asset_v }}"></script>
+{% endif %}
 {% endblock %}

@@ -265,6 +265,49 @@ def test_login_post_csrf_required(client):
     assert r.json() == {"error": "csrf"}
 
 
+@pytest.mark.parametrize("route", ["login", "refresh", "logout"])
+def test_expired_native_form_offers_recovery_without_reissuing_cookies(client, route):
+    token = _csrf(client)
+    if route != "login":
+        client.post("/app/login", data=_login_form(token))
+    response = client.post(
+        "/app/" + route, headers={"Accept": "text/html"},
+        data=_login_form("stale", client_secret="never-echo"),
+    )
+    assert response.status_code == 403
+    assert "text/html" in response.headers["content-type"]
+    assert "set-cookie" not in response.headers
+    assert "never-echo" not in response.text and token not in response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert 'href="/app/login"' in response.text
+    if route == "logout":
+        assert "could not sign you out" in response.text
+        assert client.get("/app/login").headers["location"] == "/app/chat"
+
+
+def test_dashboard_code_lockout_does_not_block_passkey_sign_in(client, deps):
+    token = _csrf(client)
+    for _ in range(5):
+        deps.totp_record_failure("beaconmcp_test")
+    native = client.post("/app/login", data=_login_form(token))
+    assert native.status_code == 429
+    ids = _markup_controls(native.text)
+    assert "disabled" not in ids["client_secret"][1]
+    assert "disabled" in ids["totp"][1]
+    assert "disabled" in ids["verify-btn"][1]
+    response = client.post(
+        "/app/login", data=_login_form(token), headers={"X-BeaconMCP-Mode": "json"},
+    )
+    assert response.status_code == 429
+    assert response.json()["locked"] and response.json()["code_locked"]
+
+
+def test_native_sign_in_missing_fields_is_actionable_in_english(client):
+    response = client.post("/app/login", data={"csrf_token": _csrf(client)})
+    assert response.status_code == 400
+    assert "All fields are required." in response.text
+
+
 def test_login_post_wrong_credentials(client):
     token = _csrf(client)
     r = client.post(
@@ -352,7 +395,6 @@ def test_refresh_when_bearer_expired_renders_form(client, deps):
     r = client.get("/app/refresh")
     assert r.status_code == 200
     assert "Test Client" in r.text
-    # New UI replaces the "2FA code" label with the 6-digit boxes + copy.
     assert "6-digit code" in r.text
 
 
@@ -589,6 +631,25 @@ def test_dashboard_rejects_another_clients_valid_bearer(client, deps):
     assert response.status_code == 302
     assert response.headers["location"].startswith("/app/refresh")
     assert deps.token_store.validate(other_token) == "another-owner"
+
+
+@pytest.mark.parametrize("view", ["overview", "operations", "usage", "settings"])
+def test_console_navigation_is_private_and_works_without_ai(tokens_only_client, view):
+    client = tokens_only_client
+    route = f"/app/{view}"
+    assert client.get(route).headers["location"] == "/app/login"
+    client.post("/app/login", data=_login_form(_csrf(client)))
+    response = client.get(route)
+    assert response.status_code == 200
+    assert 'href="/app/chat"' not in response.text
+    assert 'href="/app/settings"' in response.text
+    assert 'href="/app/operations"' in response.text
+    assert f'href="{route}" aria-current="page"' in response.text
+    assert "fonts.google" not in response.text + response.headers["content-security-policy"]
+    assert 'id="console-view"' in response.text
+    assert "Test Client" in response.text
+    assert "sk_test" not in response.text
+    assert response.headers["cache-control"] == "no-store"
 
 
 def test_malformed_csrf_is_a_forbidden_request(client):

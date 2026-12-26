@@ -31,11 +31,15 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.templating import Jinja2Templates
 
-from .. import audit
+from .. import __version__, audit, confirm
 from ..auth import TOTP_REPLAY_MESSAGE, ClientRegistryUnavailable, TotpResult
 from ..oidc import CLOCK_LEEWAY
 from ..ratelimit import forwarded_host, forwarded_scheme
 from . import csrf as csrf
+from . import confirmations as approval_policy
+from ..outcomes import tool_outcome
+from .brand import brand_asset
+from .console import ConsoleConfig
 from .chat import (
     ChatEngine,
     ErrorEvent,
@@ -125,6 +129,7 @@ class DashboardDeps:
     sso_label: str | None = None
     # false in auth_mode sso: no client secret / totp / passkey login
     builtin_login: bool = True
+    console: ConsoleConfig = ConsoleConfig()
 
 
 # ?sso_error=<code> on /app/login, set by the oidc callback. fixed strings:
@@ -227,6 +232,8 @@ def _render(
     context.setdefault("sso_label", deps.sso_label)
     context.setdefault("builtin_login", deps.builtin_login)
     context.setdefault("chat_enabled", deps.engine is not None)
+    context.setdefault("connectors_enabled", deps.dyn_reg is not None)
+    context.setdefault("console", deps.console)
     response = _TEMPLATES.TemplateResponse(
         request, template, context, status_code=status_code
     )
@@ -256,14 +263,13 @@ def _apply_security_headers(response: Response) -> None:
     response.headers.setdefault(
         "Referrer-Policy", "strict-origin-when-cross-origin"
     )
-    # CSP for /app/* pages. Google Fonts is allowlisted so the UI can
-    # pull Inter + JetBrains Mono; everything else stays same-origin.
     response.headers.setdefault(
         "Content-Security-Policy",
         "default-src 'self'; "
-        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-        "font-src 'self' https://fonts.gstatic.com; "
+        "style-src 'self' 'unsafe-inline'; "
+        "font-src 'self'; "
         "script-src 'self'; "
+        "object-src 'none'; "
         "img-src 'self' data:; "
         "connect-src 'self'; "
         "form-action 'self'; "
@@ -448,14 +454,21 @@ class _ImmutableStaticFiles(StaticFiles):
 
 
 def _wants_json(request: Request) -> bool:
-    """True when the caller is the login page's fetch() rather than a form POST.
-
-    The login form still works with JavaScript disabled -- it posts and gets
-    a redirect, exactly as before. The enhanced flow (shimmer, then the
-    post-2FA screen offering to enrol a passkey) needs to stay on the page,
-    so it opts in explicitly with this header.
-    """
     return request.headers.get("x-beaconmcp-mode", "") == "json"
+
+
+def _expired_form(request: Request, *, logout: bool = False) -> Response:
+    if _wants_json(request) or "text/html" not in request.headers.get("accept", ""):
+        return _json({"error": "csrf"}, status=403)
+    # a stale form must not replace a newer session's cookies
+    response = _TEMPLATES.TemplateResponse(
+        request, "login.html", {
+            "asset_v": ASSET_VERSION, "expired": True, "logout": logout,
+            "builtin_login": False,
+        }, status_code=403,
+    )
+    _apply_security_headers(response)
+    return response
 
 
 def _passkeys_ready(deps: DashboardDeps) -> bool:
@@ -582,7 +595,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
 
     async def login_post(request: Request) -> Response:
         if not await csrf.verify(request):
-            return JSONResponse({"error": "csrf"}, status_code=403)
+            return _expired_form(request)
         if not deps.builtin_login:
             return _json(
                 {"ok": False, "error": "Sign in with SSO.", "locked": False},
@@ -633,7 +646,8 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         def _fail(message: str, *, status: int = 400, locked: bool = False) -> Response:
             if _wants_json(request):
                 return _json(
-                    {"ok": False, "error": message, "locked": locked}, status=status,
+                    {"ok": False, "error": message, "locked": locked, "code_locked": locked},
+                    status=status,
                 )
             return _render(
                 "login.html",
@@ -641,15 +655,15 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                 deps,
                 client_id=client_id,
                 next=next_url if next_url != _default_landing() else "",
-                banner=message,
-                locked=locked,
+                banner="Too many attempts. Reload in 5 minutes to use a code." if locked else message,
+                locked=False, code_locked=locked,
                 status_code=status,
                 passkeys_enabled=_passkeys_ready(deps),
                 secure_context=is_secure_context(request, deps.trusted_proxies),
             )
 
         if not client_id or not client_secret or not totp:
-            return _fail("Tous les champs sont requis.")
+            return _fail("All fields are required.")
 
         if not _builtin_credentials(deps, client_id, client_secret):
             return _fail("Invalid credentials.", status=401)
@@ -759,7 +773,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
 
     async def refresh_post(request: Request) -> Response:
         if not await csrf.verify(request):
-            return JSONResponse({"error": "csrf"}, status_code=403)
+            return _expired_form(request)
 
         session = _load_session(request, deps)
         if not session:
@@ -842,7 +856,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
 
     async def logout(request: Request) -> Response:
         if not await csrf.verify(request):
-            return JSONResponse({"error": "csrf"}, status_code=403)
+            return _expired_form(request, logout=True)
         session_id = request.cookies.get(SESSION_COOKIE)
         if session_id:
             _retire_session(deps, session_id)
@@ -851,37 +865,59 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         _apply_security_headers(response)
         return response
 
-    async def overview_get(request: Request) -> Response:
+    async def console_page(request: Request) -> Response:
+        page = request.url.path.rsplit("/", 1)[-1]
         session = _load_session(request, deps)
         if not session:
             return RedirectResponse("/app/login", status_code=302)
         if not _bearer_live(deps, session):
-            return RedirectResponse("/app/refresh?next=/app/overview", status_code=302)
+            return RedirectResponse(f"/app/refresh?next=/app/{page}", status_code=302)
         return _render(
-            "overview.html",
-            request,
-            deps,
-            client_name=(
-                deps.client_store.get_name(session.client_id)  # type: ignore[attr-defined]
-                or "Unknown"
-            ),
+            "usage_cost.html" if page == "usage" else f"{page}.html",
+            request, deps,
+            client_name=deps.client_store.get_name(session.client_id) or "Unknown",
+            console_view=page,
+            version=__version__,
+            confirmation_tools=sorted(confirm.active_tools()),
+            remote_mode=deps.mcp_mode == "remote",
+            tracking=deps.usage is not None,
+            updates_enabled=deps.updates_enabled,
+            update_allowed=deps.allow_self_update,
+            bearer_expires=_human_time(session.mcp_bearer_expires_at),
+            session_expires=_human_time(session.expires_at),
         )
 
-    async def usage_get(request: Request) -> Response:
-        session = _load_session(request, deps)
-        if not session:
-            return RedirectResponse("/app/login", status_code=302)
-        if not _bearer_live(deps, session):
-            return RedirectResponse("/app/refresh?next=/app/usage", status_code=302)
-        return _render(
-            "usage_cost.html",
-            request,
-            deps,
-            client_name=(
-                deps.client_store.get_name(session.client_id)  # type: ignore[attr-defined]
-                or "Unknown"
-            ),
+    async def inspect_read(request: Request) -> Response:
+        from . import mcp_bridge
+
+        session = _require_active_session(request, deps)
+        if isinstance(session, Response):
+            return session
+        if not await csrf.verify(request):
+            return _json({"error": "csrf"}, status=403)
+        target = deps.console.read_call(await _read_json(request))
+        if not target:
+            return _json({"error": "invalid_request"}, status=400)
+        name, args = target
+        if confirm.requires_confirmation(name, args):
+            return _json({"error": "confirmation_required"}, status=403)
+        snapshot = None
+        try:
+            async with asyncio.timeout(35), mcp_bridge.open_session(
+                _local_mcp_url(deps), session.mcp_bearer or "",
+            ) as mcp_session:
+                result = await mcp_session.call_tool(name, args)
+                if not result.is_error:
+                    snapshot = deps.console.snapshot(name, result.structured_content, device=args.get("device_id"))
+        except Exception:
+            snapshot = None
+        audit.emit(
+            "dashboard.inspect", tool=name, client_id=session.client_id,
+            status="error" if snapshot is None else "ok",
         )
+        if snapshot is None or "error" in snapshot:
+            return _json(snapshot or {"error": "read_unavailable"}, status=502)
+        return _json(snapshot)
 
     async def tokens_get(request: Request) -> Response:
         session = _load_session(request, deps)
@@ -1556,6 +1592,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             # Return a disabled snapshot so the UI can render "usage
             # tracking off" without a 404/error path.
             return _json({
+                "tracking": False,
                 "usage": {
                     "spent_5h_usd": 0.0, "limit_5h_usd": 0.0,
                     "session_5h_started_at": None, "session_5h_reset_at": None,
@@ -1563,6 +1600,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                 },
             })
         return _json({
+            "tracking": True,
             "usage": deps.usage.snapshot(session.client_id).to_json(),
         })
 
@@ -1655,7 +1693,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             # Associate each emitted request object with its own immutable
             # argument snapshot and one server-generated approval token.
             # The provider's call ID is only for display/correlation.
-            pending: dict[int, tuple[ToolConfirmRequired, str, str, asyncio.Future[bool]]] = {}
+            pending: dict[int, tuple[ToolConfirmRequired, str, str, float, asyncio.Future[bool]]] = {}
             issued_call_ids: list[str] = []
 
             def _confirmation_snapshot(req: ToolConfirmRequired) -> str:
@@ -1665,23 +1703,32 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                 entry = pending.pop(id(req), None)
                 if entry is None or confirmations is None:
                     return False
-                original, approval_id, snapshot, fut = entry
+                original, approval_id, snapshot, deadline, fut = entry
+                req.decision = "invalidated"
                 try:
                     if original is not req or _confirmation_snapshot(req) != snapshot:
                         return False
-                    if (await asyncio.wait_for(fut, timeout=300)) is not True:
+                    answer = await asyncio.wait_for(fut, timeout=deadline - time.monotonic())
+                    if time.monotonic() >= deadline:
+                        req.decision = "expired"
                         return False
-                    # the turn can outlive a session or its original bearer
+                    if answer is not True:
+                        req.decision = "rejected"
+                        return False
                     current = _load_session(request, deps)
-                    return (
-                        current is not None
-                        and current.client_id == session.client_id
-                        and current.session_id == session.session_id
-                        and current.mcp_bearer == session.mcp_bearer
-                        and _bearer_live(deps, current)
-                        and _confirmation_snapshot(req) == snapshot
-                    )
-                except asyncio.TimeoutError:
+                    if (
+                        current is None
+                        or current.client_id != session.client_id
+                        or current.session_id != session.session_id
+                        or current.mcp_bearer != session.mcp_bearer
+                        or not _bearer_live(deps, current)
+                        or _confirmation_snapshot(req) != snapshot
+                    ):
+                        return False
+                    req.decision = "approved"
+                    return True
+                except TimeoutError:
+                    req.decision = "expired"
                     return False
                 finally:
                     confirmations.cancel(approval_id, session_id=session.session_id)
@@ -1713,11 +1760,14 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                         approval_id = None
                         if confirmations is not None:
                             snapshot = _confirmation_snapshot(event)
+                            deadline = time.monotonic() + approval_policy.APPROVAL_TTL
                             approval_id, fut = confirmations.create(session_id=session.session_id)
                             issued_call_ids.append(approval_id)
-                            pending[id(event)] = (event, approval_id, snapshot, fut)
+                            pending[id(event)] = (event, approval_id, snapshot, deadline, fut)
                         yield _sse("tool_confirm_required", {
                             "id": event.id, "approval_id": approval_id,
+                            "expires_in": approval_policy.APPROVAL_TTL,
+                            "question": confirm._message(event.name, event.args),
                             "name": event.name, "args": event.args,
                         })
                     elif isinstance(event, ToolCallEnd):
@@ -1745,9 +1795,9 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                     if await request.is_disconnected():
                         yield _sse("aborted", {})
                         break
-            except Exception as exc:  # noqa: BLE001
+            except Exception:
                 yield _sse("error", {
-                    "code": "internal", "message": str(exc),
+                    "code": "internal", "message": "The turn was interrupted. Verify any submitted operations.",
                 })
             finally:
                 # Free any confirmation futures left dangling (client
@@ -1840,7 +1890,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
 
         from . import mcp_bridge  # local: keeps the mcp import off test paths
 
-        mcp_url = _resolve_mcp_url(request, deps)
+        mcp_url = _local_mcp_url(deps)
         html = mcp_bridge.cache_get(mcp_url, uri)
         if html is None:
             try:
@@ -1848,14 +1898,14 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                     mcp_url, session.mcp_bearer or "",
                 ) as mcp_session:
                     html = await mcp_bridge.read_ui_resource(mcp_session, uri)
-            except mcp_bridge.UiResourceError as exc:
+            except mcp_bridge.UiResourceError:
                 return _json(
-                    {"error": "resource_unavailable", "message": str(exc)},
+                    {"error": "resource_unavailable"},
                     status=502,
                 )
-            except Exception as exc:  # noqa: BLE001
+            except Exception:
                 return _json(
-                    {"error": "mcp_unavailable", "message": str(exc)},
+                    {"error": "mcp_unavailable"},
                     status=502,
                 )
             mcp_bridge.cache_put(mcp_url, uri, html)
@@ -1878,6 +1928,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             "base-uri 'none'; "
             "frame-src 'none'; "
             "object-src 'none'; "
+            "sandbox allow-scripts; "
             "frame-ancestors 'self'"
         )
         response.headers["X-Frame-Options"] = "SAMEORIGIN"
@@ -1930,10 +1981,10 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         try:
             # The panel may never answer the server's confirmation form.
             async with mcp_bridge.open_session(
-                _resolve_mcp_url(request, deps), session.mcp_bearer or "",
+                _local_mcp_url(deps), session.mcp_bearer or "",
             ) as mcp_session:
                 result = await mcp_session.call_tool(name, args)
-        except Exception as exc:  # noqa: BLE001
+        except Exception:
             audit.emit(
                 "dashboard.panel_call",
                 tool=name, status="error",
@@ -1941,14 +1992,14 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
                 args=audit.compact_args(args),
             )
             return _json(
-                {"error": "tool_failed", "message": str(exc)}, status=502,
+                {"error": "tool_failed"}, status=502,
             )
 
         wire = mcp_bridge.call_result_to_wire(result)
         audit.emit(
             "dashboard.panel_call",
             tool=name,
-            status="error" if wire.get("isError") else "ok",
+            status="error" if wire.get("isError") else tool_outcome(wire.get("structuredContent")),
             duration_ms=round((time.monotonic() - start) * 1000, 1),
             client_id=session.client_id,
             args=audit.compact_args(args),
@@ -1956,6 +2007,7 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         return _json({"result": wire})
 
     return [
+        Route("/app/brand/{name}", brand_asset),
         Route("/app/login", login_get, methods=["GET"]),
         Route("/app/login", login_post, methods=["POST"]),
         Route("/app/sso", sso_start, methods=["GET"]),
@@ -1963,8 +2015,11 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         Route("/app/refresh", refresh_post, methods=["POST"]),
         Route("/app/logout", logout, methods=["POST"]),
         Route("/app/chat", chat_get, methods=["GET"]),
-        Route("/app/overview", overview_get, methods=["GET"]),
-        Route("/app/usage", usage_get, methods=["GET"]),
+        Route("/app/overview", console_page, methods=["GET"]),
+        Route("/app/operations", console_page, methods=["GET"]),
+        Route("/app/settings", console_page, methods=["GET"]),
+        Route("/app/api/inspect", inspect_read, methods=["POST"]),
+        Route("/app/usage", console_page, methods=["GET"]),
         Route("/app/tokens", tokens_get, methods=["GET"]),
         Route("/app/tokens", tokens_create, methods=["POST"]),
         Route("/app/tokens/revoke", tokens_revoke, methods=["POST"]),
@@ -2162,6 +2217,10 @@ def _resolve_mcp_url(request: Request, deps: DashboardDeps) -> str:
         scheme = forwarded_scheme(request, deps.trusted_proxies)
         host = forwarded_host(request, deps.trusted_proxies)
         return f"{scheme}://{host}/mcp"
+    return _local_mcp_url(deps)
+
+
+def _local_mcp_url(deps: DashboardDeps) -> str:
     if deps.mcp_local_url is not None:
         return deps.mcp_local_url
     import os as _os

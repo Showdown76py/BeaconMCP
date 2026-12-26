@@ -17,14 +17,14 @@ from __future__ import annotations
 import asyncio
 import json as _json
 import logging
-import sys
 import time
-import traceback
 import uuid
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Protocol, runtime_checkable
 
+from .. import audit
+from ..outcomes import tool_outcome
 from .conversations import Message, ToolCall
 
 _logger = logging.getLogger("beaconmcp.dashboard.chat")
@@ -102,7 +102,7 @@ class ToolCallStart:
 @dataclass
 class ToolCallEnd:
     id: str
-    status: str  # ok | error
+    status: str
     preview: str
     duration_ms: int
     # Set only when the tool declares an MCP Apps panel. Carries the
@@ -117,6 +117,21 @@ class ToolConfirmRequired:
     id: str
     name: str
     args: dict[str, Any]
+    decision: str = "unavailable"
+
+
+def denied_tool(reason: str) -> tuple[str, dict[str, str]]:
+    messages = {
+        "rejected": "You rejected this request.",
+        "expired": "The review expired.",
+        "invalidated": "The session or request changed during review.",
+        "unavailable": "An approval could not be collected.",
+    }
+    status = reason if reason in messages else "unavailable"
+    return status, {
+        "error": "user_rejected" if status == "rejected" else f"approval_{status}",
+        "message": messages[status] + " The tool was not run.",
+    }
 
 
 @dataclass
@@ -366,6 +381,10 @@ def panel_call_allowed(name: str, args: Any) -> bool:
         return False
     if name == "cluster_overview":
         return set(args) == {"include_storage"} and args["include_storage"] is True
+    if name == "proxmox_task_status":
+        from ..proxmox.client import valid_upid
+
+        return set(args) == {"node", "upid"} and valid_upid(args["node"], args["upid"])
     if name in _PANEL_READ_TOOLS:
         return True
     if name in _PANEL_CALL_EXEMPT:
@@ -508,6 +527,11 @@ def assemble_assistant_message(
     """Reduce a stream of events into ``(content, tool_calls, thinking)``."""
     content_parts: list[str] = []
     thinking_parts: list[str] = []
+    private_results = {
+        "ssh_run", "proxmox_run", "proxmox_vm_config", "proxmox_vm_create",
+        "proxmox_read_file", "proxmox_write_file", "proxmox_download_link",
+        "proxmox_upload_link", "proxmox_fetch_url", "proxmox_get_logs", "proxmox_logs_panel",
+    }
     pending: dict[str, ToolCall] = {}
     finished: list[ToolCall] = []
 
@@ -517,7 +541,7 @@ def assemble_assistant_message(
         elif isinstance(event, ThinkingDelta):
             thinking_parts.append(event.summary)
         elif isinstance(event, ToolCallStart):
-            tc = ToolCall(id=event.id, name=event.name, args=event.args, status="pending")
+            tc = ToolCall(id=event.id, name=event.name, args=audit.compact_args(event.args), status="unknown")
             pending[event.id] = tc
             finished.append(tc)
         elif isinstance(event, ToolCallEnd):
@@ -527,7 +551,7 @@ def assemble_assistant_message(
                 tc = ToolCall(id=event.id, name="?", args={})
                 finished.append(tc)
             tc.status = event.status
-            tc.preview = event.preview
+            tc.preview = None if tc.name in private_results else event.preview
             tc.duration_ms = event.duration_ms
             if isinstance(event.ui, dict):
                 # Only the URI is persisted, not the payload behind it. A
@@ -652,7 +676,6 @@ class GeminiChatEngine:
                 raise
             except Exception as e:  # noqa: BLE001
                 leaf = _unwrap_exception(e)
-                traceback.print_exception(e, file=sys.stderr)
 
                 if (
                     not yielded_any
@@ -663,12 +686,12 @@ class GeminiChatEngine:
                     attempt += 1
                     _logger.warning(
                         "gemini chat transient error (%s); retry %d/%d in %.1fs",
-                        leaf, attempt, len(backoffs), delay,
+                        type(leaf).__name__, attempt, len(backoffs), delay,
                     )
                     await asyncio.sleep(delay)
                     continue
 
-                _logger.error("gemini chat turn failed: %s", leaf, exc_info=False)
+                _logger.error("gemini chat turn failed: %s", type(leaf).__name__)
                 code, message = _classify_error(leaf, turn.model)
                 yield ErrorEvent(code=code, message=message)
                 return
@@ -676,8 +699,8 @@ class GeminiChatEngine:
     async def _run(self, turn: TurnInput) -> AsyncIterator[ChatEvent]:
         try:
             from google.genai import types  # type: ignore
-        except ImportError as e:
-            yield ErrorEvent(code="sdk_missing", message=str(e))
+        except ImportError:
+            yield ErrorEvent(code="sdk_missing", message="Install the required Python packages and restart BeaconMCP.")
             return
 
         tool_starts: dict[str, float] = {}
@@ -742,13 +765,12 @@ class GeminiChatEngine:
                 ui_resource_uri,
                 ui_resource_uris_by_tool,
             )
-        except ImportError as e:
-            yield ErrorEvent(code="sdk_missing", message=str(e))
+        except ImportError:
+            yield ErrorEvent(code="sdk_missing", message="Install the required Python packages and restart BeaconMCP.")
             return
 
         _logger.info(
-            "gemini chat: model=%s effort=%s mcp_url=%s",
-            turn.model, turn.effort, turn.mcp_url,
+            "gemini chat model=%s effort=%s", turn.model, turn.effort,
         )
 
         # ``open_session`` carries the bearer and timeouts on its httpx2
@@ -775,382 +797,365 @@ class GeminiChatEngine:
             )
             # Already initialized: returns the cached handshake result.
             init_result = await session.initialize()
-        except Exception as e:  # noqa: BLE001
-            # Whatever was entered before the failure is released here, we
-            # don't reach the ``async with stack`` below.
+        except Exception:
             await stack.aclose()
             yield ErrorEvent(
                 code="mcp_init_failed",
-                message=(
-                    f"Cannot connect to MCP ({turn.mcp_url}): {e}. "
-                    "Make sure BEACONMCP_DASHBOARD_PUBLIC_URL is "
-                    "not set when running in local mode."
-                ),
+                message="Could not open a local MCP session. Sign in again and check the server listener.",
             )
             return
 
         async with stack:
-                    # The MCP server ships a dynamic ``instructions`` string
-                    # describing which capabilities are currently active
-                    # (Proxmox N nodes / SSH N hosts / BMC N devices). Pass
-                    # it through as Gemini's system_instruction so the model
-                    # grounds its answers on what the server actually exposes
-                    # instead of hallucinating from tool-name shapes.
-                    server_instructions = _compose_system_instruction(
-                        (init_result.instructions or "").strip() or None
+            # The MCP server ships a dynamic ``instructions`` string
+            # describing which capabilities are currently active
+            # (Proxmox N nodes / SSH N hosts / BMC N devices). Pass
+            # it through as Gemini's system_instruction so the model
+            # grounds its answers on what the server actually exposes
+            # instead of hallucinating from tool-name shapes.
+            server_instructions = _compose_system_instruction(
+                (init_result.instructions or "").strip() or None
+            )
+
+            try:
+                tools_result = await session.list_tools()
+            except Exception:
+                yield ErrorEvent(
+                    code="mcp_list_tools_failed",
+                    message="Could not load tools for this session.",
+                )
+                return
+
+            mcp_tools = list(tools_result.tools or [])
+            if not mcp_tools:
+                yield ErrorEvent(
+                    code="mcp_no_tools",
+                    message=(
+                        "The MCP server exposes no tools. Check that "
+                        "the bearer is valid and that at least one "
+                        "capability (proxmox.nodes, ssh.hosts, or "
+                        "bmc.devices) is configured in beaconmcp.yaml."
+                    ),
+                )
+                return
+
+            # tool name -> ui:// panel, from each tool's _meta.ui.
+            # Read once per turn; the tool list does not change
+            # under us mid-turn.
+            panel_uris = ui_resource_uris_by_tool(mcp_tools)
+
+            function_decls = [
+                _mcp_tool_to_declaration(t, types) for t in mcp_tools
+            ]
+            tools_cfg = [types.Tool(function_declarations=function_decls)]
+
+            # Gemini web access: enable built-in Google Search on
+            # Gemini 3+ only. 2.5 models do not reliably support
+            # multi-tool combination in this request path.
+            if _is_gemini_3(turn.model):
+                web_tool = _build_google_search_tool(types)
+                if web_tool is not None:
+                    tools_cfg.append(web_tool)
+
+            config_kwargs: dict[str, Any] = {
+                "system_instruction": server_instructions,
+                "thinking_config": thinking,
+                "tools": tools_cfg,
+                "automatic_function_calling": (
+                    types.AutomaticFunctionCallingConfig(disable=True)
+                ),
+            }
+
+            # Ask Gemini to include server-side tool invocation parts
+            # (tool_call/tool_response) in streamed chunks so the UI
+            # can display web-search calls like regular tool cards.
+            tool_config_cls = getattr(types, "ToolConfig", None)
+            if tool_config_cls is not None:
+                try:
+                    config_kwargs["tool_config"] = tool_config_cls(
+                        include_server_side_tool_invocations=True,
+                    )
+                except TypeError:
+                    config_kwargs[
+                        "include_server_side_tool_invocations"
+                    ] = True
+
+            try:
+                config = types.GenerateContentConfig(**config_kwargs)
+            except TypeError:
+                config_kwargs.pop(
+                    "include_server_side_tool_invocations", None,
+                )
+                config = types.GenerateContentConfig(**config_kwargs)
+
+            client = self._ensure_client()
+
+            current_contents = list(contents)
+            for round_idx in range(_MAX_TOOL_ROUNDS):
+                stream = await client.aio.models.generate_content_stream(
+                    model=turn.model,
+                    contents=current_contents,
+                    config=config,
+                )
+
+                model_parts: list = []
+                fc_invocations: list = []  # (fc_part, fc, fc_id, args)
+                emitted_visible_text_this_round = False
+                last_usage: Any = None
+                async for chunk in stream:
+                    um = getattr(chunk, "usage_metadata", None)
+                    if um is not None:
+                        # Only the final chunk carries totals for
+                        # the stream; earlier chunks may surface
+                        # partial data. Keep overwriting so we
+                        # land on the last value.
+                        last_usage = um
+                    for part in _iter_parts(chunk):
+                        text = getattr(part, "text", None)
+                        if text:
+                            if getattr(part, "thought", False):
+                                yield ThinkingDelta(summary=text)
+                            else:
+                                if emitted_visible_text and not emitted_visible_text_this_round:
+                                    # Tool rounds often produce a short
+                                    # sentence before each call; insert
+                                    # a paragraph break so they don't
+                                    # visually collapse into one blob.
+                                    yield TextDelta(text="\n\n")
+                                    model_parts.append(types.Part(text="\n\n"))
+                                yield TextDelta(text=text)
+                                emitted_visible_text = True
+                                emitted_visible_text_this_round = True
+                            model_parts.append(
+                                types.Part(
+                                    text=text,
+                                    thought=bool(
+                                        getattr(part, "thought", False)
+                                    ),
+                                )
+                            )
+
+                        fc = getattr(part, "function_call", None)
+                        if fc:
+                            fc_id = (
+                                getattr(fc, "id", None)
+                                or f"fc_{len(seen_tool_ids)}"
+                            )
+                            args = dict(getattr(fc, "args", None) or {})
+                            fc_invocations.append((part, fc, fc_id, args))
+
+                        # Server-side built-in tool invocation
+                        # (e.g. Google Search). These are emitted by
+                        # Gemini when include_server_side_tool_invocations
+                        # is enabled and should be rendered as regular
+                        # tool cards in the dashboard.
+                        tc = getattr(part, "tool_call", None)
+                        if tc:
+                            tc_id = (
+                                getattr(tc, "id", None)
+                                or f"tc_{len(seen_tool_ids)}"
+                            )
+                            if tc_id not in seen_tool_ids:
+                                seen_tool_ids.add(tc_id)
+                                tool_starts[tc_id] = time.monotonic()
+                                tool_name = _tool_name_from_server_tool_type(
+                                    getattr(tc, "tool_type", None),
+                                )
+                                server_tool_name_by_id[tc_id] = tool_name
+                                raw_args = _normalize_json_like(
+                                    getattr(tc, "args", None)
+                                )
+                                args = raw_args if isinstance(raw_args, dict) else {}
+                                yield ToolCallStart(
+                                    id=tc_id,
+                                    name=tool_name,
+                                    args=args,
+                                )
+                            model_parts.append(part)
+
+                        tr = getattr(part, "tool_response", None)
+                        if tr:
+                            tr_id = getattr(tr, "id", None) or ""
+                            tr_id = str(tr_id) if tr_id else f"tr_{len(seen_tool_ids)}"
+                            tool_name = server_tool_name_by_id.get(tr_id)
+                            if not tool_name:
+                                tool_name = _tool_name_from_server_tool_type(
+                                    getattr(tr, "tool_type", None),
+                                )
+                            payload = _normalize_json_like(
+                                getattr(tr, "response", None)
+                            )
+                            if tr_id not in seen_tool_ids:
+                                # If we only got a response part, still
+                                # synthesize a start card so the timeline
+                                # remains coherent.
+                                seen_tool_ids.add(tr_id)
+                                yield ToolCallStart(
+                                    id=tr_id,
+                                    name=tool_name,
+                                    args={},
+                                )
+                            start = tool_starts.pop(tr_id, time.monotonic())
+                            status = "error" if _tool_response_is_error(payload) else "ok"
+                            yield ToolCallEnd(
+                                id=tr_id,
+                                status=status,
+                                preview=_short_preview(payload),
+                                duration_ms=int((time.monotonic() - start) * 1000),
+                            )
+                            model_parts.append(part)
+
+                if last_usage is not None:
+                    usage_total_prompt += int(
+                        getattr(last_usage, "prompt_token_count", 0) or 0
+                    )
+                    usage_total_cached += int(
+                        getattr(last_usage, "cached_content_token_count", 0) or 0
+                    )
+                    usage_total_output += int(
+                        getattr(last_usage, "candidates_token_count", 0) or 0
                     )
 
-                    try:
-                        tools_result = await session.list_tools()
-                    except Exception as e:  # noqa: BLE001
-                        yield ErrorEvent(
-                            code="mcp_list_tools_failed",
-                            message=f"MCP list_tools failed: {e}",
-                        )
-                        return
-
-                    mcp_tools = list(tools_result.tools or [])
-                    if not mcp_tools:
-                        yield ErrorEvent(
-                            code="mcp_no_tools",
-                            message=(
-                                "The MCP server exposes no tools. Check that "
-                                "the bearer is valid and that at least one "
-                                "capability (proxmox.nodes, ssh.hosts, or "
-                                "bmc.devices) is configured in beaconmcp.yaml."
-                            ),
-                        )
-                        return
-
-                    # tool name -> ui:// panel, from each tool's _meta.ui.
-                    # Read once per turn; the tool list does not change
-                    # under us mid-turn.
-                    panel_uris = ui_resource_uris_by_tool(mcp_tools)
-
-                    function_decls = [
-                        _mcp_tool_to_declaration(t, types) for t in mcp_tools
-                    ]
-                    tools_cfg = [types.Tool(function_declarations=function_decls)]
-
-                    # Gemini web access: enable built-in Google Search on
-                    # Gemini 3+ only. 2.5 models do not reliably support
-                    # multi-tool combination in this request path.
-                    if _is_gemini_3(turn.model):
-                        web_tool = _build_google_search_tool(types)
-                        if web_tool is not None:
-                            tools_cfg.append(web_tool)
-
-                    config_kwargs: dict[str, Any] = {
-                        "system_instruction": server_instructions,
-                        "thinking_config": thinking,
-                        "tools": tools_cfg,
-                        "automatic_function_calling": (
-                            types.AutomaticFunctionCallingConfig(disable=True)
-                        ),
-                    }
-
-                    # Ask Gemini to include server-side tool invocation parts
-                    # (tool_call/tool_response) in streamed chunks so the UI
-                    # can display web-search calls like regular tool cards.
-                    tool_config_cls = getattr(types, "ToolConfig", None)
-                    if tool_config_cls is not None:
-                        try:
-                            config_kwargs["tool_config"] = tool_config_cls(
-                                include_server_side_tool_invocations=True,
-                            )
-                        except TypeError:
-                            config_kwargs[
-                                "include_server_side_tool_invocations"
-                            ] = True
-
-                    try:
-                        config = types.GenerateContentConfig(**config_kwargs)
-                    except TypeError:
-                        config_kwargs.pop(
-                            "include_server_side_tool_invocations", None,
-                        )
-                        config = types.GenerateContentConfig(**config_kwargs)
-
-                    client = self._ensure_client()
-
-                    current_contents = list(contents)
-                    for round_idx in range(_MAX_TOOL_ROUNDS):
-                        stream = await client.aio.models.generate_content_stream(
-                            model=turn.model,
-                            contents=current_contents,
-                            config=config,
-                        )
-
-                        model_parts: list = []
-                        fc_invocations: list = []  # (fc_part, fc, fc_id, args)
-                        emitted_visible_text_this_round = False
-                        last_usage: Any = None
-                        async for chunk in stream:
-                            um = getattr(chunk, "usage_metadata", None)
-                            if um is not None:
-                                # Only the final chunk carries totals for
-                                # the stream; earlier chunks may surface
-                                # partial data. Keep overwriting so we
-                                # land on the last value.
-                                last_usage = um
-                            for part in _iter_parts(chunk):
-                                text = getattr(part, "text", None)
-                                if text:
-                                    if getattr(part, "thought", False):
-                                        yield ThinkingDelta(summary=text)
-                                    else:
-                                        if emitted_visible_text and not emitted_visible_text_this_round:
-                                            # Tool rounds often produce a short
-                                            # sentence before each call; insert
-                                            # a paragraph break so they don't
-                                            # visually collapse into one blob.
-                                            yield TextDelta(text="\n\n")
-                                            model_parts.append(types.Part(text="\n\n"))
-                                        yield TextDelta(text=text)
-                                        emitted_visible_text = True
-                                        emitted_visible_text_this_round = True
-                                    model_parts.append(
-                                        types.Part(
-                                            text=text,
-                                            thought=bool(
-                                                getattr(part, "thought", False)
-                                            ),
-                                        )
-                                    )
-
-                                fc = getattr(part, "function_call", None)
-                                if fc:
-                                    fc_id = (
-                                        getattr(fc, "id", None)
-                                        or f"fc_{len(seen_tool_ids)}"
-                                    )
-                                    args = dict(getattr(fc, "args", None) or {})
-                                    fc_invocations.append((part, fc, fc_id, args))
-
-                                # Server-side built-in tool invocation
-                                # (e.g. Google Search). These are emitted by
-                                # Gemini when include_server_side_tool_invocations
-                                # is enabled and should be rendered as regular
-                                # tool cards in the dashboard.
-                                tc = getattr(part, "tool_call", None)
-                                if tc:
-                                    tc_id = (
-                                        getattr(tc, "id", None)
-                                        or f"tc_{len(seen_tool_ids)}"
-                                    )
-                                    if tc_id not in seen_tool_ids:
-                                        seen_tool_ids.add(tc_id)
-                                        tool_starts[tc_id] = time.monotonic()
-                                        tool_name = _tool_name_from_server_tool_type(
-                                            getattr(tc, "tool_type", None),
-                                        )
-                                        server_tool_name_by_id[tc_id] = tool_name
-                                        raw_args = _normalize_json_like(
-                                            getattr(tc, "args", None)
-                                        )
-                                        args = raw_args if isinstance(raw_args, dict) else {}
-                                        yield ToolCallStart(
-                                            id=tc_id,
-                                            name=tool_name,
-                                            args=args,
-                                        )
-                                    model_parts.append(part)
-
-                                tr = getattr(part, "tool_response", None)
-                                if tr:
-                                    tr_id = getattr(tr, "id", None) or ""
-                                    tr_id = str(tr_id) if tr_id else f"tr_{len(seen_tool_ids)}"
-                                    tool_name = server_tool_name_by_id.get(tr_id)
-                                    if not tool_name:
-                                        tool_name = _tool_name_from_server_tool_type(
-                                            getattr(tr, "tool_type", None),
-                                        )
-                                    payload = _normalize_json_like(
-                                        getattr(tr, "response", None)
-                                    )
-                                    if tr_id not in seen_tool_ids:
-                                        # If we only got a response part, still
-                                        # synthesize a start card so the timeline
-                                        # remains coherent.
-                                        seen_tool_ids.add(tr_id)
-                                        yield ToolCallStart(
-                                            id=tr_id,
-                                            name=tool_name,
-                                            args={},
-                                        )
-                                    start = tool_starts.pop(tr_id, time.monotonic())
-                                    status = "error" if _tool_response_is_error(payload) else "ok"
-                                    yield ToolCallEnd(
-                                        id=tr_id,
-                                        status=status,
-                                        preview=_short_preview(payload),
-                                        duration_ms=int((time.monotonic() - start) * 1000),
-                                    )
-                                    model_parts.append(part)
-
-                        if last_usage is not None:
-                            usage_total_prompt += int(
-                                getattr(last_usage, "prompt_token_count", 0) or 0
-                            )
-                            usage_total_cached += int(
-                                getattr(last_usage, "cached_content_token_count", 0) or 0
-                            )
-                            usage_total_output += int(
-                                getattr(last_usage, "candidates_token_count", 0) or 0
-                            )
-
-                        if not fc_invocations:
-                            yield UsageAccumulated(
-                                model=turn.model,
-                                prompt_tokens=usage_total_prompt,
-                                cached_tokens=usage_total_cached,
-                                output_tokens=usage_total_output,
-                            )
-                            return  # model is done
-
-                        selected_fc = fc_invocations[:_MAX_FUNCTION_CALLS_PER_ROUND]
-                        if len(fc_invocations) > len(selected_fc):
-                            _logger.info(
-                                "gemini chat: model emitted %d function calls in one round; "
-                                "executing %d to preserve text/tool interleaving",
-                                len(fc_invocations),
-                                len(selected_fc),
-                            )
-                        model_parts.extend(fc_part for fc_part, _fc, _fc_id, _args in selected_fc)
-
-                        current_contents.append(
-                            types.Content(role="model", parts=model_parts)
-                        )
-
-                        response_parts: list = []
-                        for _fc_part, fc, _provider_id, args in selected_fc:
-                            fc_id = uuid.uuid4().hex
-                            name = getattr(fc, "name", "")
-                            seen_tool_ids.add(fc_id)
-                            tool_starts[fc_id] = time.monotonic()
-                            yield ToolCallStart(
-                                id=fc_id,
-                                name=name or "?",
-                                args=args,
-                            )
-                            start = tool_starts.pop(fc_id, time.monotonic())
-
-                            approved = True
-                            needs_confirmation = _tool_call_requires_confirmation(name, args)
-                            if needs_confirmation:
-                                req = ToolConfirmRequired(
-                                    id=fc_id, name=name, args=args,
-                                )
-                                yield req  # UI shows approve/reject buttons
-                                if turn.confirm_tool is None:
-                                    # No callback wired -> auto-reject so
-                                    # the engine never runs the tool without
-                                    # an explicit green light.
-                                    approved = False
-                                else:
-                                    try:
-                                        approved = (await turn.confirm_tool(req)) is True
-                                    except asyncio.CancelledError:
-                                        raise
-                                    except Exception:  # noqa: BLE001
-                                        approved = False
-
-                            if not approved:
-                                payload = {
-                                    "error": "user_rejected",
-                                    "message": (
-                                        "The user rejected this tool call "
-                                        "from the dashboard."
-                                    ),
-                                }
-                                status = "rejected"
-                                duration = int(
-                                    (time.monotonic() - start) * 1000
-                                )
-                                yield ToolCallEnd(
-                                    id=fc_id, status=status,
-                                    preview=_short_preview(payload),
-                                    duration_ms=duration,
-                                )
-                                response_parts.append(
-                                    types.Part(
-                                        function_response=types.FunctionResponse(
-                                            id=getattr(fc, "id", None),
-                                            name=name,
-                                            response=payload,
-                                        )
-                                    )
-                                )
-                                continue
-
-                            ui: dict[str, Any] | None = None
-                            try:
-                                result = await relay.call(
-                                    session, name, args, approved=needs_confirmation and approved,
-                                )
-                                payload = _mcp_call_result_to_response(result)
-                                status = (
-                                    "error"
-                                    if result.is_error
-                                    else "ok"
-                                )
-                                # A result-level _meta.ui wins over the one
-                                # the tool declared, per the Apps spec.
-                                uri = (
-                                    ui_resource_uri(getattr(result, "meta", None))
-                                    or panel_uris.get(name)
-                                )
-                                if uri and status == "ok":
-                                    ui = {
-                                        "resourceUri": uri,
-                                        "result": call_result_to_wire(result),
-                                    }
-                            except Exception as e:  # noqa: BLE001
-                                payload = {"error": str(e)}
-                                status = "error"
-                            duration = int((time.monotonic() - start) * 1000)
-
-                            yield ToolCallEnd(
-                                id=fc_id, status=status,
-                                preview=_short_preview(payload),
-                                duration_ms=duration,
-                                ui=ui,
-                            )
-
-                            response_parts.append(
-                                types.Part(
-                                    function_response=types.FunctionResponse(
-                                        id=getattr(fc, "id", None),
-                                        name=name,
-                                        response=(
-                                            payload
-                                            if isinstance(payload, dict)
-                                            else {"result": payload}
-                                        ),
-                                    )
-                                )
-                            )
-
-                        current_contents.append(
-                            types.Content(role="user", parts=response_parts)
-                        )
-
-                    # Even though we couldn't finish, tokens WERE burned
-                    # across the rounds; surface them so the client is
-                    # charged for what actually hit Google.
+                if not fc_invocations:
                     yield UsageAccumulated(
                         model=turn.model,
                         prompt_tokens=usage_total_prompt,
                         cached_tokens=usage_total_cached,
                         output_tokens=usage_total_output,
                     )
-                    yield ErrorEvent(
-                        code="tool_loop_limit",
-                        message=(
-                            f"The tool-call loop exceeded {_MAX_TOOL_ROUNDS} "
-                            "rounds without a final reply."
-                        ),
+                    return  # model is done
+
+                selected_fc = fc_invocations[:_MAX_FUNCTION_CALLS_PER_ROUND]
+                if len(fc_invocations) > len(selected_fc):
+                    _logger.info(
+                        "gemini chat: model emitted %d function calls in one round; "
+                        "executing %d to preserve text/tool interleaving",
+                        len(fc_invocations),
+                        len(selected_fc),
                     )
+                model_parts.extend(fc_part for fc_part, _fc, _fc_id, _args in selected_fc)
+
+                current_contents.append(
+                    types.Content(role="model", parts=model_parts)
+                )
+
+                response_parts: list = []
+                for _fc_part, fc, _provider_id, args in selected_fc:
+                    fc_id = uuid.uuid4().hex
+                    name = getattr(fc, "name", "")
+                    seen_tool_ids.add(fc_id)
+                    tool_starts[fc_id] = time.monotonic()
+                    yield ToolCallStart(
+                        id=fc_id,
+                        name=name or "?",
+                        args=args,
+                    )
+                    start = tool_starts.pop(fc_id, time.monotonic())
+
+                    approved = True
+                    needs_confirmation = _tool_call_requires_confirmation(name, args)
+                    if needs_confirmation:
+                        req = ToolConfirmRequired(
+                            id=fc_id, name=name, args=args,
+                        )
+                        yield req  # UI shows approve/reject buttons
+                        if turn.confirm_tool is None:
+                            # No callback wired -> auto-reject so
+                            # the engine never runs the tool without
+                            # an explicit green light.
+                            approved = False
+                        else:
+                            try:
+                                approved = (await turn.confirm_tool(req)) is True
+                            except asyncio.CancelledError:
+                                raise
+                            except Exception:  # noqa: BLE001
+                                approved = False
+
+                    if not approved:
+                        status, payload = denied_tool(req.decision)
+                        duration = int(
+                            (time.monotonic() - start) * 1000
+                        )
+                        yield ToolCallEnd(
+                            id=fc_id, status=status,
+                            preview=_short_preview(payload),
+                            duration_ms=duration,
+                        )
+                        response_parts.append(
+                            types.Part(
+                                function_response=types.FunctionResponse(
+                                    id=getattr(fc, "id", None),
+                                    name=name,
+                                    response=payload,
+                                )
+                            )
+                        )
+                        continue
+
+                    ui: dict[str, Any] | None = None
+                    try:
+                        result = await relay.call(
+                            session, name, args, approved=needs_confirmation and approved,
+                        )
+                        payload = _mcp_call_result_to_response(result)
+                        status = payload.get("outcome", "error" if result.is_error else "ok")
+                        # A result-level _meta.ui wins over the one
+                        # the tool declared, per the Apps spec.
+                        uri = (
+                            ui_resource_uri(getattr(result, "meta", None))
+                            or panel_uris.get(name)
+                        )
+                        if uri and status in ("ok", "partial"):
+                            ui = {
+                                "resourceUri": uri,
+                                "result": call_result_to_wire(result),
+                            }
+                    except Exception:
+                        payload = {"error": "transport_failure", "message": "Outcome unknown. Check the target before retrying."}
+                        status = "unknown"
+                    duration = int((time.monotonic() - start) * 1000)
+
+                    yield ToolCallEnd(
+                        id=fc_id, status=status,
+                        preview=_short_preview(payload),
+                        duration_ms=duration,
+                        ui=ui,
+                    )
+
+                    response_parts.append(
+                        types.Part(
+                            function_response=types.FunctionResponse(
+                                id=getattr(fc, "id", None),
+                                name=name,
+                                response=(
+                                    payload
+                                    if isinstance(payload, dict)
+                                    else {"result": payload}
+                                ),
+                            )
+                        )
+                    )
+
+                current_contents.append(
+                    types.Content(role="user", parts=response_parts)
+                )
+
+            # Even though we couldn't finish, tokens WERE burned
+            # across the rounds; surface them so the client is
+            # charged for what actually hit Google.
+            yield UsageAccumulated(
+                model=turn.model,
+                prompt_tokens=usage_total_prompt,
+                cached_tokens=usage_total_cached,
+                output_tokens=usage_total_output,
+            )
+            yield ErrorEvent(
+                code="tool_loop_limit",
+                message=(
+                    f"The tool-call loop exceeded {_MAX_TOOL_ROUNDS} "
+                    "rounds without a final reply."
+                ),
+            )
 
     async def title(self, *, model: str, user_text: str) -> str | None:
         try:
@@ -1262,6 +1267,9 @@ def _mcp_call_result_to_response(result: Any) -> dict:
     structured = result.structured_content
     if structured is not None:
         out["structured"] = structured
+        out["outcome"] = "error" if result.is_error else tool_outcome(structured)
+        if out["outcome"] in ("error", "timeout", "cancelled"):
+            out["error"] = True
     return out
 
 
@@ -1385,12 +1393,7 @@ def _is_transient_error(exc: BaseException) -> bool:
 
 
 def _classify_error(exc: BaseException, model: str) -> tuple[str, str]:
-    """Map a leaf exception to a short user-facing (code, message).
-
-    The dashboard UI renders the message verbatim, so it must be concise
-    and actionable in French. Full technical detail lands in journalctl
-    via the stderr traceback dump.
-    """
+    """Keep upstream diagnostics out of chat and the user interface."""
     name = type(exc).__name__
     msg = str(exc)
 
@@ -1405,8 +1408,7 @@ def _classify_error(exc: BaseException, model: str) -> tuple[str, str]:
                     f"Your Gemini key does not have access to {model} "
                     "(Google allowlist required for preview models). Switch "
                     "to gemini-3.6-flash or gemini-3.5-flash-lite via the "
-                    "dropdown in the bottom-left — those are GA and "
-                    "available on every AI Studio key."
+                    "model picker if your account has access."
                 ),
             )
         return (
@@ -1438,10 +1440,8 @@ def _classify_error(exc: BaseException, model: str) -> tuple[str, str]:
         return (
             "upstream_internal",
             (
-                f"Gemini returned a 500 INTERNAL error on {model} after "
-                "several retries. This is on Google's side. Wait 10–20 s "
-                "and resend your message; if it persists, switch to another "
-                "model."
+                f"Gemini returned a 500 INTERNAL error on {model}. "
+                "Check any submitted operations before sending another request."
             ),
         )
 
@@ -1461,12 +1461,12 @@ def _classify_error(exc: BaseException, model: str) -> tuple[str, str]:
         )
 
     # Default: include the exception name to help future triage.
-    return ("gemini_error", f"{name}: {msg}")
+    return ("gemini_error", f"Gemini request failed ({name}). Check the server configuration.")
 
 
 def _short_preview(payload: Any, *, limit: int = 500) -> str:
-    if isinstance(payload, dict) and "result" in payload:
-        payload = payload["result"]
+    if isinstance(payload, dict):
+        payload = payload.get("structured", payload.get("result", payload))
     if isinstance(payload, (dict, list)):
         text = _json.dumps(payload, ensure_ascii=False)[:limit]
         return text

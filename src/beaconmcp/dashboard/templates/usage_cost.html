@@ -1,42 +1,47 @@
-{% extends "base.html" %}
-{% block title %}Usage & Cost · BeaconMCP{% endblock %}
-{% block body_class %}tokens-page console-page{% endblock %}
-{% block body %}
-{% set console_view = "usage" %}
-{% include "console_nav.html" %}
-<main class="console-wrap" id="console-view" data-console-view="usage">
-  <header class="console-header">
-    <div>
-      <h1>Usage &amp; cost</h1>
-      <p>Estimated Gemini costs for your signed-in client, not an invoice.</p>
-    </div>
-    <button type="button" class="console-refresh" id="console-refresh">Refresh</button>
-  </header>
-  <p class="console-status" id="console-status" role="status">Waiting for usage data…</p>
-  <noscript>JavaScript is required to load the latest usage values.</noscript>
-  <div id="console-content" hidden>
-    <div class="console-usage-grid">
-      <section class="console-section">
-        <h2>Current 5-hour session</h2>
-        <p class="console-muted">A session opens with the first request after an idle period.</p>
-        <dl class="console-usage-amounts">
-          <div><dt>Reported spend</dt><dd id="spent-5h">—</dd></div>
-          <div><dt>Limit reported by server</dt><dd id="limit-5h">—</dd></div>
-        </dl>
-        <p id="usage-5h-note" class="console-muted"></p>
-      </section>
-      <section class="console-section">
-        <h2>Rolling 7 days</h2>
-        <p class="console-muted">Sum over the last seven days.</p>
-        <dl class="console-usage-amounts">
-          <div><dt>Reported spend</dt><dd id="spent-week">—</dd></div>
-          <div><dt>Limit reported by server</dt><dd id="limit-week">—</dd></div>
-        </dl>
-        <p id="usage-week-note" class="console-muted"></p>
-      </section>
-    </div>
-    <p class="console-muted">A zero limit means no cap is reported for that window. If usage tracking is disabled, the server returns zeros. These figures do not verify how a deployment enforces its configured limits.</p>
+{% extends "console.html" %}
+{% set caption = "Usage & cost" %}
+{% set refreshable = tracking %}
+{% block content %}
+<section class="console-section">
+  <div class="section-head">
+    <h2>Gemini</h2>
+    <span class="summary">{% if not chat_enabled %}No API key{% elif remote_mode %}Unsupported mode{% else %}Key configured{% endif %}</span>
   </div>
-</main>
-<script src="/app/static/console.js?v={{ asset_v }}"></script>
+  {% if not chat_enabled %}
+    <p>To enable the assistant, set <code>GEMINI_API_KEY</code> in the server environment and restart BeaconMCP. Infrastructure views work independently.</p>
+  {% elif remote_mode %}
+    <p class="notice error">Chat requires local MCP mode. Set <code>BEACONMCP_DASHBOARD_MCP_MODE=local</code> and restart the service.</p>
+  {% else %}
+    <p>Only assistant conversations use the configured key. <a href="/app/chat">Open assistant</a></p>
+  {% endif %}
+</section>
+{% if tracking %}
+<section id="console-content" hidden class="console-section">
+  <h2>Estimated spend</h2>
+  <p class="console-muted">Recorded Gemini turns for {{ client_name }} in US dollars. Check the provider for actual charges.</p>
+  {% for key, name, description in [
+      ('5h', 'Five-hour window', 'Starts on the first turn after the previous window closes.'),
+      ('week', 'Last seven days', 'Moves forward with each check.')
+  ] %}
+  <section class="budget">
+    <div><h3>{{ name }}</h3><span class="console-muted">{{ description }}</span></div>
+    <div>
+      <dl>
+        <div><dt>Spent</dt><dd id="spent-{{ key }}"></dd></div>
+        <div><dt>Limit</dt><dd id="limit-{{ key }}"></dd></div>
+      </dl>
+      <progress hidden id="budget-{{ key }}" aria-label="{{ name }} usage"></progress>
+      <p id="usage-{{ key }}-note" class="console-muted"></p>
+    </div>
+  </section>
+  {% endfor %}
+  <p class="console-muted">Limits apply when starting a turn. In-flight requests can take the estimate over a limit.</p>
+</section>
+{% else %}
+  <p class="notice">Usage tracking is off. No spending figures or budget checks are available.</p>
+{% endif %}
+<details class="runbook">
+  <summary>Configure a budget</summary>
+  <p>Set <code>features.dashboard.limit_5h_usd</code> and <code>features.dashboard.limit_week_usd</code> to positive dollar amounts. Zero removes the corresponding cap. Validate the configuration and restart BeaconMCP.</p>
+</details>
 {% endblock %}

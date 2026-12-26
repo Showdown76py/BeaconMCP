@@ -1,11 +1,59 @@
-// Apply theme preference before first paint to avoid flash.
-// Loaded synchronously from <head> so it blocks rendering until done.
-(function() {
-  try {
-    var raw = localStorage.getItem("beaconmcp-ui-state");
-    var s = raw ? JSON.parse(raw) : {};
-    var t = s.theme || "auto";
-    var dark = t === "dark" || (t === "auto" && window.matchMedia("(prefers-color-scheme: dark)").matches);
-    document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
-  } catch (e) {}
+(function () {
+  "use strict";
+  const key = "beaconmcp-ui-state";
+  const dark = window.matchMedia("(prefers-color-scheme: dark)");
+  const narrow = window.matchMedia("(max-width: 52rem)");
+  const root = document.documentElement;
+  let mode = "auto";
+
+  function preferences() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(key));
+      return saved && typeof saved === "object" && !Array.isArray(saved) ? saved : {};
+    } catch { return {}; }
+  }
+
+  function apply(value) {
+    mode = ["light", "dark"].includes(value) ? value : "auto";
+    root.dataset.theme = mode === "auto" ? (dark.matches ? "dark" : "light") : mode;
+    const select = document.getElementById("theme-mode");
+    if (select) select.value = mode;
+  }
+
+  apply(preferences().theme);
+  dark.addEventListener("change", () => apply(mode));
+  window.addEventListener("storage", (event) => {
+    if (event.key === key || event.key === null) apply(preferences().theme);
+  });
+  document.addEventListener("DOMContentLoaded", () => {
+    const select = document.getElementById("theme-mode");
+    if (select) {
+      document.getElementById("theme-control").hidden = false;
+      select.value = mode;
+      select.addEventListener("change", () => {
+        apply(select.value);
+        try { localStorage.setItem(key, JSON.stringify({ ...preferences(), theme: mode })); } catch {}
+      });
+    }
+    const menu = document.getElementById("navigation");
+    const toggle = document.getElementById("menu-toggle");
+    if (!menu || !toggle) return;
+
+    function display(open) {
+      toggle.hidden = !narrow.matches;
+      toggle.setAttribute("aria-expanded", String(open));
+      menu.hidden = narrow.matches && !open;
+    }
+
+    display(false);
+    narrow.addEventListener("change", () => display(false));
+    toggle.addEventListener("click", () => display(menu.hidden));
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && narrow.matches && !menu.hidden) {
+        display(false);
+        toggle.focus();
+      }
+    });
+    document.querySelector(".skip").addEventListener("click", () => display(false));
+  });
 })();

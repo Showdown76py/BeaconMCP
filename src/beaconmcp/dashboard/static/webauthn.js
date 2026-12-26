@@ -1,13 +1,11 @@
-// Minimal WebAuthn plumbing shared by the dashboard auth pages.
-//
-// The server speaks base64url (that's what py_webauthn's options_to_json
-// emits and what its verifiers parse); the browser API speaks ArrayBuffer.
-// Everything here is that translation, plus the two ceremony wrappers.
 window.BeaconPasskeys = (function() {
   "use strict";
 
   function supported() {
-    return !!(window.PublicKeyCredential && navigator.credentials &&
+    // a secure loopback IP still isn't a valid rp domain
+    const host = window.location.hostname;
+    if (host.includes(":") || /^([0-9]+\.){3}[0-9]+$/.test(host)) return false;
+    return !!(window.isSecureContext && window.PublicKeyCredential && navigator.credentials &&
               navigator.credentials.create && navigator.credentials.get);
   }
 
@@ -36,7 +34,6 @@ window.BeaconPasskeys = (function() {
     });
   }
 
-  // navigator.credentials.create() — returns a JSON-safe attestation.
   function register(options) {
     var publicKey = Object.assign({}, options);
     publicKey.challenge = b64urlToBuf(options.challenge);
@@ -68,7 +65,6 @@ window.BeaconPasskeys = (function() {
     });
   }
 
-  // navigator.credentials.get() — returns a JSON-safe assertion.
   function authenticate(options) {
     var publicKey = Object.assign({}, options);
     publicKey.challenge = b64urlToBuf(options.challenge);
@@ -92,23 +88,57 @@ window.BeaconPasskeys = (function() {
     });
   }
 
-  // The browser throws opaque DOMExceptions; turn the ones users actually
-  // hit into something actionable and let the rest through as-is.
   function describeError(err) {
     if (!err) return "Passkey request failed.";
-    if (err.name === "NotAllowedError") {
+    if (err.name === "AbortError" || err.name === "NotAllowedError") {
       return "Passkey prompt cancelled or timed out.";
     }
     if (err.name === "InvalidStateError") {
       return "This device already has a passkey registered for this client.";
     }
     if (err.name === "SecurityError") {
-      return "Passkeys need a secure origin (HTTPS or localhost).";
+      return "Use the server’s usual HTTPS hostname or localhost for passkeys.";
     }
-    return err.message || String(err);
+    if (err.name === "TypeError") return "Could not complete the passkey request. Try again.";
+    if (err.message === "csrf") return "This page expired. Reload it to try again.";
+    return err.message || "Passkey request failed. Try again.";
+  }
+
+  async function post(url, body, csrf) {
+    const headers = { "Content-Type": "application/json", "X-BeaconMCP-Mode": "json" };
+    if (csrf) headers["X-CSRF-Token"] = csrf;
+    const response = await fetch(url, {
+      method: "POST", credentials: "same-origin", redirect: "error", headers,
+      body: JSON.stringify(body),
+    });
+    const data = await response.json().catch(() => null);
+    if (!response.ok || !data || data.error || data.ok === false) {
+      throw new Error(data?.error || "Passkey request failed. Try again.");
+    }
+    return data;
+  }
+
+  async function complete(prompt, base, start, finish, csrf) {
+    const { state, options } = await post(base + "/options", start, csrf);
+    if (!state || !options?.challenge) throw new Error("Missing passkey challenge. Try again.");
+    const credential = await prompt(options);
+    const result = await post(base + "/verify", { ...finish, state, credential }, csrf);
+    if (result.ok !== true) throw new Error("Passkey verification failed. Try again.");
+    return result;
+  }
+
+  function signIn(base, start, finish, csrf) {
+    return complete(authenticate, base, start, finish, csrf);
+  }
+
+  async function enroll(base, body, csrf) {
+    const result = await complete(register, base, body, body, csrf);
+    if (!result.passkey) throw new Error("Registration could not be confirmed.");
+    return result.passkey;
   }
 
   return {
+    signIn, enroll,
     supported: supported,
     register: register,
     authenticate: authenticate,

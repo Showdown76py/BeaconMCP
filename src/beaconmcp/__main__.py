@@ -638,7 +638,6 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     """
     import asyncio
     import datetime as _dt
-    import html
     import secrets
     import sqlite3
     import uvicorn
@@ -654,7 +653,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
 
     from . import audit
     from . import auth
-    from . import oauth_ui
+    from . import confirm, oauth_ui
     from . import oidc
     from .client_identity import LogoResolver, identify
     from . import transfers
@@ -943,8 +942,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     pending_authorizations: dict[str, tuple[dict[str, str], float, bool]] = {}
     PENDING_AUTHORIZATION_TTL = 600.0
 
-    # ticket -> sso user client that takes an unowned open dcr client on
-    # "Finish signing in". kept off the params so it never reaches a form
+    # bind the sso owner only on approval and keep it out of the browser
     pending_binds: dict[str, str] = {}
 
     def _prune_pending() -> None:
@@ -1079,38 +1077,21 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         ticket: str | None = None,
         access_expires_at: float | None = None,
         ticket_expires_at: float | None = None,
+        via_oidc: bool = False,
     ) -> HTMLResponse:
-        """Render the two-panel authorize page.
-
-        ``ticket`` switches it to the post-2FA panel. That panel is rendered
-        server-side too, so the flow still completes with JavaScript off:
-        the confirmation screen is a plain form posting the ticket back.
-        """
         client_id = normalized["client_id"]
         client_name = client_store.get_name(client_id) or client_id
-        hidden = "\n".join(
-            f'<input type="hidden" name="{html.escape(k)}" value="{html.escape(v)}">'
-            for k, v in normalized.items()
-        )
-
-        banner = ""
-        if locked:
-            banner = (
-                '<div class="banner">Too many attempts. Try again in 5 minutes.</div>'
-            )
-        elif error:
-            banner = f'<div class="banner">{html.escape(error)}</div>'
-
         approved = ticket is not None
         builtin_on = _builtin_factors(client_id)
         passkeys_on = builtin_on and _authorize_passkeys_enabled(request, client_id)
+        banner = error or ""
+        if locked and builtin_on:
+            banner = "Too many attempts. Reload in 5 minutes to use a code."
 
         def _fmt(ts: float | None) -> str:
             if not ts:
-                return "&mdash;"
-            return html.escape(
-                _dt.datetime.fromtimestamp(ts).strftime("%d %b %Y at %H:%M")
-            )
+                return ""
+            return _dt.datetime.fromtimestamp(ts, _dt.UTC).strftime("%d %b %Y at %H:%M UTC")
 
         redirect_uri = normalized.get("redirect_uri", "")
         client = client_store.get(client_id)
@@ -1131,8 +1112,14 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 bmc=bool(config.bmc_devices),
                 ssh=config.ssh_available,
             ),
-            hidden_inputs=hidden,
+            params=normalized,
             banner=banner,
+            via_oidc=via_oidc,
+            strict=config.server.confirm_strict,
+            power_confirmed={"bmc_power_off", "bmc_power_reset"} <= confirm.active_tools(),
+            self_updates=(
+                config.features.updates.enabled and config.features.updates.allow_self_update
+            ),
             locked=locked,
             approved=approved,
             passkeys_on=passkeys_on,
@@ -1190,7 +1177,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 "ticket": ticket,
                 "ticket_expires_at": ticket_expires_at,
                 "access_expires_at": access_expires_at,
-                "passkeys_enabled": _authorize_passkeys_enabled(
+                "passkeys_enabled": not via_oidc and _authorize_passkeys_enabled(
                     request, normalized["client_id"],
                 ),
             })
@@ -1198,6 +1185,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             normalized,
             request=request,
             ticket=ticket,
+            via_oidc=via_oidc,
             ticket_expires_at=ticket_expires_at,
             access_expires_at=access_expires_at,
         )
@@ -1211,7 +1199,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         locked: bool = False,
     ) -> Response:
         if _wants_json_authorize(request):
-            return JSONResponse(
+            return _sensitive_json(
                 {"ok": False, "error": message, "locked": locked},
                 status_code=status,
             )
@@ -1287,6 +1275,22 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         return _authorize_approved(request, normalized)
 
     async def oauth_authorize_finalize(request: Request) -> Response:
+        native = "text/html" in request.headers.get("accept", "") and not _wants_json_authorize(request)
+
+        def failed(error: str, message: str, status: int) -> Response:
+            if native:
+                return HTMLResponse(
+                    oauth_ui.render_failure(message),
+                    status_code=status, headers=oauth_ui.SECURITY_HEADERS,
+                )
+            if error == "temporarily_unavailable":
+                message += " Start the authorization again later."
+            elif error == "invalid_request":
+                message += " Start the authorization again."
+            return _sensitive_json(
+                {"error": error, "error_description": message}, status_code=status,
+            )
+
         form = await request.form()
         tickets = form.getlist("ticket")
         ticket_raw = tickets[0] if len(tickets) == 1 else ""
@@ -1294,59 +1298,40 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         bind_owner = pending_binds.pop(ticket, None) if ticket else None
         normalized = _consume_pending(ticket) if ticket else None
         if normalized is None:
-            return _sensitive_json(
-                {
-                    "error": "invalid_request",
-                    "error_description": (
-                        "This approval expired or was already used. "
-                        "Start the authorization again."
-                    ),
-                },
-                status_code=400,
-            )
+            return failed("invalid_request", "This approval expired or was already used.", 400)
         # older review pages sent just a ticket
         decisions = form.getlist("decision")
         if decisions not in ([], ["allow"], ["deny"]):
-            return _sensitive_json({"error": "invalid_request"}, status_code=400)
+            return failed("invalid_request", "Choose whether to allow this client.", 400)
 
-        # CLI revocation or a callback change can land during review
-        _, invalid = _validate_authorize_params(request, normalized)
-        if invalid is not None:
-            invalid.headers.update(oauth_ui.SENSITIVE_HEADERS)
-            return invalid
-        if decisions == ["deny"]:
-            audit.emit("auth.authorize.denied", client_id=normalized["client_id"], ip=_ip(request))
-            return _authorization_callback(normalized, {"error": "access_denied"})
+        # a revocation or callback change can land during review
+        client_id = normalized["client_id"]
+        try:
+            await asyncio.to_thread(client_store.read_current)
+            _, invalid = _validate_authorize_params(request, normalized)
+            if invalid is not None:
+                if native:
+                    return failed("invalid_request", "This client or destination is no longer valid.", 400)
+                invalid.headers.update(oauth_ui.SENSITIVE_HEADERS)
+                return invalid
+            if decisions == ["deny"]:
+                audit.emit("auth.authorize.denied", client_id=client_id, ip=_ip(request))
+                return _authorization_callback(normalized, {"error": "access_denied"})
 
-        if bind_owner is not None:
-            try:
-                bound = client_store.bind_owner(normalized["client_id"], bind_owner)
-            except auth.ClientRegistryUnavailable:
-                # The approval ticket was already consumed. Do not retry a
-                # bind using cached identity/ownership or reuse this consent.
-                audit.emit(
-                    "auth.authorize.fail", client_id=normalized["client_id"],
-                    reason="oidc:registry_unavailable", ip=_ip(request),
-                )
-                return _sensitive_json(
-                    {
-                        "error": "temporarily_unavailable",
-                        "error_description": (
-                            "Authorization is temporarily unavailable. "
-                            "Start the authorization again later."
-                        ),
-                    },
-                    status_code=503,
-                )
-            if not bound:
-                # another sso account finished first
-                return _sensitive_json(
-                    {
-                        "error": "access_denied",
-                        "error_description": "This connector belongs to another account.",
-                    },
-                    status_code=403,
-                )
+            if bind_owner is not None:
+                bound = await asyncio.to_thread(client_store.bind_owner, client_id, bind_owner)
+                if not bound:
+                    return failed("access_denied", "This connector belongs to another account.", 403)
+            if client_store.identity_for(client_id) is None:
+                return failed("access_denied", "This client no longer has an active owner.", 403)
+        except auth.ClientRegistryUnavailable:
+            audit.emit(
+                "auth.authorize.fail", client_id=client_id, ip=_ip(request),
+                reason="oidc:registry_unavailable" if bind_owner else "registry_unavailable",
+            )
+            return failed(
+                "temporarily_unavailable", "Authorization is temporarily unavailable.", 503,
+            )
         audit.emit(
             "auth.authorize.ok", client_id=normalized["client_id"],
             ip=client_ip(request, tuple(config.server.trusted_proxies)),
@@ -1457,7 +1442,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             claims = await oidc_provider.finish(pending, params.get("code", ""))
         except oidc.OidcError as exc:
             logging.getLogger("beaconmcp").warning("oidc sign-in failed: %s", exc)
-            return _fail("invalid", "SSO sign-in failed. Use your 2FA code instead.")
+            return _fail("invalid", "SSO sign-in failed. Try signing in again.")
 
         try:
             rule, bind_owner = _sso_rule_for(client_id, claims)
@@ -2301,6 +2286,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         sso_label=config.server.oidc.label if config.server.sso_identity else None,
         builtin_login=config.server.builtin_login,
         dashboard_config=config.features.dashboard,
+        server_config=config,
         session_key=config.server.session_key,
         mcp_local_url=_local_health_url(host, port).removesuffix("/health") + "/mcp",
     )
@@ -2378,7 +2364,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     print(f"Token:     http://{host}:{port}/oauth/token")
     print(f"Health:    http://{host}:{port}/health")
     if dashboard_routes:
-        chat_status = "enabled" if os.environ.get("GEMINI_API_KEY", config.features.dashboard.gemini_api_key) else "disabled, tokens only"
+        chat_status = "enabled" if os.environ.get("GEMINI_API_KEY", config.features.dashboard.gemini_api_key) else "disabled, console available"
         print(f"Dashboard: http://{host}:{port}/app/login (chat: {chat_status})")
     else:
         print("Dashboard: disabled (BEACONMCP_DASHBOARD_ENABLED=false)")
@@ -2421,7 +2407,7 @@ def _build_dashboard_routes(client_store, token_store, totp_locked,
                              passkey_service=None, updates=None,
                              config_path=None, sso_hooks=None, sso_label=None,
                              builtin_login=True, dashboard_config=None, session_key=None,
-                             mcp_local_url=None):
+                             mcp_local_url=None, server_config=None):
     """Build dashboard routes if enabled. Returns [] when disabled."""
     from . import dashboard
     from .config import DashboardConfig
@@ -2431,6 +2417,7 @@ def _build_dashboard_routes(client_store, token_store, totp_locked,
     from .dashboard.app import DashboardDeps, build_dashboard_routes
     from .dashboard.chat import GeminiChatEngine
     from .dashboard.confirmations import ConfirmationStore
+    from .dashboard.console import ConsoleConfig
     from .dashboard.conversations import ConversationStore
     from .dashboard.db import Database
     from .dashboard.session import SessionStore, load_session_key
@@ -2484,6 +2471,7 @@ def _build_dashboard_routes(client_store, token_store, totp_locked,
         )
 
     deps = DashboardDeps(
+        console=ConsoleConfig.from_config(server_config) if server_config else ConsoleConfig(),
         database=database,
         session_store=session_store,
         client_store=client_store,

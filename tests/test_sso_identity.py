@@ -21,6 +21,7 @@ from test_oidc import (  # noqa: E402
     REDIRECT,
     SECRET,
     FakeIdP,
+    _assert_sso_review,
     _authorize_params,
     _browser,
     _cfg,
@@ -205,7 +206,7 @@ async def test_open_dcr_connector_authorized_by_sso_only(
 
         with caplog.at_level("INFO", logger="beaconmcp.audit"):
             cb = await _idp_round_trip(b, idp, "/oauth/oidc/start", params)
-        assert "Two-factor confirmed" in cb.text
+        _assert_sso_review(cb)
         ticket = cb.text.split('id="ticket" value="', 1)[1].split('"', 1)[0]
         done = await b.post("/oauth/authorize/finalize", data={"ticket": ticket})
         assert done.status_code == 302 and done.headers["location"].startswith(REDIRECT)
@@ -241,7 +242,7 @@ async def test_open_dcr_bind_waits_for_the_click(
         client_id = (await _register(b)).json()["client_id"]
         params = _authorize_params(client_id)
         alice = await _idp_round_trip(b, idp, "/oauth/oidc/start", params)
-        assert "Two-factor confirmed" in alice.text
+        _assert_sso_review(alice)
         assert ClientStore(tmp_path / "clients.json").get(client_id).owner_client_id is None
 
         # bob also gets a ticket, finishes first and owns it

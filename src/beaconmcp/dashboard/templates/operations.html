@@ -1,0 +1,69 @@
+{% extends "console.html" %}
+{% set caption = "Operations" %}
+{% set refreshable = console.nodes or console.hosts %}
+{% block content %}
+{% if refreshable %}
+<div id="console-content" hidden>
+  {% if console.nodes %}
+  <section class="console-section" aria-labelledby="task-heading">
+    <div class="section-head">
+      <h2 id="task-heading">Proxmox tasks</h2>
+      <span class="summary">Up to 20 per node</span>
+    </div>
+    <div class="filters">
+      <label class="search">{{ icon("search") }}<input type="search" id="task-search" placeholder="Find a task, ID or node" aria-label="Find a task, ID or node"></label>
+      <select aria-label="Filter tasks by state" id="task-state">
+        <option value="">All states</option><option value="active">Pending or running</option>
+        <option value="attention">Needs attention</option><option value="succeeded">Succeeded</option>
+        <option value="cancelled">Cancelled</option>
+      </select>
+      <output id="task-count"></output>
+    </div>
+    <p id="task-note" class="console-muted" role="status"></p>
+    <div class="console-table-scroll" role="region" aria-label="Proxmox tasks" tabindex="0">
+      <table class="console-table tasks">
+        <thead><tr><th scope="col">Task</th><th scope="col">Node</th><th scope="col">Guest ID</th><th scope="col">State</th><th scope="col">Started</th><th scope="col">Duration</th></tr></thead>
+        <tbody id="task-rows"></tbody>
+      </table>
+    </div>
+    <details class="track">
+      <summary>Look up a task by UPID</summary>
+      <p class="console-muted">Resume tracking a submission from this server. The check never repeats the original operation.</p>
+      <form class="filters" id="track-form">
+        <label>Node<select id="track-node">{% for node in console.nodes %}<option>{{ node }}</option>{% endfor %}</select></label>
+        <label>Proxmox task ID<input id="track-upid" type="text" maxlength="512" placeholder="UPID:…" required autocomplete="off" spellcheck="false"></label>
+        <button class="btn" type="submit">Check task</button>
+      </form>
+    </details>
+  </section>
+  {% include "dialog.html" %}
+  {% endif %}
+  {% if console.hosts %}
+  <section class="console-section" aria-labelledby="sessions">
+    <div class="section-head"><h2 id="sessions">SSH sessions</h2><span class="summary">Current client only</span></div>
+    <p class="console-muted" id="session-note" role="status"></p>
+    <div class="console-table-scroll" role="region" aria-label="Recent SSH sessions" tabindex="0">
+      <table class="console-table sessions">
+        <thead><tr><th scope="col">Host</th><th scope="col">State</th><th scope="col">Time since start</th></tr></thead>
+        <tbody id="session-rows"></tbody>
+      </table>
+    </div>
+  </section>
+  {% endif %}
+</div>
+{% else %}
+<section class="console-section">
+  <h2>No task history available</h2>
+  <p>No Proxmox nodes or SSH hosts are listed. Management controllers report power state on demand.</p>
+  <a href="/app/overview">View equipment</a>
+</section>
+{% endif %}
+<details class="runbook">
+  <summary>Recover from an interrupted operation</summary>
+  <ol>
+    <li>Refresh the task list. Check the node, ID and start time against the original request.</li>
+    <li>If a submission returned a UPID, check that exact task. An unknown result can mean a worker is still running.</li>
+    <li>For batch jobs, verify each guest separately. Inspect the host logs and current state before retrying anything.</li>
+  </ol>
+</details>
+{% endblock %}

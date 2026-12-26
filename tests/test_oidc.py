@@ -27,6 +27,14 @@ from beaconmcp.config import (  # noqa: E402
     _parse_oidc,
 )
 
+def _assert_sso_review(response: httpx.Response) -> None:
+    assert "SSO sign-in confirmed" in response.text
+    assert "Two-factor confirmed" not in response.text
+    assert '<section id="step-done">' in response.text
+    assert response.text.split('id="ticket" value="', 1)[1].split('"', 1)[0]
+    assert 'id="add-passkey-btn"' not in response.text
+
+
 ISSUER = "https://hydra.example.com/"
 CLIENT_ID = "beaconmcp"
 SECRET = "s3cret/with+chars"
@@ -436,7 +444,7 @@ async def test_round_trip_issues_code(
         code = idp.authorize(location)
         cb = await b.get("/oauth/oidc/callback", params={"code": code, "state": q["state"][0]})
         assert cb.status_code == 200
-        assert "Two-factor confirmed" in cb.text
+        _assert_sso_review(cb)
         ticket = cb.text.split('id="ticket" value="', 1)[1].split('"', 1)[0]
 
         done = await b.post("/oauth/authorize/finalize", data={"ticket": ticket})
@@ -542,7 +550,7 @@ async def test_wildcard_rule_authorizes_dcr_client(
         assert 'id="oidc-btn"' in page.text
         with caplog.at_level("INFO", logger="beaconmcp.audit"):
             cb = await _sso_callback(b, idp, params)
-        assert "Two-factor confirmed" in cb.text
+        _assert_sso_review(cb)
         # approval screen names where the code goes, host first
         assert '<div class="rc-host" id="redirect-host">claude.ai</div>' in cb.text
         ticket = cb.text.split('id="ticket" value="', 1)[1].split('"', 1)[0]
@@ -576,7 +584,7 @@ async def test_exact_rule_audit_names_the_client(
     async with _browser(app) as b:
         with caplog.at_level("INFO", logger="beaconmcp.audit"):
             cb = await _sso_callback(b, idp, _authorize_params(client_id))
-    assert "Two-factor confirmed" in cb.text
+    _assert_sso_review(cb)
     events = [
         json.loads(r.getMessage()) for r in caplog.records
         if r.name == "beaconmcp.audit" and '"auth.authorize.2fa"' in r.getMessage()

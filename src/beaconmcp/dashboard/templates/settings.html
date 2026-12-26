@@ -1,0 +1,45 @@
+{% extends "console.html" %}
+{% set caption = "Settings" %}
+{% block content %}
+<section class="console-section">
+  <h2>Session</h2>
+  <dl class="facts">
+    <dt>Signed in as</dt><dd>{{ client_name }}</dd>
+    <dt>Sign-in methods</dt><dd>{% if builtin_login %}Built-in{% if sso_label %} and {% endif %}{% endif %}{{ sso_label or "" }}</dd>
+    <dt>Tool access until</dt><dd>{{ bearer_expires }} server time</dd>
+    <dt>Session expires</dt><dd>{{ session_expires }} server time</dd>
+  </dl>
+  <a href="/app/tokens">Manage API access</a>
+</section>
+<section class="console-section">
+  <h2>Server policy</h2>
+  <dl class="facts">
+    <dt>Confirmations</dt><dd>{{ console.profile | capitalize }} profile</dd>
+    <dt>Without a dialog</dt>
+    <dd>{% if console.strict %}Strict. Requests that require a confirmation are refused if the client cannot show it.{% else %}Compatibility mode. A client without a dialog can run some sensitive requests without a prompt. Enable <code>server.confirm_strict</code> to require a response.{% endif %}</dd>
+    <dt>Capabilities</dt><dd>{{ console.nodes | length }} Proxmox node{{ "s" if console.nodes | length != 1 }} · {{ console.hosts | length }} SSH host{{ "s" if console.hosts | length != 1 }} · {{ console.devices | length }} controller{{ "s" if console.devices | length != 1 }}</dd>
+    <dt>Connector setup</dt><dd>{{ 'Enabled' if connectors_enabled else 'Disabled' }}</dd>
+    <dt>Assistant</dt><dd>{% if not chat_enabled %}Off{% elif remote_mode %}Remote mode unsupported{% else %}Gemini configured{% endif %} · <a href="/app/usage">Usage and budget</a></dd>
+  </dl>
+  {% if console.tls_unverified %}
+    <p class="notice">Certificate verification is disabled for {{ console.tls_unverified | join(', ') }}. Configure trusted certificates on the server.</p>
+  {% endif %}
+  <details>
+    <summary>Tools selected for confirmation ({{ confirmation_tools | length }})</summary>
+    <p>Some checks depend on arguments. The assistant can require additional approval. These prompts do not grant or limit infrastructure permissions.</p>
+    <ul class="tool-names">{% for name in confirmation_tools %}<li><code>{{ name }}</code></li>{% endfor %}</ul>
+  </details>
+</section>
+<section class="console-section" id="updates">
+  <div class="section-head"><h2>Updates</h2><span class="summary">BeaconMCP {{ version }}</span></div>
+  {% if updates_enabled %}
+    <p class="console-muted">{% if update_allowed %}Review the target revision and local changes before applying an update.{% else %}Only manual updates are enabled. Check which revision is available below.{% endif %}</p>
+    <div id="update-review"></div>
+    <button class="btn" type="button" id="check-update">{{ icon("refresh") }} Check for updates</button>
+    <noscript>Enable JavaScript to check for updates.</noscript>
+  {% else %}
+    <p>The administrator has disabled update checks. Use your installation method to check for new versions.</p>
+  {% endif %}
+</section>
+<p class="console-muted">To change server settings, update the active configuration, run <code>beaconmcp validate-config</code> and restart the service.</p>
+{% endblock %}

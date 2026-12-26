@@ -1,13 +1,43 @@
+{% from "icons.html" import icon %}
+{% macro link(view, title, route="") %}
+<a href="/app/{{ route or view }}"{% if console_view == view %} aria-current="page"{% endif %}>{{ icon(view) }}{{ title }}</a>
+{% endmacro %}
+<a class="skip" href="#console-view">Skip to content</a>
 <nav class="console-nav" aria-label="BeaconMCP">
-  <a class="console-brand" href="/app/overview">BeaconMCP</a>
-  <div class="console-nav-links">
-    <a href="/app/overview"{% if console_view == "overview" %} aria-current="page"{% endif %}>Overview</a>
-    {% if chat_enabled %}<a href="/app/chat">Assistant</a>{% endif %}
-    <a href="/app/usage"{% if console_view == "usage" %} aria-current="page"{% endif %}>Usage &amp; cost</a>
-    <a href="/app/tokens"{% if console_view == "access" %} aria-current="page"{% endif %}>API access</a>
+  <div class="nav-top">
+    <a class="console-brand" href="/app/overview" aria-label="BeaconMCP home">
+      <img class="brand-light" width="156" height="26" src="/app/brand/wordmark-light.svg" alt="BeaconMCP">
+      <img class="brand-dark" width="156" height="26" src="/app/brand/wordmark-dark.svg" alt="BeaconMCP">
+    </a>
+    <button class="btn menu-toggle" type="button" aria-controls="navigation" aria-expanded="false" id="menu-toggle" hidden>
+      {{ icon('menu') }} Menu
+    </button>
   </div>
-  <form method="POST" action="/app/logout">
-    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-    <button class="console-signout" type="submit">Sign out</button>
-  </form>
+  <div id="navigation">
+    <div class="console-nav-links">
+      {{ link("overview", "Overview") }}
+      {{ link("operations", "Operations") }}
+      {% if chat_enabled %}{{ link("chat", "Assistant") }}{% endif %}
+      {{ link("usage", "Usage & cost") }}
+    </div>
+    <div class="console-nav-links">
+      {{ link("access", "API access", "tokens") }}
+      {% if connectors_enabled %}{{ link("connectors", "Connectors") }}{% endif %}
+      {{ link("settings", "Settings") }}
+    </div>
+    <div class="nav-foot">
+      <label id="theme-control" hidden>{{ icon("theme") }} Theme
+        <select id="theme-mode" aria-label="Theme">
+          <option value="auto">System</option><option value="light">Light</option><option value="dark">Dark</option>
+        </select>
+      </label>
+      <div class="identity">
+        <a href="/app/tokens" title="Manage API access">{{ client_name }}</a>
+        <form method="post" action="/app/logout">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="nav-exit" aria-label="Sign out" title="Sign out">{{ icon("logout") }}</button>
+        </form>
+      </div>
+    </div>
+  </div>
 </nav>

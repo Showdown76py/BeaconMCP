@@ -147,3 +147,71 @@ test("login advances, handles server rejection, then clears credentials on succe
   el["finish-btn"].listeners.click();
   assert.equal(window.location.href, "/app/tokens");
 });
+
+test("operations keeps partial results separate and never runs actions on refresh", async () => {
+  const { elements: el, document } = harness([
+    "console-view", "console-status", "console-content", "console-refresh",
+    "task-rows", "task-note", "task-count", "task-search", "task-state", "session-rows", "session-note",
+  ]);
+  Object.assign(el["console-view"].dataset, { consoleView: "operations", proxmox: "yes", ssh: "yes" });
+  document.querySelector = () => ({content: "local"});
+  let fail = false;
+  const calls = [];
+  const fetch = async (path, options) => {
+    const body = JSON.parse(options.body);
+    assert.equal(path, "/app/api/inspect");
+    assert.equal(options.headers["X-CSRF-Token"], "local");
+    calls.push(body.view);
+    if (fail || body.view === "sessions") throw new Error("blocked");
+    const tasks = { a: [{node: "a", type: "vzdump", upid: "UPID:a:", state: "pending", id: "200"}], b: [{error:"unavailable"}]};
+    return {ok:true, json:async () => ({tasks})};
+  };
+  runInNewContext(source("console.js"), { document, fetch, window: { location: {} } });
+  await settle();
+  assert.deepEqual(calls, ["tasks", "sessions"]);
+  assert.match(el["task-note"].textContent, /b/);
+  assert.match(el["session-note"].textContent, /unavailable/i);
+  assert.match(el["console-status"].textContent, /Partial/);
+  assert.equal(el["task-rows"].children[0].children[3].children[0].textContent, "Pending");
+  el["task-state"].value = "succeeded";
+  el["task-state"].listeners.change();
+  assert.match(el["task-rows"].children[0].children[0].textContent, /No matching/);
+  fail = true;
+  await el["console-refresh"].listeners.click();
+  assert.match(el["task-note"].textContent, /previous snapshot/);
+});
+
+test("incomplete guest inventory is visibly partial even when every node is online", async () => {
+  const { elements: el, document } = harness([
+    "console-view", "console-status", "console-content", "console-refresh", "issues",
+    "nodes-online", "guests-reported", "guests-running", "node-rows", "guest-rows", "storage-rows",
+  ]);
+  el["console-view"].dataset.consoleView = "overview";
+  document.querySelector = () => ({content:"token"});
+  const data = {
+    nodes: [{name:"north", status:"online", cpu:0, mem_used_gb:0, mem_total_gb:32}],
+    vms: [], storage: [], partial: true,
+    errors: [{node:"north", type:"qemu", error:"restricted data"}],
+  };
+  const fetch = async () => ({ok:true, json:async () => ({result:{structuredContent:data}})});
+  runInNewContext(source("console.js"), { document, fetch, window: {location:{}} });
+  await settle();
+  assert.match(el["console-status"].textContent, /Partial/);
+  assert.match(el.issues.textContent, /north/);
+  assert.doesNotMatch(el.issues.textContent, /restricted data/);
+  assert.notEqual(el["guests-running"].textContent, "0");
+});
+
+test("a disabled usage store is never shown as zero spend", async () => {
+  const { elements: el, document } = harness([
+    "console-view", "console-status", "console-content", "console-refresh",
+    "spent-5h", "limit-5h", "spent-week", "limit-week", "usage-5h-note", "usage-week-note",
+  ]);
+  el["console-view"].dataset.consoleView = "usage";
+  el["console-content"].hidden = true;
+  const fetch = async () => ({ok:true, json:async () => ({tracking:false, usage:{spent_5h_usd:0, spent_week_usd:0}})});
+  runInNewContext(source("console.js"), { document, fetch, window: {location:{}} });
+  await settle();
+  assert.equal(el["console-content"].hidden, true);
+  assert.match(el["console-status"].textContent, /off/);
+});

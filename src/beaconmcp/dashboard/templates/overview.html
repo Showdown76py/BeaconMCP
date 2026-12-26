@@ -1,59 +1,94 @@
-{% extends "base.html" %}
-{% block title %}Overview · BeaconMCP{% endblock %}
-{% block body_class %}tokens-page console-page{% endblock %}
-{% block head %}
-<meta name="csrf-token" content="{{ csrf_token }}">
-{% endblock %}
-{% block body %}
-{% set console_view = "overview" %}
-{% include "console_nav.html" %}
-<main class="console-wrap" id="console-view" data-console-view="overview">
-  <header class="console-header">
-    <div>
-      <h1>Overview</h1>
-      <p>Proxmox nodes, guests and storage reported by your server.</p>
+{% extends "console.html" %}
+{% set caption = "Overview" %}
+{% set refreshable = console.nodes %}
+{% block content %}
+{% if console.nodes %}
+<div id="console-content" hidden>
+  <section class="console-section" aria-labelledby="node-heading">
+    <div class="section-head">
+      <h2 id="node-heading">Proxmox nodes</h2>
+      <span class="summary"><strong id="nodes-online"></strong> online</span>
     </div>
-    <button type="button" class="console-refresh" id="console-refresh">Refresh</button>
-  </header>
-  <p class="console-status" id="console-status" role="status">Waiting for cluster data…</p>
-  <noscript>JavaScript is required to load the cluster snapshot.</noscript>
-  <div id="console-content" hidden>
-    <section class="console-metrics" aria-label="Reported cluster summary">
-      <div><span>Nodes online</span><strong id="nodes-online">—</strong><p>Of the nodes returned</p></div>
-      <div><span>Guests reported</span><strong id="guests-reported">—</strong><p>Inventory may be incomplete</p></div>
-      <div><span>Running guests</span><strong id="guests-running">—</strong><p>Of the guests returned</p></div>
-    </section>
-    <section class="console-section">
-      <h2>Proxmox nodes</h2>
-      <p class="console-muted">Unknown measurements are not presented as zero.</p>
-      <div class="console-table-scroll" role="region" aria-label="Proxmox nodes" tabindex="0">
-        <table class="console-table">
-          <thead><tr><th scope="col">Node</th><th scope="col">Status</th><th scope="col">CPU</th><th scope="col">Memory</th></tr></thead>
-          <tbody id="node-rows"></tbody>
-        </table>
-      </div>
-    </section>
-    <section class="console-section">
-      <h2>Guests</h2>
-      <p class="console-muted">Only guests returned by the latest snapshot are listed.</p>
-      <div class="console-table-scroll" role="region" aria-label="Guest inventory" tabindex="0">
-        <table class="console-table">
-          <thead><tr><th scope="col">Guest</th><th scope="col">Node</th><th scope="col">Type</th><th scope="col">Status</th></tr></thead>
-          <tbody id="guest-rows"></tbody>
-        </table>
-      </div>
-    </section>
-    <section class="console-section">
-      <h2>Storage pools</h2>
-      <p class="console-muted">Per-pool capacity, not a sum across potentially shared storage.</p>
-      <div class="console-table-scroll" role="region" aria-label="Storage pools" tabindex="0">
-        <table class="console-table">
-          <thead><tr><th scope="col">Pool</th><th scope="col">Node</th><th scope="col">Capacity</th><th scope="col">Used</th></tr></thead>
-          <tbody id="storage-rows"></tbody>
-        </table>
-      </div>
-    </section>
+    <div id="issues" hidden class="notice" role="status"></div>
+    <div class="console-table-scroll" role="region" aria-label="Proxmox nodes" tabindex="0">
+      <table class="console-table nodes">
+        <thead><tr><th scope="col">Node</th><th scope="col">State</th><th scope="col">CPU</th><th scope="col">Memory</th><th scope="col">Uptime</th></tr></thead>
+        <tbody id="node-rows"></tbody>
+      </table>
+    </div>
+  </section>
+  <section class="console-section" aria-labelledby="guest-heading">
+    <div class="section-head">
+      <h2 id="guest-heading">Guests</h2>
+      <span class="summary"><strong id="guests-running"></strong> running of <span id="guests-reported"></span> reported</span>
+    </div>
+    <div class="filters">
+      <label class="search">{{ icon("search") }}<input type="search" id="guest-search" placeholder="Find a guest or ID" aria-label="Find a guest or ID"></label>
+      <select aria-label="Filter guests by node" id="guest-node">
+        <option value="">All nodes</option>
+        {% for node in console.nodes %}<option>{{ node }}</option>{% endfor %}
+      </select>
+      <select aria-label="Filter guests by state" id="guest-state">
+        <option value="">All states</option><option value="running">Running</option><option value="stopped">Stopped</option>
+        <option value="other">Other states</option>
+      </select>
+      <output id="guest-count"></output>
+    </div>
+    <div class="console-table-scroll" role="region" aria-label="Guests" tabindex="0">
+      <table class="console-table guests">
+        <thead><tr><th scope="col">Guest</th><th scope="col">Node</th><th scope="col">Type</th><th scope="col">State</th><th scope="col">CPU</th><th scope="col">Memory</th></tr></thead>
+        <tbody id="guest-rows"></tbody>
+      </table>
+    </div>
+  </section>
+  <section class="console-section" aria-labelledby="storage-heading">
+    <div class="section-head"><h2 id="storage-heading">Storage pools</h2><span class="summary">Shared pools can appear on multiple nodes</span></div>
+    <div class="console-table-scroll" role="region" aria-label="Storage pools" tabindex="0">
+      <table class="console-table">
+        <thead><tr><th scope="col">Pool</th><th scope="col">Node</th><th scope="col">Used / total</th><th scope="col">Utilization</th></tr></thead>
+        <tbody id="storage-rows"></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+{% include "dialog.html" %}
+{% endif %}
+{% if console.hosts %}
+<section class="console-section" aria-labelledby="ssh-heading">
+  <div class="section-head">
+    <h2 id="ssh-heading">SSH hosts</h2><a href="/app/operations#sessions">View sessions</a>
   </div>
-</main>
-<script src="/app/static/console.js?v={{ asset_v }}"></script>
+  <p class="console-muted">These hosts are configured. Opening this page does not connect to them.</p>
+  <ul class="host-list">{% for host in console.hosts %}<li>{{ host }}</li>{% endfor %}</ul>
+</section>
+{% endif %}
+{% if console.devices %}
+<section class="console-section" aria-labelledby="device-heading">
+  <div class="section-head"><h2 id="device-heading">Management controllers</h2></div>
+  <p class="console-muted">Read the physical power state on demand, even if a guest or host is unavailable.</p>
+  <ul class="device-list">
+    {% for id, driver in console.devices %}
+    <li><div><strong>{{ id }}</strong> <span class="console-muted">{{ driver }}</span></div>
+      <output>Not checked</output><button type="button" class="btn" data-device="{{ id }}" aria-label="Check power for {{ id }}">Check power</button>
+    </li>
+    {% endfor %}
+  </ul>
+  <noscript>Enable JavaScript to check power.</noscript>
+</section>
+{% endif %}
+{% if not (console.nodes or console.devices or console.hosts) %}
+  <section class="console-section"><h2>No infrastructure listed</h2>
+    <p>Check the active configuration for Proxmox nodes, SSH hosts or management controllers.</p>
+    <a href="/app/settings">Review settings</a>
+  </section>
+{% endif %}
+<details class="runbook">
+  <summary>Diagnose missing equipment</summary>
+  <dl class="facts">
+    {% if console.nodes %}<dt>Proxmox</dt><dd>Refresh once. Check node names, API reachability, certificate trust and inventory permissions before retrying an operation.</dd>{% endif %}
+    {% if console.hosts %}<dt>SSH</dt><dd>Check the configured name and user. Verify any changed host key through a trusted channel before updating known hosts.</dd>{% endif %}
+    {% if console.devices %}<dt>Controllers</dt><dd>Check the device ID, hardware driver, management network and jump host. Confirm certificate trust before using Redfish or iLO.</dd>{% endif %}
+    <dt>Configuration</dt><dd>Run <code>beaconmcp validate-config</code> as the service user with the active configuration. <a href="/app/settings">Review server settings</a>.</dd>
+  </dl>
+</details>
 {% endblock %}

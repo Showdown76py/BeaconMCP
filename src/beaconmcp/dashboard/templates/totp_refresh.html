@@ -8,32 +8,29 @@
 {% block body %}
 <main class="auth-layout">
   {% include "auth_brand.html" %}
-  <div class="auth-content">
-    <div class="auth-card">
-      <h1>Renew MCP access</h1>
-      <p class="sub">Your browser session is active for <strong>{{ client_name }}</strong>. Enter a current 6-digit code from your authenticator app.</p>
-      {% if banner %}
-      <div class="banner banner-{{ banner_kind|default('error') }}" role="alert">{{ banner }}</div>
-      {% endif %}
-      <form method="POST" action="/app/refresh" id="refresh-form">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        {% if next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
-        <div class="form-group">
-          <label for="totp">Verification code</label>
-          <div class="form-input-wrap">
-            <input id="totp" name="totp" type="text" inputmode="numeric"
-                   maxlength="6" minlength="6" pattern="[0-9]{6}"
-                   autocomplete="one-time-code" required placeholder="Enter six digits"
-                   {% if locked %}disabled{% endif %}>
-          </div>
-        </div>
-        <button type="submit" class="btn-primary" id="verify-btn" {% if locked %}disabled{% endif %}>Renew access</button>
-      </form>
-      <form method="POST" action="/app/logout" class="secondary-action">
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <button type="submit" class="btn-ghost">Sign out completely</button>
-      </form>
-    </div>
+  <div class="auth-card">
+    <h1>Renew MCP access</h1>
+    <p class="auth-intro">Your browser is still signed in as <strong>{{ client_name }}</strong>. MCP access has expired.</p>
+    {% if banner or locked %}
+    <div class="auth-notice" role="alert">{{ banner or "Too many attempts. Reload in 5 minutes to try again." }}</div>
+    {% endif %}
+    <form method="post" action="/app/refresh" id="refresh-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      {% if next %}<input type="hidden" name="next" value="{{ next }}">{% endif %}
+      <div class="auth-field">
+        <label for="totp">Verification code</label>
+        <p class="auth-note" id="code-hint">Enter the 6-digit code from your authenticator app.</p>
+        <input id="totp" name="totp" type="text" inputmode="numeric" dir="ltr"
+               maxlength="6" minlength="6" pattern="[0-9]{6}" required
+               autocomplete="one-time-code" aria-describedby="code-hint" spellcheck="false"
+               {% if locked %}disabled{% endif %}>
+      </div>
+      <button type="submit" class="auth-primary" id="verify-btn" {% if locked %}disabled{% endif %}>Renew access</button>
+    </form>
+    <form method="post" action="/app/logout">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <button type="submit" class="auth-secondary">Sign out</button>
+    </form>
   </div>
 </main>
 {% endblock %}

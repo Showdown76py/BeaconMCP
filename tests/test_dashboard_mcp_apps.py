@@ -724,3 +724,115 @@ async def test_relay_matches_sdk_confirmation_forms(mode):
         result = await relay.call(client, "bmc_power_off", {"device_id": "demo"}, approved=True)
         assert not result.is_error
         assert ran == [("bmc_power_off", {"device_id": "demo", "force": False})]
+
+
+def test_panels_always_use_local_transport(client, deps, monkeypatch):
+    csrf = _login(client)
+    deps.mcp_mode = "remote"
+    deps.mcp_public_url = "https://external.example"
+    deps.mcp_local_url = "http://127.0.0.1:9021/mcp"
+    urls = []
+
+    @asynccontextmanager
+    async def record(url, bearer, **kwargs):
+        urls.append(url)
+        yield _StubSession()
+
+    monkeypatch.setattr(mcp_bridge, "open_session", record)
+    result = client.post(
+        "/app/api/mcp/call", headers={"X-CSRF-Token": csrf},
+        json={"name": "cluster_overview", "arguments": {"include_storage": True}},
+    )
+    assert result.status_code == 200
+    assert urls == [deps.mcp_local_url]
+
+
+def test_panel_transport_errors_are_private(client, stub_mcp):
+    csrf = _login(client)
+
+    async def failed(*args):
+        raise RuntimeError("private diagnostic")
+
+    stub_mcp.call_tool = failed
+    result = client.post(
+        "/app/api/mcp/call", headers={"X-CSRF-Token": csrf},
+        json={"name": "cluster_overview", "arguments": {"include_storage": True}},
+    )
+    assert result.status_code == 502
+    assert "private diagnostic" not in result.text
+
+
+def test_task_panel_is_read_only_and_bound_to_node(monkeypatch):
+    from beaconmcp import confirm
+    from beaconmcp.dashboard.chat import panel_call_allowed
+
+    args = {"node": "lab", "upid": "UPID:lab:00001234:00000001:640B77FA:qmstart:100:ops@pve:"}
+    assert panel_call_allowed("proxmox_task_status", args)
+    for extra in ({"node": "other"}, {"extra": True}, {"upid": ""}, {"node": None}):
+        assert not panel_call_allowed("proxmox_task_status", {**args, **extra})
+    monkeypatch.setattr(confirm, "_active_tools", frozenset({"proxmox_task_status"}))
+    assert not panel_call_allowed("proxmox_task_status", args)
+
+
+def test_console_reads_use_fixed_calls_and_hide_commands(client, deps, stub_mcp, monkeypatch):
+    from types import SimpleNamespace
+
+    from beaconmcp import confirm
+    from beaconmcp.dashboard.console import ConsoleConfig
+
+    deps.console = ConsoleConfig(nodes=("lab",), hosts=("edge",), devices=(("lab-oob", "redfish"),))
+    endpoint = "/app/api/inspect"
+    assert client.post(endpoint, json={"view": "sessions"}).status_code == 401
+    csrf = _login(client)
+
+    async def call(name, args):
+        stub_mcp.calls.append((name, args))
+        return SimpleNamespace(
+            is_error=False, content=[], structured_content={
+                "sessions": [{"host": "edge", "status": "running", "command": "private text"}],
+                "power_state": "on", "private": "private text",
+            },
+        )
+
+    stub_mcp.call_tool = call
+    headers = {"X-CSRF-Token": csrf}
+    assert client.post(endpoint, json={"view": "sessions"}).status_code == 403
+    for request in [
+        {}, {"view": "sessions", "host": "edge"}, {"view": "ssh_run"},
+        {"view": "power", "device": "outside"}, {"view": "power"},
+        {"view": "tasks", "limit": 999}, {"view": ["tasks"]},
+    ]:
+        assert client.post(endpoint, headers=headers, json=request).status_code == 400
+    assert not stub_mcp.calls
+    response = client.post(endpoint, headers=headers, json={"view": "sessions"})
+    assert response.status_code == 200
+    assert response.json() == {"sessions": [{"host": "edge", "status": "running"}]}
+    assert "private" not in response.text
+    power = client.post(endpoint, headers=headers, json={"view": "power", "device": "lab-oob"})
+    assert power.json() == {"power": "on"}
+    assert stub_mcp.calls == [
+        ("ssh_list_sessions", {}), ("bmc_power_status", {"device_id": "lab-oob"}),
+    ]
+    monkeypatch.setattr(confirm, "_active_tools", frozenset({"ssh_list_sessions"}))
+    blocked = client.post(endpoint, headers=headers, json={"view": "sessions"})
+    assert blocked.status_code == 403
+    assert len(stub_mcp.calls) == 2
+
+
+def test_console_rejects_bad_task_results(client, deps, stub_mcp):
+    from types import SimpleNamespace
+
+    from beaconmcp.dashboard.console import ConsoleConfig
+
+    deps.console = ConsoleConfig(nodes=("lab",))
+    headers = {"X-CSRF-Token": _login(client)}
+    for payload in [{"tasks": {}}, {"tasks": "broken"}, {"error": "private text"}, None]:
+        async def call(name, args):
+            assert name == "proxmox_get_tasks"
+            assert args == {"limit": 20}
+            return SimpleNamespace(is_error=False, content=[], structured_content=payload)
+
+        stub_mcp.call_tool = call
+        response = client.post("/app/api/inspect", headers=headers, json={"view": "tasks"})
+        assert response.status_code == 502
+        assert "private text" not in response.text
