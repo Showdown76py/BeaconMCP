@@ -34,7 +34,7 @@ function check(palette, foregrounds, backgrounds, minimum = 4.5) {
 for (const mode of ["light", "dark"]) {
   const dark = mode === "dark";
   const root = dark ? ':root[data-theme="dark"]' : ":root";
-  const consoleColors = colors("dashboard/static/app.css", root);
+  const consoleColors = colors(dark ? "dashboard/static/app-dark.css" : "dashboard/static/app.css", ":root");
   const surfaces = ["bg", "bg-soft", "bg-softer", "bg-elev"];
   test(mode + " console text, notices, actions and focus", () => {
     check(consoleColors, ["fg", "fg-mid", "fg-muted", "accent", "accent-hover", "danger", "success", "warn"], surfaces);

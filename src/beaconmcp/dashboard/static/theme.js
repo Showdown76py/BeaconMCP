@@ -1,7 +1,9 @@
 (function () {
   "use strict";
   const key = "beaconmcp-ui-state";
-  const dark = window.matchMedia("(prefers-color-scheme: dark)");
+  const system = "(prefers-color-scheme: dark)";
+  const dark = window.matchMedia(system);
+  const palette = document.getElementById("theme-dark");
   const narrow = window.matchMedia("(max-width: 52rem)");
   const root = document.documentElement;
   let mode = "auto";
@@ -16,6 +18,7 @@
   function apply(value) {
     mode = ["light", "dark"].includes(value) ? value : "auto";
     root.dataset.theme = mode === "auto" ? (dark.matches ? "dark" : "light") : mode;
+    if (palette) palette.media = mode === "auto" ? system : mode === "dark" ? "all" : "not all";
     const select = document.getElementById("theme-mode");
     if (select) select.value = mode;
   }

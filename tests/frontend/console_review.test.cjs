@@ -10,6 +10,51 @@ function load(name, env = {}) {
   return env;
 }
 
+test("theme choices override the OS until System is selected again", () => {
+  const media = "(prefers-color-scheme: dark)";
+  const sheet = { media };
+  const dark = { matches: false, addEventListener(name, fn) { this[name] = fn; } };
+  const select = { addEventListener(name, fn) { this[name] = fn; } };
+  const nodes = { "theme-mode": select, "theme-control": { hidden: true }, "theme-dark": sheet };
+  const root = { dataset: {} };
+  const document = {
+    documentElement: root, getElementById: key => nodes[key],
+    addEventListener(name, fn) { this[name] = fn; },
+  };
+  const window = {
+    matchMedia: query => query === media ? dark : {},
+    addEventListener(name, fn) { this[name] = fn; },
+  };
+  let saved = { theme: "dark", sidebar: false };
+  const localStorage = {
+    getItem: () => JSON.stringify(saved),
+    setItem(key, value) { saved = JSON.parse(value); },
+  };
+  load("theme.js", { document, window, localStorage });
+  assert.equal(sheet.media, "all");
+  assert.equal(root.dataset.theme, "dark");
+  document.DOMContentLoaded();
+  assert.equal(select.value, "dark");
+  select.value = "light";
+  select.change();
+  dark.matches = true;
+  dark.change();
+  assert.equal(sheet.media, "not all");
+  assert.equal(root.dataset.theme, "light");
+  assert.deepEqual(saved, { theme: "light", sidebar: false });
+  select.value = "auto";
+  select.change();
+  assert.equal(sheet.media, media);
+  assert.equal(root.dataset.theme, "dark");
+  dark.matches = false;
+  dark.change();
+  assert.equal(root.dataset.theme, "light");
+  saved.theme = "dark";
+  window.storage({ key: "beaconmcp-ui-state" });
+  assert.equal(sheet.media, "all");
+  assert.equal(select.value, "dark");
+});
+
 test("leaving the mobile menu by keyboard restores the content without stealing focus", () => {
   const events = {};
   const toggle = {

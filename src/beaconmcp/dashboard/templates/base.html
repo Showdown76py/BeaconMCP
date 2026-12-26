@@ -8,8 +8,10 @@
   <link rel="icon" href="/app/brand/favicon-32.png" sizes="32x32">
   <link rel="apple-touch-icon" href="/app/brand/apple-touch-icon.png">
   <title>{% block title %}BeaconMCP{% endblock %}</title>
-  <script src="/app/static/theme.js?v={{ asset_v }}"></script>
   <link rel="stylesheet" href="/app/static/app.css?v={{ asset_v }}">
+  <link rel="stylesheet" id="theme-dark" href="/app/static/app-dark.css?v={{ asset_v }}"
+        media="(prefers-color-scheme: dark)" blocking="render">
+  <script src="/app/static/theme.js?v={{ asset_v }}"></script>
   {% block head %}{% endblock %}
 </head>
 <body class="{% block body_class %}{% endblock %}">

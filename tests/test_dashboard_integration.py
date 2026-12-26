@@ -237,6 +237,23 @@ def test_native_login_form_remains_usable_without_js(client):
     assert "fonts.googleapis.com" not in response.text
 
 
+def test_native_dark_palette_loads_with_the_dashboard(client):
+    page = client.get("/app/login")
+    client.post("/app/login", data=_login_form(page.cookies.get(CSRF_COOKIE)))
+    dashboard = client.get("/app/overview")
+    for markup in (page.text, dashboard.text):
+        tag, attrs = _markup_controls(markup)["theme-dark"]
+        assert tag == "link" and attrs["rel"] == "stylesheet"
+        assert attrs["media"] == "(prefers-color-scheme: dark)"
+        assert attrs["blocking"] == "render"
+        assert attrs["href"].startswith("/app/static/app-dark.css?v=")
+        assert markup.index("/app/static/app.css?") < markup.index(attrs["href"])
+        assert markup.index(attrs["href"]) < markup.index("/app/static/theme.js?")
+        palette = client.get(attrs["href"])
+        assert palette.status_code == 200 and "text/css" in palette.headers["content-type"]
+        assert "immutable" in palette.headers["cache-control"]
+
+
 def test_login_focus_targets_reference_their_step_errors(client):
     controls = _markup_controls(client.get("/app/login").text)
     for target in ("client_id", "client_secret", "credentials-title"):
