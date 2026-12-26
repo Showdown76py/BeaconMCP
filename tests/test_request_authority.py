@@ -1,6 +1,8 @@
 """Offline authorization checks across HTTP, MCP and the transport dispatch boundary."""
 
-from unittest.mock import Mock
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from mcp import types
@@ -9,20 +11,19 @@ from beaconmcp.access import AccessPolicy, Consent
 from test_mcp_http_stack import _body, _build_stack, _client, _handshake, _headers, _rpc
 
 
-async def _call(client, token, mode, tool, args):
-    params = {"name": tool, "arguments": args}
+async def _call(client, token, mode, tool, args, *, forms=False, **retry):
+    params = {"name": tool, "arguments": args, **retry}
     if mode == "legacy":
         headers = await _handshake(client, token)
     else:
         params["_meta"] = {
-            types.PROTOCOL_VERSION_META_KEY: mode, types.CLIENT_CAPABILITIES_META_KEY: {},
+            types.PROTOCOL_VERSION_META_KEY: mode,
+            types.CLIENT_CAPABILITIES_META_KEY: {"elicitation": {"form": {}}} if forms else {},
         }
         headers = _headers(token, **{
             "MCP-Protocol-Version": mode, "MCP-Method": "tools/call", "MCP-Name": tool,
         })
-    reply = await client.post("/mcp", headers=headers, json=_rpc("tools/call", 4, params))
-    assert reply.status_code == 200
-    return _body(reply)["result"]
+    return await client.post("/mcp", headers=headers, json=_rpc("tools/call", 5 if retry else 4, params))
 
 
 @pytest.mark.parametrize("mode", ["legacy", "2026-07-28"])
@@ -60,6 +61,8 @@ async def test_role_change_during_preflight_cancels_dispatch(
     monkeypatch.setattr(server.proxmox_client, "_get_connection", lambda node: lambda path: remote)
     async with app.router.lifespan_context(app), _client(app) as client:
         reply = await _call(client, token, mode, "proxmox_vm_stop", {"node": "lab", "vmid": 101})
+    assert reply.status_code == 200
+    reply = _body(reply)["result"]
     remote.get.assert_called_once()
     if change == "same":
         remote.post.assert_called_once()
@@ -67,3 +70,58 @@ async def test_role_change_during_preflight_cancels_dispatch(
     else:
         remote.post.assert_not_called()
         assert "authorization" in reply["structuredContent"]["error"].lower()
+
+
+@pytest.mark.parametrize("principal", ["rotated", "sibling", "reassigned"])
+async def test_http_input_required_tracks_the_authenticated_principal(tmp_path, monkeypatch, principal):
+    stack = _build_stack(tmp_path, monkeypatch)
+    from beaconmcp import auth, server
+
+    app, owner = stack["app"], stack["client_id"]
+    store = auth._active_token_store
+    registry = tmp_path / "clients.json"
+    clients = auth.ClientStore(registry)
+    other, _, _ = clients.create("other")
+
+    def connect():
+        connector, _ = clients.create_dynamic(
+            owner_client_id=owner, registration_source="fixture", name="fixture",
+        )
+        return connector
+
+    connector = connect()
+    consent = Consent(owner, "admin")
+    original = store.issue_oauth(connector, refresh=True, consent=consent)
+    target = SimpleNamespace(
+        id="rack-one", type="hp_ilo", power_reset=AsyncMock(return_value={"state": "requested"}),
+    )
+    monkeypatch.setitem(server.bmc_registry, target.id, target)
+    args = ("2026-07-28", "bmc_power_reset", {"device_id": target.id})
+    async with app.router.lifespan_context(app), _client(app) as client:
+        first = await _call(client, original.access_token, *args, forms=True)
+        request = _body(first)["result"]
+        question, = request["inputRequests"]
+        target.power_reset.assert_not_awaited()
+        if principal == "rotated":
+            replacement = store.refresh(original.refresh_token, connector, current=consent)
+        elif principal == "sibling":
+            replacement = store.issue_oauth(connect(), consent=consent)
+        else:
+            data = json.loads(registry.read_text())
+            row = next(item for item in data["clients"] if item["client_id"] == connector)
+            row["owner_client_id"] = other
+            registry.write_text(json.dumps(data))
+            replacement = store.issue_oauth(connector, consent=Consent(other, "admin"))
+        response = await _call(
+            client, replacement.access_token, *args, forms=True,
+            requestState=request["requestState"],
+            inputResponses={question: {"action": "accept", "content": {"confirm": True}}},
+        )
+    if principal == "rotated":
+        assert response.status_code == 200
+        assert not _body(response)["result"]["isError"]
+        target.power_reset.assert_awaited_once()
+    else:
+        target.power_reset.assert_not_awaited()
+        assert response.status_code == 400
+        assert "requestState" in _body(response)["error"]["message"]

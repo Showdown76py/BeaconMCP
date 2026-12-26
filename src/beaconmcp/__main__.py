@@ -659,6 +659,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     import uvicorn
     from contextlib import asynccontextmanager
     from dataclasses import dataclass
+    from mcp.server.auth.middleware.auth_context import AuthContextMiddleware
     from starlette.applications import Starlette
     from starlette.middleware import Middleware
     from starlette.middleware.base import BaseHTTPMiddleware
@@ -2359,7 +2360,8 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             *logo_resolver.routes(),
             *dcr_routes,
             *dashboard_routes,
-            Mount("/", app=mcp_app),
+            # the sdk reads requestState identity from its context var
+            Mount("/", app=AuthContextMiddleware(mcp_app)),
         ],
         middleware=[
             # Outermost on purpose: the SDK only checks Host on /mcp, but every
