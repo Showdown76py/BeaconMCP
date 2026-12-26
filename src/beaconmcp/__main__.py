@@ -2382,6 +2382,8 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     if not serve:
         return app
 
+    if config.pve_nodes:
+        transfers.sweep_orphan_downloads(settings.transfers_dir)
     n_clients = len(client_store.list_clients())
     print(f"BeaconMCP starting on {host}:{port}")
     print(f"Clients: {n_clients}")

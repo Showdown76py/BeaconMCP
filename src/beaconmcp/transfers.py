@@ -558,9 +558,8 @@ def sweep_orphan_downloads(transfers_dir: Path, now: float | None = None) -> int
     """Delete staged download files that no live link can still own.
 
     Links live in memory, so after a restart no token reaches the files a
-    previous process staged. The age test (``ORPHAN_AGE``) keeps this safe
-    when another process, e.g. ``beaconmcp check-startup`` next to the running
-    server, sweeps the same directory. Only exact ``dlink-<12 hex>[.part]``
+    previous process staged. The age test (``ORPHAN_AGE``) preserves recent
+    downloads during a restart. Only exact ``dlink-<12 hex>[.part]``
     names inside ``DOWNLOAD_SUBDIR`` are touched.
     """
     now = time.time() if now is None else now

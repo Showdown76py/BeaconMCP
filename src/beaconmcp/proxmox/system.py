@@ -700,7 +700,9 @@ async def _send_staged(
     return result
 
 
-def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any = None) -> None:
+def register_system_tools(
+    mcp: MCPServer, client: ProxmoxClient, ssh_client: Any = None, *, sweep_staging: bool = True,
+) -> None:
     """Register Proxmox system administration and command execution tools."""
 
     async def _push_for_link(
@@ -718,14 +720,11 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
     # The upload-link HTTP route lives outside MCP; hand it the push path.
     transfers.register_pusher(_push_for_link if ssh_client else None)
 
-    # Download links live in memory only: files staged for a previous
-    # process can no longer be reached by any token, so drop them.
-    try:
-        transfers.sweep_orphan_downloads(
-            Path(client._config.server.transfers_dir).expanduser()
-        )
-    except Exception:  # noqa: BLE001 -- a bad staging path must not stop startup
-        pass
+    if sweep_staging:
+        try:
+            transfers.sweep_orphan_downloads(client._config.server.transfers_dir)
+        except (AttributeError, OSError, RuntimeError):
+            pass
 
     @mcp.tool()
     async def proxmox_read_file(node: str, vmid: int, path: str, binary: bool = False) -> dict[str, Any]:

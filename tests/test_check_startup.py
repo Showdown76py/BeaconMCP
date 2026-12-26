@@ -11,6 +11,8 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
+
 SRC = Path(__file__).parent.parent / "src"
 SESSION_KEY = "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA="
 
@@ -23,6 +25,7 @@ def _config(tmp_path: Path, *, dashboard: bool) -> Path:
           clients_file: {tmp_path}/state/clients.json
           tokens_db: {tmp_path}/state/tokens.db
           audit_log: {tmp_path}/state/audit.log
+          transfers_dir: {tmp_path}/staging
         proxmox:
           nodes:
             - name: pve1
@@ -45,8 +48,16 @@ def _cli(command: str, config: Path, **env: str) -> subprocess.CompletedProcess:
     }
     full_env.update(PYTHONPATH=str(SRC), **env)
     full_env.setdefault("BEACONMCP_DASHBOARD_DB", str(config.parent / "state" / "dashboard.db"))
+    entry = ["-m", "beaconmcp"]
+    if command == "serve":
+        entry = ["-c", textwrap.dedent("""
+            import uvicorn
+            from beaconmcp.__main__ import main
+            uvicorn.run = lambda *a, **kw: None
+            main()
+        """)]
     return subprocess.run(
-        [sys.executable, "-m", "beaconmcp", command, "--config", str(config)],
+        [sys.executable, *entry, command, "--config", str(config)],
         capture_output=True, text=True, timeout=120, env=full_env, cwd=config.parent,
     )
 
@@ -58,6 +69,32 @@ def test_a_server_that_builds_passes(tmp_path):
     assert "/health answers" in proc.stdout
     # Live state is never touched: everything went to a scratch directory.
     assert not (tmp_path / "state").exists()
+
+
+@pytest.mark.parametrize("command", ["validate-config", "check-startup", "serve"])
+@pytest.mark.parametrize("dashboard", [False, True])
+def test_staging_cleanup_is_reserved_for_real_startup(tmp_path, command, dashboard):
+    config = _config(tmp_path, dashboard=dashboard)
+    roots = [tmp_path / "staging", tmp_path / "staging" / ".clients" / ("a" * 64)]
+    for root in roots:
+        downloads = root / ".dlinks"
+        downloads.mkdir(parents=True)
+        stale = downloads / "dlink-0123456789ab"
+        stale.write_bytes(b"old")
+        os.utime(stale, (1, 1))
+        (downloads / "dlink-0123456789ac").write_bytes(b"new")
+
+    proc = _cli(command, config, BEACONMCP_SESSION_KEY=SESSION_KEY)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    for root in roots:
+        downloads = root / ".dlinks"
+        stale = downloads / "dlink-0123456789ab"
+        if command == "serve":
+            assert not stale.exists()
+        else:
+            assert stale.read_bytes() == b"old"
+            assert not (tmp_path / "state").exists()
+        assert (downloads / "dlink-0123456789ac").read_bytes() == b"new"
 
 
 def test_a_failure_validate_config_misses_is_caught(tmp_path):

@@ -306,7 +306,10 @@ if config.pve_nodes:
     register_monitoring_tools(mcp, proxmox_client)
     register_vm_tools(mcp, proxmox_client)
     register_panel_tools(mcp, proxmox_client)
-    register_system_tools(mcp, proxmox_client, ssh_client if config.ssh_available else None)
+    # check-startup imports this module too, defer cleanup until serving
+    register_system_tools(
+        mcp, proxmox_client, ssh_client if config.ssh_available else None, sweep_staging=False,
+    )
     # Aggregators ride on top of the Proxmox client and opportunistically
     # pull BMC facts when the registry is non-empty.
     register_aggregator_tools(mcp, proxmox_client, config, bmc_registry)

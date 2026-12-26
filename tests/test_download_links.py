@@ -781,8 +781,7 @@ def test_sweep_requires_the_exact_orphan_name(tmp_path):
 
 
 def test_startup_sweep_removes_only_old_orphans_and_spares_live_files(tmp_path: Path) -> None:
-    # check-startup imports the server module (and so runs this sweep) next to
-    # a live server: a recent file may belong to a pending link and must live.
+    # a recent file may belong to a pending link
     d = tmp_path / transfers.DOWNLOAD_SUBDIR
     d.mkdir()
     old = d / "dlink-0123456789ab"
