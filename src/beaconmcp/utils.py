@@ -13,6 +13,9 @@ cross-cutting patterns BeaconMCP relies on to stay token-efficient:
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
 import re
 import time
 from datetime import datetime, timezone
@@ -105,7 +108,19 @@ def parse_since(value: Any, now: float | None = None) -> int | None:
 
 def session_owner() -> str | None:
     """Get the verified request principal; None is reserved for local callers."""
+    from .access import current_grant
     from .auth import current_bearer_token, current_client_id
+
+    grant = current_grant.get()
+    if grant is not None:
+        if not grant.active():
+            raise PermissionError("The request identity is no longer valid.")
+        if grant.client_id == grant.owner_id and not grant.client_id.startswith("~"):
+            return grant.client_id
+        # reserve ~ for a bounded key over both IDs, including imported IDs with separators
+        pair = json.dumps([grant.client_id, grant.owner_id], separators=(",", ":")).encode("ascii")
+        digest = base64.urlsafe_b64encode(hashlib.sha256(pair).digest()).rstrip(b"=")
+        return "~" + digest.decode("ascii")
 
     owner = current_client_id()
     if owner is None and current_bearer_token.get() is not None:

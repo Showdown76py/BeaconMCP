@@ -2063,23 +2063,20 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 },
             )
 
-        # Populate the SDK's transport principal after BeaconMCP has
-        # authenticated the request. The SDK binds legacy sessions to this
-        # stable client identity; rotating a token for the same client does
-        # not change the principal. No additional privileges are granted.
+        # token rotation keeps the SDK session only for the same client and owner
         from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
         from mcp.server.auth.provider import AccessToken as MCPAccessToken
 
         client_id, owner_id = identity
         request.scope["user"] = AuthenticatedUser(MCPAccessToken(
-            token=bearer, client_id=client_id, scopes=[],
+            token=bearer, client_id=client_id, subject=owner_id, scopes=[],
         ))
 
         # Expose the bearer to downstream MCP tools via ContextVar so
         # security_end_session can revoke it after responding.
         def still_active() -> bool:
             try:
-                return _request_identity(bearer) == identity
+                return current_bearer_token.get() == bearer and _request_identity(bearer) == identity
             except (auth.TokenStoreUnavailable, auth.ClientRegistryUnavailable):
                 return False
 

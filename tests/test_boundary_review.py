@@ -279,7 +279,7 @@ def delegation(tmp_path, monkeypatch):
     registry = tmp_path / "clients.json"
     store = ClientStore(registry)
     owner, _, seed = store.create("owner")
-    other, _, _ = store.create("other")
+    other, _, other_seed = store.create("other")
     client, secret = store.create_dynamic(
         owner_client_id=owner,
         name="connector",
@@ -306,6 +306,7 @@ def delegation(tmp_path, monkeypatch):
     return SimpleNamespace(
         app=app,
         owner=owner,
+        other_seed=other_seed,
         client=client,
         seed=seed,
         assign=assign,
@@ -596,3 +597,139 @@ async def test_invalid_persisted_consent_cannot_be_read_as_a_direct_grant(
         assert response.headers["cache-control"] == "no-store"
     with pytest.raises(TokenStoreUnavailable):
         TokenStore(delegation.path, require_persistence=True)
+
+
+async def test_transport_session_cannot_follow_a_connector_to_the_next_account(
+    delegation,
+):
+    from test_mcp_http_stack import _handshake, _rpc
+    from test_oidc import _browser
+
+    app = delegation.app
+    async with app.router.lifespan_context(app), _browser(app) as browser:
+        original = (
+            await _exchange(browser, delegation, await _permit(browser, delegation))
+        ).json()
+        headers = await _handshake(browser, original["access_token"])
+        rotated = (await _rotate(browser, delegation.credentials, original)).json()
+        headers["Authorization"] = f"Bearer {rotated['access_token']}"
+        assert (
+            await browser.post("/mcp", headers=headers, json=_rpc("tools/list", 2))
+        ).status_code == 200
+        delegation.restore_owner()
+        delegation.seed = delegation.other_seed
+        new = (
+            await _exchange(browser, delegation, await _permit(browser, delegation))
+        ).json()
+        headers["Authorization"] = f"Bearer {new['access_token']}"
+        assert (
+            await browser.post("/mcp", headers=headers, json=_rpc("tools/list", 3))
+        ).status_code == 404
+        fresh = await _handshake(browser, new["access_token"])
+        assert fresh["Mcp-Session-Id"] != headers["Mcp-Session-Id"]
+
+
+def test_audit_grace_does_not_keep_session_access_alive(monkeypatch):
+    from beaconmcp import access, auth
+    from beaconmcp.utils import session_owner
+
+    store = auth.TokenStore()
+    monkeypatch.setattr(auth, "_active_token_store", store)
+    issued, _ = store.issue("operator")
+    token = auth.current_bearer_token.set(issued)
+    grant = access.current_grant.set(
+        access.Grant(
+            "operator",
+            "operator",
+            lambda: store.validate_for_request(issued) == "operator",
+        )
+    )
+    try:
+        assert session_owner() == "operator"
+        assert store.revoke(issued)
+        assert auth.current_client_id() == "operator"
+        with pytest.raises(PermissionError):
+            session_owner()
+    finally:
+        access.current_grant.reset(grant)
+        auth.current_bearer_token.reset(token)
+
+
+def test_internal_ownership_keys_are_stable_bounded_and_distinct(monkeypatch):
+    from beaconmcp import access, auth
+    from beaconmcp.utils import session_owner
+
+    def key(client, owner):
+        monkeypatch.setattr(auth, "current_client_id", lambda: client)
+        token = access.current_grant.set(access.Grant(client, owner, lambda: True))
+        try:
+            return session_owner()
+        finally:
+            access.current_grant.reset(token)
+
+    assert key("account", "account") == "account"
+    cases = [("a:b", "c"), ("a", "b:c"), ("a", "b"), ("a", "c"), ("x" * 256, "é")]
+    keys = [key(*pair) for pair in cases]
+    assert keys == [key(*pair) for pair in cases]
+    assert len(set(keys)) == len(cases)
+    assert all(value.isascii() and len(value) <= 64 for value in keys)
+    for value in keys:
+        assert key(value, value) != value
+
+
+def test_reassigned_connector_cannot_poll_existing_jobs_and_links(
+    tmp_path, monkeypatch
+):
+    from beaconmcp import access, auth, transfers
+    from beaconmcp.proxmox.system import _staging_dir
+    from beaconmcp.ssh import client as ssh
+    from beaconmcp.utils import session_owner
+
+    now = [1000.0]
+    monkeypatch.setattr(auth, "current_client_id", lambda: "connector")
+    monkeypatch.setattr(transfers, "time", SimpleNamespace(time=lambda: now[0]))
+    client = SimpleNamespace(
+        _config=SimpleNamespace(server=SimpleNamespace(transfers_dir=tmp_path))
+    )
+    uploads = transfers.UploadLinkStore()
+    downloads = transfers.DownloadLinkStore(clock=lambda: now[0])
+    token = access.current_grant.set(access.Grant("connector", "first", lambda: True))
+    try:
+        folder = _staging_dir(client)
+        staged = folder / "download"
+        staged.write_bytes(b"fixture")
+        job = ssh.SSHExecSession("job", "host", "command", owner=session_owner())
+        monkeypatch.setattr(ssh, "_ssh_sessions", {"job": job})
+        sent = uploads.issue(
+            node="lab", vmid=100, dest="/fixture", max_bytes=1024, staging_dir=folder
+        )
+        saved = downloads.issue(
+            node="lab",
+            vmid=100,
+            source="/fixture",
+            filename="download",
+            staged_path=staged,
+            size=7,
+            sha256=None,
+            max_total_bytes=1024,
+        )
+        assert ssh.SSHClient.get_session("job") is job
+        assert uploads.get(sent.link_id) is sent
+        assert downloads.get(saved.link_id) is saved
+    finally:
+        access.current_grant.reset(token)
+    token = access.current_grant.set(access.Grant("connector", "second", lambda: True))
+    try:
+        assert _staging_dir(client) != folder
+        assert ssh.SSHClient.get_session("job") is None
+        assert uploads.get(sent.link_id) is None
+        assert downloads.get(saved.link_id) is None
+        assert downloads.peek(saved.token) is saved
+    finally:
+        now[0] = max(sent.expires_at, saved.expires_at)
+        downloads.sweep()
+        access.current_grant.reset(token)
+    assert uploads.claim(sent.token) is None
+    assert downloads.claim(saved.token) is None
+    assert saved.status == sent.status == "expired"
+    assert not staged.exists()
