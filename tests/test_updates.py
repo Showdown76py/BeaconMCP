@@ -798,6 +798,70 @@ def test_startup_check_command_passes_the_config(tmp_path):
     assert cmd == [sys.executable, "-m", "beaconmcp", "check-startup", "--config", str(tmp_path / "b.yaml")]
 
 
+@pytest.mark.parametrize("absolute", [True, False])
+def test_update_rechecks_the_service_configuration(checkout, upstream, monkeypatch, tmp_path, absolute):
+    live = tmp_path / "service files"
+    live.mkdir()
+    monkeypatch.chdir(live)
+    path = Path("lab.yaml")
+    path.write_text("server:\n  clients_file: clients.json\n")
+    (live / "clients.json").write_text("live fixture")
+    (checkout / path).write_text("server: {}\n")
+    (checkout / "clients.json").write_text("checkout fixture")
+    if absolute:
+        path = path.absolute()
+    _advance(upstream, "target")
+    seen = []
+
+    def run(cmd, cwd, timeout, env=None):
+        if "check-startup" in cmd:
+            selected = cwd / cmd[cmd.index("--config") + 1]
+            seen.append((selected.read_text(), (cwd / "clients.json").read_text()))
+        else:
+            assert cwd == checkout
+        return 0, ""
+
+    monkeypatch.setattr(updates, "_run", run)
+    result = updates.apply_update(install=_install(checkout), config_path=path)
+    assert result.ok
+    assert seen == [(path.read_text(), "live fixture")]
+
+
+def test_manual_startup_checks_the_service_files(checkout, monkeypatch, tmp_path):
+    live = tmp_path / "service's files"
+    live.mkdir()
+    monkeypatch.chdir(live)
+    path = Path("test config.yaml")
+    path.write_text("fixture")
+    probe = tmp_path / "startup stub"
+    probe.write_text('#!/bin/sh\ncat "$5"\n')
+    probe.chmod(0o700)
+    install = _install(checkout)
+    install.python = str(probe)
+    steps = updates.manual_instructions(install, config_path=path)
+    startup = next(step for step in steps if "check-startup" in step)
+    assert subprocess.check_output(["sh", "-ec", startup], cwd=checkout, text=True) == "fixture"
+
+
+def test_drift_does_not_substitute_checkout_yaml_after_a_missing_config(checkout, upstream, tmp_path):
+    (checkout / "beaconmcp.yaml").write_text("server:\n  port: 8420\n")
+    _advance(upstream, "target")
+    info = updates.check_for_update(install=_install(checkout), config_path=tmp_path / "missing.yaml")
+    assert "server.port" in info.drift.new_config_keys
+
+
+def test_drift_uses_the_environment_next_to_the_active_config(checkout, upstream, tmp_path, monkeypatch):
+    cfg = tmp_path / "live.yaml"
+    cfg.write_text("server: {}\n")
+    (checkout / ".env").write_text("CHECKOUT_ONLY=1\n")
+    (cfg.parent / ".env").write_text("SERVICE_ONLY=1\n")
+    monkeypatch.delenv("CHECKOUT_ONLY", raising=False)
+    monkeypatch.delenv("SERVICE_ONLY", raising=False)
+    _advance(upstream, "target", {".env.example": "CHECKOUT_ONLY=\nSERVICE_ONLY=\n"})
+    info = updates.check_for_update(install=_install(checkout), config_path=cfg)
+    assert info.drift.new_env_vars == ["CHECKOUT_ONLY"]
+
+
 def test_diverged_checkout_is_reported_as_a_blocker(checkout, upstream):
     _commit(checkout, "local hotfix")
     _advance(upstream, "feat: thing")

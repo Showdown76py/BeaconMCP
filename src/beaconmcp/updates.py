@@ -411,7 +411,7 @@ def config_drift(root: Path, ref: str, config_path: Path | None = None) -> Confi
 
     code, new_env, _ = _git(root, "show", f"{ref}:.env.example")
     if code == 0:
-        local_env = _read_local(root, ".env") or ""
+        local_env = _read_local(config_path.parent if config_path else root, ".env") or ""
         known = set(_env_names(local_env, include_comments=False)) | set(os.environ)
         for name in _env_names(new_env):
             if name not in known and name not in drift.new_env_vars:
@@ -419,14 +419,8 @@ def config_drift(root: Path, ref: str, config_path: Path | None = None) -> Confi
 
     code, new_yaml, _ = _git(root, "show", f"{ref}:beaconmcp.yaml.example")
     if code == 0:
-        local_yaml = None
-        if config_path and config_path.is_file():
-            try:
-                local_yaml = config_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                local_yaml = None
-        if local_yaml is None:
-            local_yaml = _read_local(root, "beaconmcp.yaml") or ""
+        selected = config_path or root / "beaconmcp.yaml"
+        local_yaml = _read_local(selected.parent, selected.name) or ""
         have = _yaml_paths(local_yaml)
         # Anything the operator already configured, plus its ancestors, is
         # "known"; only genuinely new leaves are worth reporting.
@@ -529,11 +523,15 @@ def manual_instructions(
             git_steps = ["git fetch --tags origin", f"git merge --ff-only --no-overwrite-ignore {shlex.quote(release_tag)}"]
         else:
             git_steps = ["git pull --ff-only"]
+        check = "PYTHONSAFEPATH=1 " + shlex.join(_startup_check_command(install, config_path))
+        service_dir = Path.cwd()
+        if service_dir != install.root:
+            check = f"(cd {shlex.quote(str(service_dir))} && {check})"
         steps = [
             f"cd {shlex.quote(str(install.root))}", *git_steps,
             f'PIP_CONSTRAINT="$PWD/{CONSTRAINTS_FILE}" PIP_BUILD_CONSTRAINT="$PWD/{CONSTRAINTS_FILE}" '
             f"{pip} install -e . -c {CONSTRAINTS_FILE}",
-            shlex.join(_startup_check_command(install, config_path)),
+            check,
         ]
         if install.service:
             steps.append(f"systemctl restart {install.service}")
@@ -1590,8 +1588,10 @@ def _apply_update_locked(
     # imports every module and builds the HTTP app -- not the copy this
     # process imported at boot. validate-config alone only imported
     # config.py, so a broken import anywhere else sailed through.
+    # relative yaml and state paths belong to the service's working directory
     code, out = _run(
-        _startup_check_command(install, config_path), root, _STARTUP_CHECK_TIMEOUT,
+        _startup_check_command(install, config_path), Path("."), _STARTUP_CHECK_TIMEOUT,
+        env={**os.environ, "PYTHONSAFEPATH": "1"},
     )
     if code != 0:
         detail = _failure_detail(out)
