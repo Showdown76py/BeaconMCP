@@ -1,113 +1,79 @@
-<div align="center">
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="src/beaconmcp/assets/wordmark-dark.svg">
+    <img alt="BeaconMCP" src="src/beaconmcp/assets/wordmark-light.svg" width="336" height="56">
+  </picture>
+</h1>
 
-# BeaconMCP
+BeaconMCP connects a web console and MCP clients to **Proxmox VE, SSH hosts and physical management controllers**. Check a guest, follow a backup to its final state or inspect power when the operating system is down. Configure only the systems you use. The console works without an AI provider.
 
-[![Python 3.11+](https://img.shields.io/badge/python-3.11+-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
-[![MCP Protocol](https://img.shields.io/badge/MCP-Model_Context_Protocol-5A67D8)](https://modelcontextprotocol.io/)
-[![Proxmox VE](https://img.shields.io/badge/Proxmox-VE_8.x-E57000?logo=proxmox&logoColor=white)](https://www.proxmox.com/)
-[![License](https://img.shields.io/badge/license-Apache_2.0_%2B_Commons_Clause-red)](LICENSE)
+[Install](docs/installation.md) · [Connect a client](docs/clients.md) · [Use the console](docs/dashboard.md) · [Tool reference](docs/tools.md) · [Security](docs/security.md)
 
-**One MCP endpoint for a Proxmox cluster, the hardware under it, and your SSH hosts.**
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/dashboard-demo/overview-dark.png">
+  <img src="docs/dashboard-demo/overview.png" alt="Overview in a three-node test lab with CPU, memory, uptime and the guest filter">
+</picture>
 
-</div>
+*The running console connected to a synthetic lab. [See the mobile view and task workflow](docs/dashboard-demo/README.md).*
 
----
+## Try it without infrastructure
 
-BeaconMCP is a remote MCP server (Streamable HTTP, OAuth 2.1 + TOTP). It exposes a Proxmox VE
-cluster, the BMCs of the machines running it (HP iLO, IPMI, Redfish), and arbitrary SSH-reachable
-hosts as a single authenticated endpoint. An MCP client can then diagnose a crash, power-cycle a
-frozen host, migrate a VM, or run a command inside a guest without you opening four different web
-UIs.
+Use Python 3.11 or later on a Unix-like system. Start in a clean checkout of the revision you want to test. These commands create a virtual environment, install the constrained dependencies and exercise the SDK against disposable machines simulated in memory.
 
-Capabilities are independent: configure a full cluster, three VPS reachable only by SSH, a rack of
-IPMI BMCs, or any mix. Tools are registered per capability, so an SSH-only deployment never exposes
-`proxmox_*` tools. There is no hard-coded node count. Nodes, BMC devices and SSH hosts are all lists
-in one YAML file, with secrets referenced as `${ENV_VAR}`.
-
-Tested with Assistant (web, mobile, desktop), ChatGPT, Gemini, Mistral, VS Code, Cursor and
-OpenCode.
-
-## Quick start
-
-Docker is the fastest path. Run it on a Proxmox node, or anywhere on the same LAN.
-
-```bash
-git clone https://github.com/Showdown76py/BeaconMCP.git
-cd BeaconMCP
-cp beaconmcp.yaml.example beaconmcp.yaml    # describe your topology
-cp .env.example .env                        # fill in the ${VAR} secrets
-docker compose up -d
-
-docker compose exec beaconmcp beaconmcp validate-config
-docker compose exec beaconmcp beaconmcp auth create --name "Assistant Web"
-curl http://localhost:8420/health
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+export PIP_CONSTRAINT="$PWD/constraints.txt"
+export PIP_BUILD_CONSTRAINT="$PIP_CONSTRAINT"
+python -m pip install -c constraints.txt '.[wizard]'
+python tests/test_integration.py --section proxmox
+python scripts/tool_reference.py --shape pve-ssh
 ```
 
-`auth create` prints a client id, a client secret and a TOTP seed as a QR code, **once**. Scan it
-into an authenticator app before closing the terminal.
+The test prints the outcomes of guest and task checks. The final command lists the tools a sample Proxmox and SSH installation can advertise with updates off. Neither command needs a service account, a running cluster or an API key.
 
-The server listens on `:8420` in plain HTTP. Put a reverse proxy with TLS in front of it, list the
-public hostname under `server.allowed_hosts` (enforced on every route, not only `/mcp`), then add
-the connector to your client.
+## Connect your lab
 
-There is also a TUI wizard (`beaconmcp init`) that writes the YAML for you, and a bare-metal systemd
-install. Both are covered in [Installation](docs/installation.md).
+1. Choose [Compose, systemd or a manual install](docs/installation.md). Set up a private state directory and a stable dashboard session key. For an interactive configuration, run `beaconmcp init` in the environment with the wizard installed.
+2. Add one target with limited upstream privileges. Set `server.access.default_role` to `observer`, select the `extended` confirmation profile and enable `server.confirm_strict` before connecting an assistant. Keep the listener on loopback during setup.
+3. Run `beaconmcp validate-config` and `beaconmcp check-startup` in the service environment. Both run locally. For built-in authentication, create the first identity with `beaconmcp auth create --name "Lab operator"`. Store the secret privately and scan the displayed QR code with an authenticator.
+4. Start the service following the installation guide. Open `/app/overview` on your origin. Use **API access** or **Connectors** to set up a client. The Streamable HTTP endpoint is `/mcp`. Use HTTPS for remote access.
+5. Call `tools/list` as that identity. Begin with a read such as `cluster_overview` or `bmc_list_devices`. Grant additional access only after checking the returned targets and the client's approval behavior.
 
-## Documentation
+**Existing installations** should read the [upgrade and rollback guide](docs/configuration-upgrade.md) before first startup. Back up the credential registry, session key, configuration, databases and SSH pins together. Some schema changes require a fresh sign-in.
 
-| Guide | What's in it |
-|-------|--------------|
-| [Installation](docs/installation.md) | Requirements, Docker, systemd install, config wizard, reverse proxy, updates |
-| [Configuration](docs/configuration.md) | The two config files, every YAML key that matters, where to run the server |
-| [Tools](docs/tools.md) | The 52 MCP tools, grouped by module |
-| [Updates](docs/updates.md) | The update notice, the self-update tools, and how to turn both off |
-| [Client setup](docs/clients.md) | Assistant, ChatGPT, Gemini, Mistral, VS Code, Cursor, OpenCode |
-| [Security](docs/security.md) | What to review before approving a tool call, token handling, TOTP hygiene |
-| [Dashboard](docs/dashboard.md) | The optional `/app/*` web panel: login, API tokens, Gemini chat |
-| [Behind Cloudflare](docs/cloudflare.md) | WAF, Access and caching rules that stop Cloudflare from eating MCP traffic |
-| [TOTP automation](docs/totp-automation.md) | Machine-held TOTP for unattended jobs, and why you probably shouldn't |
-| [Troubleshooting](docs/troubleshooting.md) | Common errors and what actually fixed them |
-| [Tests](docs/tests.md) | Unit tests and the live-cluster integration script |
+## What to check during an incident
 
-## Architecture
+| Question | In the console | From an MCP client |
+| --- | --- | --- |
+| Where is the guest running? | Search **Overview** by name or VMID. Check the node and missing inventory. | Use `vm_find`, then `proxmox_vm_status` with that node and ID. |
+| Did the backup finish? | Open **Operations** and select the task or enter its full UPID. | Call `proxmox_get_tasks`, then `proxmox_task_status`. A submission can still fail. |
+| Is the physical server powered on? | Select **Check power** next to the controller. | Use `bmc_power_status` with its exact device ID. Confirm TLS and the selected system. |
+| Did a command outlive the client? | Check recent SSH sessions for the current client in **Operations**. | Poll the matching command tool with `exec_id`. Inspect the exit code before repeating anything. |
 
-```
-Clients (Assistant, ChatGPT, Gemini, …)
-             │
-             │ HTTPS (reverse proxy / tunnel)
-             ▼
-┌──────────────────────────────────┐
-│   BeaconMCP  (HTTP :8420)        │
-│   ├── proxmox/   → Proxmox API   │
-│   ├── ssh/       → SSH :22       │
-│   ├── bmc/       → iLO / IPMI    │
-│   └── dashboard/ → /app/*        │
-└──────────────────────────────────┘
-             │
-             ▼
-Proxmox nodes (N)  ·  BMC devices (N)  ·  SSH hosts (N)
-```
+## How access works
 
-Run BeaconMCP on the same local network as the cluster. Every `proxmox.nodes[].host` is then a plain
-LAN IP that works for both the Proxmox API (`:8006`) and SSH (`:22`), which is what makes the
-`ssh.inherit_proxmox_nodes` shortcut and the iLO SSH-jump tunnel usable.
-[Configuration](docs/configuration.md#where-to-run-it) explains what breaks when a node is only
-reachable through a public FQDN.
+One Python service hosts OAuth, the browser UI and the MCP endpoint. An HTTP bearer identifies a client and its owner. The server filters tools, checks the active role, requests confirmation where required and dispatches to the configured backend. The dashboard uses the local MCP endpoint for infrastructure calls. It keeps sessions, conversations, passkeys and usage in SQLite.
 
-## Before you point a model at your infrastructure
+- **Permissions** apply to the whole configured inventory. Without `server.access`, authenticated owners retain administrator rights. Distinct machine boundaries need separate deployments and upstream credentials.
+- **Approval** depends on both the tool and the arguments. In the default non-strict mode, calls can proceed when a client has no form support. A rejected or failed prompt blocks execution. Check the [confirmation matrix](docs/confirmation-profiles.md).
+- **Trust** starts with a restricted listener, exact allowed hosts and origins, trusted proxy addresses, verified TLS and SSH host keys. Protect shell access, transfer links, backups and logs as privileged data.
+- **Optional AI** uses Gemini for Assistant conversations. A request can send conversation content and tool results to the provider. Keep secrets out of prompts and review [usage estimates and limits](docs/dashboard.md).
+- **Compatibility** varies by client. OAuth, bearer headers, form elicitation and MCP Apps are independent capabilities. Check the [client guide](docs/clients.md) before relying on any one of them.
 
-BeaconMCP exposes tools that destroy things: `ssh_run`, `proxmox_run`, `bmc_power_off`,
-`vm_bulk_action`, `proxmox_vm_create`. A model that misreads a VMID will run the command anyway.
+## Guides by role
 
-- Turn off auto-approve in every client. Never accept "always allow this tool".
-- Read the `command` argument before approving. If it hit the wrong host, could you recover?
-- Treat a `/app/tokens` bearer as root on your nodes for its whole lifetime (30 days by default).
+| Audience | Guides |
+| --- | --- |
+| Operators | [Dashboard](docs/dashboard.md) · [Tools and results](docs/tools.md) · [Troubleshooting](docs/troubleshooting.md) |
+| Administrators | [Installation](docs/installation.md) · [Configuration](docs/configuration.md) · [Identity and storage](docs/security.md) · [Client registry](docs/client-registry-compatibility.md) |
+| Administrators planning a change | [Upgrades](docs/configuration-upgrade.md) · [Updates](docs/updates.md) · [Cloudflare](docs/cloudflare.md) · [Automated TOTP](docs/totp-automation.md) |
+| Contributors | [Development and testing](docs/tests.md) · [Design system](docs/design-system.md) · [Brand assets](docs/brand.md) |
 
-The full checklist, including what the integrated chat confirms on your behalf, is in
-[docs/security.md](docs/security.md).
+## Contributing
+
+Start with a small reproduction on synthetic data. Add a regression test, update the matching guide and run the [local checks](docs/tests.md). For a tool change, verify discovery, permissions, both confirmation profiles and failure responses. For a UI change, include keyboard and narrow-screen evidence without credentials.
 
 ## License
 
-[Apache 2.0 with Commons Clause](LICENSE). Use, fork and modification are free; reselling the
-software, including as a hosted service, requires a separate commercial license. The code stays
-source-available.
+[Apache License 2.0 with the Commons Clause](LICENSE). Read the complete terms before redistributing the software. [Bundled client marks](src/beaconmcp/assets/client_logos/SOURCE.md) have separate provenance.
