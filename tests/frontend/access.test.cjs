@@ -22,12 +22,13 @@ function element(values = {}) {
   };
 }
 
-function load({ writeText, keys } = {}) {
+function load({ writeText, keys, create } = {}) {
   const secret = element({ value: "temporary value", textContent: "temporary value", closest: () => ({ open: false }) });
   const button = element({ hidden: true, dataset: { copyTarget: "issued-value" } });
   const feedback = element();
   const otp = element({ value: "111111" });
   const title = element();
+  const link = element();
   const details = element({ open: true, querySelector: key => key === "summary" ? title : otp });
   const register = element();
   const status = element();
@@ -36,6 +37,7 @@ function load({ writeText, keys } = {}) {
     querySelector: key => key === "button" ? register : status,
   });
   const elements = {
+    "create-token": create,
     "issued-value": secret, "issued-value-status": feedback, "passkey-form": form,
     "create-passkey": element({ hidden: true }), "passkey-help": element(),
   };
@@ -48,6 +50,7 @@ function load({ writeText, keys } = {}) {
     createElement() { return { submit() { requests.push([this.method, this.action]); } }; },
     querySelector: () => ({ href: "/app/tokens" }),
     querySelectorAll: key => ({
+      'a[href="#create-token"]': [link],
       "[data-copy-target]": [button],
       ".access details": [details],
       'input[name="totp"]': [otp],
@@ -56,8 +59,24 @@ function load({ writeText, keys } = {}) {
   runInNewContext(source, {
     document, window, navigator: { clipboard: { writeText } }, setTimeout() {}, clearTimeout() {},
   });
-  return { secret, button, feedback, otp, title, details, form, register, status, elements, requests, navigations, window };
+  return { secret, button, feedback, otp, title, link, details, form, register, status, elements, requests, navigations, window };
 }
+
+test("the guide opens creation without fragment navigation stealing focus", () => {
+  const target = element();
+  const create = element({ tagName: "DETAILS", open: false, querySelector: () => target });
+  const { link } = load({ create });
+  let jumps = 0;
+  const preventDefault = () => jumps++;
+  link.emit("click", { preventDefault, metaKey: true });
+  assert.equal(create.open, false);
+  link.emit("click", { preventDefault });
+  assert.equal(jumps, 1);
+  assert.equal(create.open, true);
+  assert.equal(target.focused, true);
+  load({ create: element({ tagName: "P" }) }).link.emit("click", { preventDefault });
+  assert.equal(jumps, 1);
+});
 
 test("copy waits for the clipboard and gives a manual fallback on rejection", async () => {
   let finish;

@@ -47,6 +47,7 @@
 
 {% macro issue(token=false) %}
   {% set route = "/app/tokens" if token else "/app/connectors" %}
+  {% set return_to = route ~ "?client=" ~ selected if token else route %}
   {% set blocked = (not sso_fresh if sso_user else locked) %}
   <form method="post" action="{{ route if token else '/app/connectors/slug' }}" class="issue-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -55,10 +56,10 @@
       <p class="{{ 'notice' if blocked else 'console-muted' }}">
         {% if blocked %}<strong>Recent verification required.</strong>{% endif %}
         Confirmed by your SSO sign-in when your provider reports it within the last 10 minutes.
-        {% if blocked %}<a href="/app/sso?reauth=1&amp;next={{ route }}">Sign in again to continue</a>{% endif %}
+        {% if blocked %}<a href="/app/sso?reauth=1&amp;next={{ return_to|urlencode }}">Sign in again to continue</a>{% endif %}
       </p>
     {% elif locked %}
-      <p class="notice error">Too many attempts. Wait five minutes, then <a href="{{ route }}">try again</a>.</p>
+      <p class="notice error">Too many attempts. Wait five minutes, then <a href="{{ return_to }}">try again</a>.</p>
     {% endif %}
     <div class="issue-fields">
       <label>
@@ -71,7 +72,7 @@
         <label>
           2FA code
           <input type="text" name="totp" required inputmode="numeric" pattern="[0-9]{6}"
-                 minlength="6" maxlength="6" autocomplete="one-time-code" aria-describedby="code-tip"
+                 minlength="6" maxlength="6" autocomplete="one-time-code"{% if not blocked %} aria-describedby="code-tip"{% endif %}
                  placeholder="6 digits" {% if blocked %}disabled{% endif %}>
         </label>
       {% endif %}

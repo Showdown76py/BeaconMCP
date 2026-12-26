@@ -142,7 +142,7 @@
     <p class="console-muted">Each token grants your account’s tool permissions.
       New tokens remain valid {{ "for " if named_ttl_label != "until revoked" else "" }}{{ named_ttl_label }}.</p>
     {% if form_error %}
-      <p class="notice error" role="alert" tabindex="-1" autofocus>{{ form_error }}</p>
+      <p class="notice error" role="alert" tabindex="-1" autofocus{% if not can_create %} id="create-token"{% endif %}>{{ form_error }}</p>
     {% endif %}
     {% if can_create %}
       <details class="create" id="create-token"{% if form_error %} open{% endif %}>
@@ -150,7 +150,7 @@
         {{ issue(true) }}
       </details>
     {% elif not form_error %}
-      <p class="notice" id="create-token">Limit reached. Revoke a token before creating another.</p>
+      <p class="notice" id="create-token" tabindex="-1">Limit reached. Revoke a token before creating another.</p>
     {% endif %}
     {% if tokens %}
       <ul class="credentials">

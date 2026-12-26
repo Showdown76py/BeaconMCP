@@ -30,11 +30,12 @@
 
   const create = document.getElementById("create-token");
   for (const link of document.querySelectorAll('a[href="#create-token"]')) {
-    link.addEventListener("click", () => {
-      if (create?.tagName === "DETAILS") {
-        create.open = true;
-        create.querySelector('input[name="name"]')?.focus({ preventScroll: true });
-      }
+    link.addEventListener("click", event => {
+      if (create?.tagName !== "DETAILS" || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      create.open = true;
+      const target = create.querySelector('input[name="name"]:enabled, a[href]') || create.querySelector("summary");
+      target.focus();
     });
   }
 

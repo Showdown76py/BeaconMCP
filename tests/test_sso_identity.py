@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import time
+from html import unescape
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -412,6 +413,28 @@ async def test_reauth_sends_max_age_zero(
         reauth = await b.get("/app/sso", params={"reauth": "1", "next": "/app/tokens"})
     assert "max_age" not in parse_qs(urlparse(plain.headers["location"]).query)
     assert parse_qs(urlparse(reauth.headers["location"]).query)["max_age"] == ["0"]
+
+
+async def test_token_step_up_returns_to_the_selected_guide(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, idp: FakeIdP,
+) -> None:
+    app, _ = _build(tmp_path, monkeypatch, mode="sso")
+    idp.claims.update(groups=["tsa-beaconmcp"], auth_time=int(time.time()) - 3600)
+    target = "/app/tokens?client=vscode"
+    async with _browser(app) as b:
+        await _idp_round_trip(b, idp, "/app/sso", {})
+        page = await b.get(target)
+        link = page.text.split('href="/app/sso?', 1)[1].split('"', 1)[0]
+        params = parse_qs(unescape(link))
+        assert params == {"reauth": ["1"], "next": [target]}
+        idp.claims["auth_time"] = int(time.time())
+        callback = await _idp_round_trip(
+            b, idp, "/app/sso", {key: value[0] for key, value in params.items()},
+        )
+        assert callback.headers["location"] == target
+        fresh = await b.get(target)
+        assert 'value="vscode" selected' in fresh.text
+        assert "Sign in again to continue" not in fresh.text
 
 
 @pytest.mark.parametrize(("auth_time", "ok"), [

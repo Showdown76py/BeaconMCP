@@ -249,6 +249,30 @@ def test_replayed_token_form_opens_without_a_stale_code(access):
     assert 'value="Workshop"' in result.text and "945178" not in result.text
 
 
+def test_guide_still_has_a_destination_after_reaching_the_limit(access):
+    browser, deps, csrf = access
+    for i in range(deps.token_store.NAMED_TOKEN_CAP):
+        deps.token_store.issue("c", name=f"Notebook {i}")
+    full = browser.get("/app/tokens")
+    stale = browser.post(
+        "/app/tokens",
+        data={"csrf_token": csrf, "name": "Office", "totp": "123456"},
+    )
+    for page in (full, stale):
+        assert 'href="#create-token"' in page.text
+        tag, attrs = _markup_controls(page.text)["create-token"]
+        assert tag == "p" and attrs["tabindex"] == "-1"
+        assert page.text.count('id="create-token"') == 1
+
+
+def test_locked_issue_form_keeps_the_guide_without_an_orphan_hint(access):
+    browser, deps, _ = access
+    deps.totp_locked = lambda *args: True
+    page = browser.get("/app/tokens?client=vscode").text
+    assert 'href="/app/tokens?client=vscode">try again' in page
+    assert 'aria-describedby="code-tip"' not in page
+
+
 def test_client_guides_do_not_require_dynamic_registration(access):
     browser, deps, _ = access
     deps.dyn_reg = None
