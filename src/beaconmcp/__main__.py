@@ -650,7 +650,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
     from starlette.routing import Mount, Route
 
-    from urllib.parse import urlencode, urlparse
+    from urllib.parse import urlencode
 
     from . import audit
     from . import auth
