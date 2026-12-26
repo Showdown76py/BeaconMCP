@@ -38,6 +38,8 @@ _logger = logging.getLogger("beaconmcp.config")
 # token would be a lie. Kept here, not imported, so the loader stays free of
 # the auth module.
 MAX_REFRESH_TOKEN_TTL = 3600 * 24
+DEFAULT_ALLOWED_HOSTS = ("127.0.0.1:*", "localhost:*", "[::1]:*")
+DEFAULT_ALLOWED_ORIGINS = ("https://claude.ai", "https://chat.openai.com", "https://gemini.google.com")
 
 
 # --- Dataclasses -----------------------------------------------------------
@@ -262,24 +264,20 @@ class ServerConfig:
     access: AccessPolicy | None = None
 
     def transport_allowlists(self) -> tuple[list[str], list[str]]:
-        def resolve(key: str, configured: list[str], defaults: list[str], *, origins: bool = False) -> list[str]:
+        def resolve(key: str, configured: list[str], defaults: tuple[str, ...], *, origins: bool = False) -> list[str]:
             if configured:
                 return configured
             raw = os.environ.get(key, "").strip()
             if not raw:
-                return defaults
+                return list(defaults)
             items = [item.strip() for item in raw.split(",") if item.strip()]
             if not items:
                 raise ConfigError(f"{key}: expected one or more entries")
             return _allowlist(items, key, origins=origins)
 
         return (
-            resolve("BEACONMCP_ALLOWED_HOSTS", self.allowed_hosts, [
-                "127.0.0.1:*", "localhost:*", "[::1]:*",
-            ]),
-            resolve("BEACONMCP_ALLOWED_ORIGINS", self.allowed_origins, [
-                "https://claude.ai", "https://chat.openai.com", "https://gemini.google.com",
-            ], origins=True),
+            resolve("BEACONMCP_ALLOWED_HOSTS", self.allowed_hosts, DEFAULT_ALLOWED_HOSTS),
+            resolve("BEACONMCP_ALLOWED_ORIGINS", self.allowed_origins, DEFAULT_ALLOWED_ORIGINS, origins=True),
         )
 
     @property

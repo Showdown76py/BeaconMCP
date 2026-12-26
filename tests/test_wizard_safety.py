@@ -116,6 +116,22 @@ def test_new_pve_only_draft_never_creates_invalid_ssh_defaults(tmp_path, monkeyp
     assert cfg.server.host == "127.0.0.1"
 
 
+def test_new_drafts_show_the_runtime_allowlists_but_edits_preserve_inheritance(tmp_path, monkeypatch):
+    from beaconmcp.config import ServerConfig
+
+    monkeypatch.delenv("BEACONMCP_ALLOWED_ORIGINS", raising=False)
+    monkeypatch.delenv("BEACONMCP_ALLOWED_HOSTS", raising=False)
+    draft = wizard.ConfigDraft()
+    assert (draft.server.allowed_hosts, draft.server.allowed_origins) == ServerConfig().transport_allowlists()
+    assert "https://claude.ai" in draft.server.allowed_origins
+    monkeypatch.setenv("BEACONMCP_ALLOWED_ORIGINS", "https://custom.invalid")
+    path, draft = original(tmp_path)
+    draft.server.port = 18420
+    path.write_text(wizard.render_yaml(draft))
+    assert "allowed_origins" not in path.read_text() and "allowed_hosts" not in path.read_text()
+    assert Config.load(path).effective().server.allowed_origins == ["https://custom.invalid"]
+
+
 def test_references_match_the_rendered_document_even_with_hidden_and_disabled_fields(tmp_path):
     text = ORIGINAL.replace("fixture-oidc-secret", "${OIDC_KEY}").replace(
         "  fixture-ssh-secret  ", "${EdgeSecret}",

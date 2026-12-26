@@ -20,6 +20,7 @@ from typing import Any, Callable
 import yaml
 
 from .config import (
+    DEFAULT_ALLOWED_HOSTS, DEFAULT_ALLOWED_ORIGINS,
     MAX_REFRESH_TOKEN_TTL, Config, ConfigError, OidcConfig, ServerConfig, _ENV_REF, _bool,
     _distinct_paths, _integer, _resolve_env_refs, parse_config_yaml, validate_port,
 )
@@ -138,8 +139,8 @@ class BMCDeviceDraft:
 class ServerDraft:
     host: str = "127.0.0.1"
     port: int = 8420
-    allowed_hosts: list[str] = field(default_factory=list)
-    allowed_origins: list[str] = field(default_factory=list)
+    allowed_hosts: list[str] = field(default_factory=lambda: list(DEFAULT_ALLOWED_HOSTS))
+    allowed_origins: list[str] = field(default_factory=lambda: list(DEFAULT_ALLOWED_ORIGINS))
     trusted_proxies: list[str] = field(default_factory=list)
     clients_file: str = ""
     session_key_env: str = ""  # env var name
@@ -551,6 +552,8 @@ def load_yaml_into_draft(path: Path) -> ConfigDraft:
         return "" if value is None else str(flag(value, "strict_host_key_checking")).lower()
 
     draft.server.host = ServerConfig().host
+    draft.server.allowed_hosts = []
+    draft.server.allowed_origins = []
     server = raw.get("server") or {}
     if isinstance(server, dict):
         if server.get("host"):
