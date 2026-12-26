@@ -250,11 +250,22 @@ async def _connect_to_host(
     can reuse the same auth plumbing (password vs. key_file, port override,
     host-key policy from :func:`host_key_policy`) instead of duplicating it.
     """
+    if bool(spec.password) == bool(spec.key_file):
+        raise SSHHostResolutionError("Declare exactly one SSH password or key file.")
     connect_kwargs: dict[str, Any] = {
         "host": spec.host,
         "port": spec.port,
         "username": spec.user,
         "connect_timeout": _CONNECT_TIMEOUT,
+        # ambient SSH config can override the address and supply unrelated keys
+        "config": None,
+        "agent_path": None,
+        "gss_host": None,
+        "x509_trusted_certs": [],
+        "x509_trusted_cert_paths": [],
+        "disable_trivial_auth": True,
+        "password": spec.password,
+        "client_keys": [os.path.expanduser(spec.key_file)] if spec.key_file else None,
     }
     tofu_client: _TofuClient | None = None
     if policy.mode == "file":
@@ -269,10 +280,6 @@ async def _connect_to_host(
         tofu_client = _TofuClient(policy.path, spec.host, spec.port)
         connect_kwargs["client_factory"] = lambda: tofu_client
     # "system": omit the kwarg -> asyncssh uses ~/.ssh/known_hosts.
-    if spec.password:
-        connect_kwargs["password"] = spec.password
-    elif spec.key_file:
-        connect_kwargs["client_keys"] = [os.path.expanduser(spec.key_file)]
     try:
         return await asyncssh.connect(**connect_kwargs)
     except asyncssh.HostKeyNotVerifiable as exc:
