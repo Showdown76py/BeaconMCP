@@ -25,6 +25,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import threading
 import tempfile
 import time
@@ -411,9 +412,7 @@ class ClientStore:
         # from the event loop and worker threads alike, and a reload swaps
         # the whole dict. Re-entrant because ``_load`` may call ``_save``.
         self._lock = threading.RLock()
-        # (mtime_ns, size, inode) of the file as last read or written by
-        # this process. ``None`` when the file does not exist yet.
-        self._disk_sig: tuple[int, int, int] | None = None
+        self._disk_sig: tuple[int, ...] | None = None
         # Called with the ids of the surviving clients after a reload that
         # dropped at least one client. The server hooks
         # ``TokenStore.prune_unknown_clients`` here so the revoked client's
@@ -433,6 +432,9 @@ class ClientStore:
             with self._lock:
                 fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
                 try:
+                    info = os.fstat(fd)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise ClientRegistryUnavailable("invalid registry lock")
                     os.fchmod(fd, 0o600)
                     fcntl.flock(fd, fcntl.LOCK_EX)
                     before = set(self._clients)
@@ -471,10 +473,8 @@ class ClientStore:
                 # even if this process's subsequent mutation failed.
                 callbacks(set(self._clients))
 
-    def _stat_sig(self, *, strict: bool = False) -> tuple[int, int, int] | None:
-        """Cheap change detector for the file: mtime alone is not enough,
-        two CLI writes inside one kernel tick share it, so size and inode
-        (``_save`` replaces the file, so the inode moves) are folded in."""
+    def _stat_sig(self, *, strict: bool = False) -> tuple[int, ...] | None:
+        # permission changes and restores can preserve both size and mtime
         try:
             st = self._path.stat()
         except FileNotFoundError:
@@ -483,7 +483,7 @@ class ClientStore:
             if strict:
                 raise
             return None
-        return (st.st_mtime_ns, st.st_size, st.st_ino)
+        return (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns, st.st_mode)
 
     def _maybe_reload(self, *, require_current: bool = False) -> None:
         sig = self._stat_sig()
@@ -541,6 +541,7 @@ class ClientStore:
         revoked: list[str] = []
         clients: dict[str, Client] = {}
         seen: set[str] = set()
+        subjects: set[str] = set()
         for c in data["clients"]:
             if not isinstance(c, dict):
                 raise ClientRegistryUnavailable("invalid client record")
@@ -554,6 +555,13 @@ class ClientStore:
                     raise ClientRegistryUnavailable(f"invalid client {key}")
             has_secret = bool(c.get("totp_secret"))
             has_owner = bool(c.get("owner_client_id"))
+            if subject := c.get("sso_subject"):
+                if (
+                    subject in subjects or has_secret or c.get("owner_client_id") is not None
+                    or c.get("registration_source") == OPEN_DCR_SOURCE
+                ):
+                    raise ClientRegistryUnavailable("ambiguous SSO identity")
+                subjects.add(subject)
             if has_secret:
                 try:
                     pyotp.TOTP(c["totp_secret"]).byte_secret()
@@ -864,29 +872,30 @@ class ClientStore:
 
     def identity_for(self, client_id: str, *, require_current: bool = False) -> str | None:
         """Resolve the policy owner without merging connector sessions."""
-        if require_current:
-            try:
-                sig = self._stat_sig(strict=True)
-            except OSError as exc:
-                raise ClientRegistryUnavailable("client registry unavailable") from exc
-            if sig is None:
-                raise ClientRegistryUnavailable("client registry missing")
-            if sig != self._disk_sig:
-                self.read_current()
-        else:
-            self._maybe_reload()
-        clients = self._clients
-        client = clients.get(client_id)
-        if client is None:
-            return None
-        if not client.is_connector:
-            return client_id
-        if not client.owner_client_id:
-            return None
-        owner = clients.get(client.owner_client_id)
-        if owner is None or owner.is_connector or (client.is_open_dcr and not owner.is_sso_user):
-            return None
-        return owner.client_id
+        # a concurrent bind can still roll back until the save finishes
+        with self._lock:
+            if require_current:
+                try:
+                    sig = self._stat_sig(strict=True)
+                except OSError as exc:
+                    raise ClientRegistryUnavailable("client registry unavailable") from exc
+                if sig is None:
+                    raise ClientRegistryUnavailable("client registry missing")
+                if sig != self._disk_sig:
+                    self.read_current()
+            else:
+                self._maybe_reload()
+            client = self._clients.get(client_id)
+            if client is None:
+                return None
+            if not client.is_connector:
+                return client_id
+            if not client.owner_client_id:
+                return None
+            owner = self._clients.get(client.owner_client_id)
+            if owner is None or owner.is_connector or (client.is_open_dcr and not owner.is_sso_user):
+                return None
+            return owner.client_id
 
     def ensure_sso_user(self, subject: str, name: str) -> str:
         """hidden client of the sso account ``subject`` ("<issuer>#<sub>"),
@@ -928,7 +937,7 @@ class ClientStore:
             stale = [
                 c.client_id for c in self._clients.values()
                 if c.is_open_dcr and c.owner_client_id is None
-                and now - c.created_at > OPEN_DCR_UNBOUND_TTL
+                and now >= c.created_at + OPEN_DCR_UNBOUND_TTL
             ]
             for cid in stale:
                 del self._clients[cid]
@@ -968,6 +977,8 @@ class ClientStore:
             ):
                 return False
             if client.owner_client_id is None:
+                if time.time() >= client.created_at + OPEN_DCR_UNBOUND_TTL:
+                    return False
                 client.owner_client_id = owner_client_id
                 self._save()
                 return True

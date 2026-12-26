@@ -139,3 +139,129 @@ async def test_refusal_still_wins_if_policy_no_longer_requires_approval():
         await confirm.confirm_destructive(
             None, "bmc_power_reset", {"device_id": "rack"}, tools=[], answer=response
         )
+
+
+def test_strict_identity_check_does_not_ignore_permission_change(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from beaconmcp.auth import ClientRegistryUnavailable, ClientStore
+
+    path = tmp_path / "clients.json"
+    store = ClientStore(path)
+    owner, _, _ = store.create("owner")
+    assert store.identity_for(owner, require_current=True) == owner
+    original = Path.read_text
+
+    def read(target, *args, **kwargs):
+        if target == path and not target.stat().st_mode & 0o400:
+            raise PermissionError
+        return original(target, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    path.chmod(0)
+    try:
+        assert store.exists(owner)
+        with pytest.raises(ClientRegistryUnavailable):
+            store.identity_for(owner, require_current=True)
+    finally:
+        path.chmod(0o600)
+    assert store.identity_for(owner, require_current=True) == owner
+
+
+def test_strict_identity_waits_for_registry_commit_or_rollback(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from beaconmcp.auth import ClientStore
+
+    store = ClientStore(tmp_path / "clients.json")
+    owner = store.ensure_sso_user("issuer#alice", "Alice")
+    connector, _ = store.create_open_dcr(name="client")
+    entered, finish, looking = Event(), Event(), Event()
+
+    def save():
+        entered.set()
+        assert finish.wait(3)
+        raise OSError("fixture disk unavailable")
+
+    def read():
+        looking.set()
+        return store.identity_for(connector, require_current=True)
+
+    monkeypatch.setattr(store, "_save", save)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        binding = pool.submit(store.bind_owner, connector, owner)
+        assert entered.wait(3)
+        try:
+            reading = pool.submit(read)
+            assert looking.wait(3)
+            with pytest.raises(TimeoutError):
+                reading.result(timeout=0.05)
+        finally:
+            finish.set()
+        with pytest.raises(OSError):
+            binding.result(timeout=3)
+        assert reading.result(timeout=3) is None
+
+
+def test_registry_lock_does_not_relabel_an_unrelated_file(tmp_path):
+    import stat
+
+    from beaconmcp.auth import ClientStore
+
+    target = tmp_path / "separate"
+    target.touch()
+    target.chmod(0o640)
+    path = tmp_path / "clients.json"
+    path.with_name("clients.json.lock").hardlink_to(target)
+    with pytest.raises(OSError):
+        ClientStore(path).create("temporary")
+    assert not path.exists()
+    assert stat.S_IMODE(target.stat().st_mode) == 0o640
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_registry_cannot_select_an_ambiguous_sso_owner(tmp_path, mixed):
+    import json
+
+    from beaconmcp.auth import ClientRegistryUnavailable, ClientStore
+
+    path = tmp_path / "clients.json"
+    store = ClientStore(path)
+    owner = store.ensure_sso_user("issuer#alice", "Alice")
+    if mixed:
+        store.create_dynamic(
+            owner_client_id=owner, name="connector", registration_source="fixture"
+        )
+    else:
+        store.ensure_sso_user("issuer#bob", "Bob")
+    rows = json.loads(path.read_text())
+    rows["clients"][1]["sso_subject"] = "issuer#alice" if not mixed else "issuer#bob"
+    path.write_text(json.dumps(rows))
+    snapshot = path.read_bytes()
+    with pytest.raises(ClientRegistryUnavailable):
+        store.read_current()
+    with pytest.raises(ClientRegistryUnavailable):
+        store.ensure_sso_user("issuer#bob", "Bob")
+    assert path.read_bytes() == snapshot
+
+
+@pytest.mark.parametrize("seconds", [0, 1])
+def test_awaiting_registration_cannot_be_bound_after_its_deadline(
+    tmp_path, monkeypatch, seconds
+):
+    from beaconmcp import auth
+
+    store = auth.ClientStore(tmp_path / "clients.json")
+    owner = store.ensure_sso_user("issuer#alice", "Alice")
+    owned, _ = store.create_open_dcr(name="owned")
+    assert store.bind_owner(owned, owner)
+    client, _ = store.create_open_dcr(name="waiting")
+    expiry = store.get(client).created_at + auth.OPEN_DCR_UNBOUND_TTL
+    monkeypatch.setattr(auth.time, "time", lambda: expiry + seconds)
+    assert not store.bind_owner(client, owner)
+    assert store.identity_for(client) is None
+    assert store.bind_owner(owned, owner)
+    store.create_open_dcr(name="next")
+    assert store.get(client) is None
+    assert store.identity_for(owned) == owner
