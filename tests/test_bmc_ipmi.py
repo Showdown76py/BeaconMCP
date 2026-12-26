@@ -103,6 +103,26 @@ async def test_password_never_appears_in_argv() -> None:
     assert mock.await_args.kwargs["env"]["IPMI_PASSWORD"] == "pw"
 
 
+@pytest.mark.parametrize("configured, host, port", [
+    ("ipmi.example.invalid:1623", "ipmi.example.invalid", "1623"),
+    ("[2001:db8::1]:1623", "2001:db8::1", "1623"),
+    ("2001:db8::1", "2001:db8::1", None),
+])
+async def test_ipmi_passes_the_host_and_custom_port_separately(configured, host, port):
+    device = BMCDevice("lab", "ipmi", configured, "reader", "dummy")
+    backend = GenericIPMIBackend(device, _cfg())
+    mock = AsyncMock(return_value=_FakeProc(b"Chassis Power is on\n"))
+    with patch("asyncio.create_subprocess_exec", mock):
+        assert (await backend.power_status())["power_status"] == "on"
+    argv = mock.await_args.args
+    assert argv[argv.index("-H") + 1] == host
+    if port:
+        assert argv[argv.index("-p") + 1] == port
+    else:
+        assert "-p" not in argv
+    assert "dummy" not in argv
+
+
 @pytest.mark.asyncio
 async def test_power_status_parses_on_off() -> None:
     backend = _backend()

@@ -179,6 +179,31 @@ async def test_ilo_localhost_still_uses_https(monkeypatch):
     assert 0 < factory.call_args.kwargs["timeout"] <= 15
 
 
+@pytest.mark.parametrize("configured, host, port", [
+    ("ilo.example.invalid:8443", "ilo.example.invalid", 8443),
+    ("[2001:db8::1]:9443", "2001:db8::1", 9443),
+    ("2001:db8::1", "2001:db8::1", 443),
+])
+async def test_controller_port_and_tls_name_match_on_direct_and_jump_paths(
+    configured, host, port, tunnel, monkeypatch,
+):
+    direct = backend(jump=False, host=configured)
+    assert await direct._resolve_endpoint() == (host, port)
+    _, connection, listener = tunnel
+    factory = MagicMock()
+    factory.return_value.get_host_power_status.return_value = "ON"
+    monkeypatch.setattr(hpilo, "Ilo", factory)
+    context = MagicMock()
+    monkeypatch.setattr(ssl, "create_default_context", lambda: context)
+    assert (await backend(host=configured).power_status())["power_status"] == "ON"
+    connection.forward_local_port.assert_awaited_once_with("127.0.0.1", 0, host, port)
+    tls = factory.call_args.kwargs["ssl_context"]
+    sock = MagicMock()
+    tls.wrap_socket(sock, server_hostname="127.0.0.1")
+    context.wrap_socket.assert_called_once_with(sock, server_hostname=host)
+    assert_closed(connection, listener)
+
+
 async def test_ilo_coalesces_identity_reads(tunnel, monkeypatch):
     _, conn, listener = tunnel
     factory = MagicMock()

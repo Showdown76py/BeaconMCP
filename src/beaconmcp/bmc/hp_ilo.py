@@ -15,16 +15,16 @@ import hpilo
 
 from ..config import BMCDevice, Config
 from ..ssh.client import _connect_to_host, host_key_policy
-from .base import BMCTunnelError, connection_error_code
+from .base import BMCTunnelError, connection_error_code, controller_endpoint
 
 _OPERATION_TIMEOUT = 30
 _SOCKET_TIMEOUT = 10
 
 
 class _IloTLS:
-    def __init__(self, device: BMCDevice) -> None:
-        self._hostname = device.host
-        self._verify = device.verify_tls
+    def __init__(self, hostname: str, verify: bool) -> None:
+        self._hostname = hostname
+        self._verify = verify
         self._cancelled = threading.Event()
         self._socket: ssl.SSLSocket | None = None
 
@@ -109,6 +109,7 @@ class HPILOBackend:
         self.id = device.id
         self.verify_tls = device.verify_tls
         self._device = device
+        self._host, self._port = controller_endpoint(device.host, 443)
         self._config = config
         self._tunnel: asyncssh.SSHClientConnection | None = None
         self._tunnel_listener: asyncssh.SSHListener | None = None
@@ -128,7 +129,7 @@ class HPILOBackend:
     async def _resolve_endpoint(self) -> tuple[str, int]:
         jump_host = self._device.jump_host
         if not jump_host:
-            return self._device.host, 443
+            return self._host, self._port
         jump_spec = self._config.get_ssh_host(jump_host)
         if jump_spec is None:
             raise BMCTunnelError("The iLO jump host is missing from ssh.hosts.")
@@ -138,7 +139,7 @@ class HPILOBackend:
                     jump_spec, host_key_policy(self._config, jump_spec)
                 )
                 self._tunnel_listener = await self._tunnel.forward_local_port(
-                    "127.0.0.1", 0, self._device.host, 443
+                    "127.0.0.1", 0, self._host, self._port
                 )
             if self._tunnel.is_closed() or self._tunnel_listener is None:
                 raise ConnectionError
@@ -153,7 +154,7 @@ class HPILOBackend:
 
     async def _call(self, method: str, **kwargs: Any) -> Any:
         host, port = await self._resolve_endpoint()
-        tls = _IloTLS(self._device)
+        tls = _IloTLS(self._host, self.verify_tls)
 
         def invoke():
             # auto detection launches hponcfg for localhost

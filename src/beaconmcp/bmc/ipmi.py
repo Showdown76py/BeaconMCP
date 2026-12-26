@@ -9,6 +9,7 @@ import re
 from typing import Any
 
 from ..config import BMCDevice, Config
+from .base import controller_endpoint
 
 _TIMEOUT = 30
 _MAX_OUTPUT = 1024 * 1024
@@ -21,14 +22,17 @@ class GenericIPMIBackend:
     def __init__(self, device: BMCDevice, config: Config) -> None:
         self.id = device.id
         self._device = device
+        self._host, self._port = controller_endpoint(device.host, 623)
         self._slots = asyncio.Semaphore(2)
         self._power_lock = asyncio.Lock()
 
     def _argv(self, *extra: str) -> list[str]:
+        port = ["-p", str(self._port)] if self._port != 623 else []
         return [
             "ipmitool",
             "-H",
-            self._device.host,
+            self._host,
+            *port,
             "-U",
             self._device.user,
             "-E",

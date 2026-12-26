@@ -139,6 +139,17 @@ async def test_real_hpilo_tls_and_batched_identity(controller, host, jump):
     assert requests == ["/ribcl", "/ribcl"]
 
 
+async def test_real_ilo_uses_the_port_in_the_configured_endpoint(controller):
+    address, requests = controller
+    device = BMCDevice(
+        "rack", "hp_ilo", f"{address[0]}:{address[1]}", "reader", "dummy", verify_tls=True,
+    )
+    backend = HPILOBackend(device, MagicMock())
+    assert await backend._resolve_endpoint() == address
+    assert await backend.power_status() == {"power_status": "ON"}
+    assert requests == ["/ribcl"]
+
+
 async def test_real_hpilo_tunnel_rejects_wrong_certificate_name(controller):
     address, requests = controller
     device = BMCDevice(
