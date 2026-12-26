@@ -629,6 +629,17 @@ def test_two_restarts_in_the_same_second_get_distinct_units(monkeypatch, tmp_pat
     assert len(set(units)) == 2
 
 
+@pytest.mark.parametrize("code", [124, -9])
+def test_interrupted_watchdog_request_cannot_schedule_a_second_restart(monkeypatch, tmp_path, code):
+    requests = []
+    monkeypatch.setattr(updates.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(updates, "_run", lambda cmd, cwd, timeout: (code, "interrupted"))
+    monkeypatch.setattr(updates.subprocess, "Popen", lambda *args, **kwargs: requests.append(args))
+    mode = updates._schedule_restart("beaconmcp", 5, _watchdog(tmp_path))
+    assert not requests
+    assert mode == "unknown"
+
+
 def test_a_refused_systemd_run_falls_back_to_an_unwatched_restart(monkeypatch, tmp_path):
     seen = {}
 
@@ -2214,6 +2225,52 @@ def test_unrecognized_or_oversized_status_requires_manual_review(tmp_path):
     path.write_text('{"outcome":"healthy","other":"fixture-secret"}')
     assert updates.last_update_status(tmp_path) == {"outcome": "healthy"}
     assert updates._watchdog_in_flight(tmp_path) is None
+
+
+@pytest.mark.parametrize("completed", [True, False])
+def test_interrupted_restart_preserves_watchdog_state(checkout, upstream, monkeypatch, stub_side_effects, completed):
+    _advance(upstream, "target")
+    updates.configure(health_url="http://127.0.0.1:8420/health")
+
+    def schedule(*args):
+        assert updates._watchdog_in_flight(checkout)
+        if completed:
+            assert updates._write_status(checkout, {"outcome": "healthy", "service_healthy": True})
+        return "unknown"
+
+    monkeypatch.setattr(updates, "_schedule_restart", schedule)
+    result = updates.apply_update(install=_under_systemd(checkout))
+    assert _head(checkout) == _head(upstream) and result.ok
+    assert result.code == "restart_unconfirmed" and result.to_json()["state"] == "unknown"
+    assert not result.restart_scheduled and not result.restart_in_seconds
+    assert "systemctl restart" not in result.message and "monitor" in result.message
+    assert updates.last_update_status(checkout)["outcome"] == ("healthy" if completed else "pending")
+    if not completed:
+        _advance(upstream, "later")
+        retry = updates.apply_update(install=_under_systemd(checkout))
+        assert not retry.ok and "still being checked" in retry.message
+
+
+@pytest.mark.parametrize("mode", ["legacy", "2026-07-28"])
+async def test_mcp_keeps_the_unconfirmed_restart_visible(checkout, upstream, monkeypatch, stub_side_effects, mode):
+    from mcp import Client, types
+    from test_update_confirmation_transport import _server
+
+    from beaconmcp.outcomes import tool_outcome
+
+    async def accept(context, params):
+        return types.ElicitResult(action="accept", content={"confirm": True})
+
+    _advance(upstream, "target")
+    updates.configure(health_url="http://127.0.0.1:8420/health")
+    monkeypatch.setattr(updates, "detect_installation", lambda: _under_systemd(checkout))
+    monkeypatch.setattr(updates, "_schedule_restart", lambda *args: "unknown")
+    async with Client(_server(), mode=mode, elicitation_callback=accept) as client:
+        response = await client.call_tool("beaconmcp_self_update", {"confirm": True, "expected_sha": _head(upstream)})
+    body = response.structured_content
+    assert not response.is_error and body["applied"] and not body["restart_scheduled"]
+    assert body["code"] == "restart_unconfirmed" and tool_outcome(body) == "unknown"
+    assert "Verify the service and its update monitor before retrying." in body["message"]
 
 
 def test_a_failed_restart_request_is_not_left_pending(checkout, upstream, monkeypatch, stub_side_effects):

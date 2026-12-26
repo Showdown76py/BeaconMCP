@@ -998,6 +998,7 @@ class UpdateResult:
             "config": self.drift.to_json(),
             "code": self.code,
             "restart_mode": self.restart_mode,
+            **({"state": "unknown"} if self.restart_mode == "unknown" else {}),
         }
 
 
@@ -1303,10 +1304,9 @@ def _schedule_restart(
     :data:`_WATCHDOG_SCRIPT` in its own transient unit, which rolls the
     update back if the new process never becomes healthy. ``systemd-run``
     returns once the unit is started, so its exit status is checked; when it
-    fails the restart falls back to the unwatched form.
-
-    Returns ``"watched"``, ``"unwatched"``, or ``None`` when nothing could be
-    scheduled.
+    explicitly refuses the request the restart falls back to the unwatched
+    form. An interrupted request stays unconfirmed because the unit may
+    already be running.
     """
     if not shutil.which("systemctl"):
         return None
@@ -1324,6 +1324,8 @@ def _schedule_restart(
         code, _ = _run(cmd, watchdog.root, 30)
         if code == 0:
             return "watched"
+        if code == 124 or code < 0:
+            return "unknown"
     try:
         subprocess.Popen(
             # Values go through argv, never interpolated into the script:
@@ -1623,11 +1625,19 @@ def _apply_update_locked(
         }
         persisted = _write_status(root, status)
         mode = _schedule_restart(install.service, restart_delay, watchdog) if persisted else None
-        scheduled = mode is not None
+        scheduled = mode in ("watched", "unwatched")
         watched = mode == "watched"
         result.restart_mode = mode
         result.restart_scheduled = scheduled
         result.restart_in_seconds = restart_delay if scheduled else 0
+        if mode == "unknown":
+            result.code = "restart_unconfirmed"
+            result.steps.append(UpdateStep("restart", False, "Restart request interrupted."))
+            result.message = (
+                f"Updated the checkout from {result.from_ref} to {result.to_ref}. "
+                "The restart request was interrupted. Verify the service and its update monitor before retrying."
+            )
+            return result
         if persisted and not watched:
             status["outcome"] = "unwatched" if scheduled else "restart_not_scheduled"
             persisted = _write_status(root, status)
