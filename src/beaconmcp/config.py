@@ -22,7 +22,7 @@ import re
 import sys
 import warnings
 from collections.abc import Collection
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse, urlsplit
@@ -261,6 +261,27 @@ class ServerConfig:
     confirm_profile: str = "default"
     access: AccessPolicy | None = None
 
+    def transport_allowlists(self) -> tuple[list[str], list[str]]:
+        def resolve(key: str, configured: list[str], defaults: list[str], *, origins: bool = False) -> list[str]:
+            if configured:
+                return configured
+            raw = os.environ.get(key, "").strip()
+            if not raw:
+                return defaults
+            items = [item.strip() for item in raw.split(",") if item.strip()]
+            if not items:
+                raise ConfigError(f"{key}: expected one or more entries")
+            return _allowlist(items, key, origins=origins)
+
+        return (
+            resolve("BEACONMCP_ALLOWED_HOSTS", self.allowed_hosts, [
+                "127.0.0.1:*", "localhost:*", "[::1]:*",
+            ]),
+            resolve("BEACONMCP_ALLOWED_ORIGINS", self.allowed_origins, [
+                "https://claude.ai", "https://chat.openai.com", "https://gemini.google.com",
+            ], origins=True),
+        )
+
     @property
     def sso_identity(self) -> bool:
         """sso users can sign in as themselves (dashboard, own connectors, open dcr)."""
@@ -283,6 +304,28 @@ class DashboardConfig:
     limit_week_usd: float = 10.0
     public_url: str | None = None
     mcp_mode: str = "local"  # "local" | "remote"
+
+    def effective(self) -> DashboardConfig:
+        from .dashboard import is_enabled
+
+        mode = os.environ.get("BEACONMCP_DASHBOARD_MCP_MODE", self.mcp_mode).strip().lower()
+        if mode not in ("local", "remote"):
+            raise ConfigError("BEACONMCP_DASHBOARD_MCP_MODE must be local or remote")
+        public = os.environ.get("BEACONMCP_DASHBOARD_PUBLIC_URL", self.public_url)
+
+        def limit(key: str, default: float) -> float:
+            raw = os.environ.get(key, "").strip()
+            return _budget(raw, key) if raw else default
+
+        return replace(
+            self,
+            enabled=is_enabled(self.enabled),
+            gemini_api_key=os.environ.get("GEMINI_API_KEY", self.gemini_api_key),
+            public_url=_public_url(public, "BEACONMCP_DASHBOARD_PUBLIC_URL"),
+            mcp_mode=mode,
+            limit_5h_usd=limit("BEACONMCP_DASHBOARD_LIMIT_5H_USD", self.limit_5h_usd),
+            limit_week_usd=limit("BEACONMCP_DASHBOARD_LIMIT_WEEK_USD", self.limit_week_usd),
+        )
 
 
 @dataclass
@@ -423,6 +466,67 @@ class Config:
             value = _resolve_env_refs(value, path=path, _crumbs=("server", "clients_file"))
             return _path(value, "server.clients_file")
         return ServerConfig().clients_file
+
+    @classmethod
+    def resolve_auth_audit_log(cls, clients: Path) -> str:
+        # revocation must still work when unrelated infrastructure secrets are offline
+        path = cls._resolve_config_path(None)
+        server = _mapping(_read_yaml(path).get("server"), "server") if path else {}
+        audit = os.environ.get("BEACONMCP_AUDIT_LOG")
+        if not audit and path:
+            audit = _optional_text(_resolve_env_refs(
+                server.get("audit_log"), path=path, _crumbs=("server", "audit_log"),
+            ), "server.audit_log")
+        audit = (audit or "/opt/beaconmcp/audit.log").strip()
+        token_path = os.environ.get("BEACONMCP_TOKENS_DB") or server.get("tokens_db")
+        if path and token_path:
+            token_path = _resolve_env_refs(token_path, path=path, _crumbs=("server", "tokens_db"))
+        tokens = _path(token_path, "server.tokens_db") if token_path else clients.parent / "tokens.db"
+        _check_state_paths(clients, tokens, audit, path)
+        return audit
+
+    def effective(self, *, host: str | None = None, port: int | None = None) -> Config:
+        """Resolve runtime overrides before creating state or serving requests."""
+        server = self.server
+        clients = self.resolve_clients_file(config=self)
+        override = os.environ.get("BEACONMCP_TOKENS_DB")
+        tokens = _path(override, "BEACONMCP_TOKENS_DB") if override else server.tokens_db or clients.parent / "tokens.db"
+        audit = (os.environ.get("BEACONMCP_AUDIT_LOG") or server.audit_log or "/opt/beaconmcp/audit.log").strip()
+        _check_state_paths(clients, tokens, audit, self.source_path)
+
+        def ttl(key: str, default: int | None) -> int | None:
+            raw = os.environ.get(key)
+            if not raw:
+                return default
+            value = _integer(raw, key)
+            if key == "BEACONMCP_REFRESH_TOKEN_TTL" and not 1 <= value <= MAX_REFRESH_TOKEN_TTL:
+                raise ConfigError(f"{key} must be between 1 and {MAX_REFRESH_TOKEN_TTL} seconds")
+            if value < 0:
+                raise ConfigError(f"{key} must be non-negative")
+            return value
+
+        hosts, origins = server.transport_allowlists()
+        if host is None:
+            host = os.environ.get("BEACONMCP_HOST") or server.host
+        if port is None:
+            port = os.environ.get("BEACONMCP_PORT") or server.port
+        resolved = replace(
+            server,
+            host=_address(host, "BEACONMCP_HOST / server.host"),
+            port=validate_port(port, "BEACONMCP_PORT / server.port"),
+            clients_file=clients, tokens_db=tokens, audit_log=audit,
+            session_key=os.environ.get("BEACONMCP_SESSION_KEY", server.session_key),
+            named_token_ttl=ttl("BEACONMCP_NAMED_TOKEN_TTL", server.named_token_ttl),
+            refresh_token_ttl=ttl("BEACONMCP_REFRESH_TOKEN_TTL", server.refresh_token_ttl),
+            allowed_hosts=hosts, allowed_origins=origins,
+        )
+        features = replace(self.features, dashboard=self.features.dashboard.effective())
+        if resolved.allow_dynamic_registration and not features.dashboard.enabled:
+            raise ConfigError(
+                "server.allow_dynamic_registration requires features.dashboard.enabled "
+                "(BEACONMCP_DASHBOARD_ENABLED overrides it)"
+            )
+        return replace(self, server=resolved, features=features)
 
     @property
     def ssh_available(self) -> bool:
@@ -747,8 +851,8 @@ class Config:
         dashboard = DashboardConfig(
             enabled=_bool(dash_raw.get("enabled", True), "features.dashboard.enabled"),
             gemini_api_key=_optional_text(dash_raw.get("gemini_api_key"), "features.dashboard.gemini_api_key") or "",
-            limit_5h_usd=_budget(limits_raw.get("per_5h_usd", 2.0), "per_5h_usd"),
-            limit_week_usd=_budget(limits_raw.get("per_week_usd", 10.0), "per_week_usd"),
+            limit_5h_usd=_budget(limits_raw.get("per_5h_usd", 2.0), "features.dashboard.limits.per_5h_usd"),
+            limit_week_usd=_budget(limits_raw.get("per_week_usd", 10.0), "features.dashboard.limits.per_week_usd"),
             public_url=_public_url(dash_raw.get("public_url"), "features.dashboard.public_url"),
             mcp_mode=mode,
         )
@@ -1185,6 +1289,43 @@ def _path(value: Any, key: str) -> Path:
         raise ConfigError(f"{key}: could not expand the configured home directory") from None
 
 
+def _check_state_paths(clients: Path, tokens: Path, audit: str, config: Path | None) -> None:
+    from .dashboard.db import db_path
+
+    files = {
+        "server.clients_file": clients,
+        "server.tokens_db": tokens,
+        "BEACONMCP_DASHBOARD_DB": db_path(),
+        "environment": (config.parent if config else Path.cwd()) / ".env",
+    }
+    if audit != "-":
+        files["server.audit_log"] = _path(audit, "server.audit_log")
+    if config:
+        files["configuration"] = config
+    _distinct_paths(files)
+
+
+def _distinct_paths(files: dict[str, Path]) -> None:
+    seen = {}
+    for key, path in files.items():
+        if str(path) == ":memory:":
+            raise ConfigError(f"{key}: expected a persistent file")
+        try:
+            resolved = path.resolve()
+            if resolved.exists():
+                if not resolved.is_file():
+                    raise ConfigError(f"{key}: expected a file")
+                info = resolved.stat()
+                identity = (info.st_dev, info.st_ino)
+            else:
+                identity = resolved
+        except (OSError, RuntimeError):
+            raise ConfigError(f"{key}: could not resolve the configured path") from None
+        if identity in seen:
+            raise ConfigError(f"{key} and {seen[identity]} must not use the same file")
+        seen[identity] = key
+
+
 def _integer(value: Any, key: str) -> int:
     if type(value) is int or (isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]{1,19}", value.strip())):
         parsed = int(value)
@@ -1209,7 +1350,7 @@ def _budget(value: Any, key: str) -> float:
         else:
             if math.isfinite(amount) and amount >= 0:
                 return amount
-    raise ConfigError(f"features.dashboard.limits.{key}: expected a finite non-negative amount")
+    raise ConfigError(f"{key}: expected a finite non-negative amount")
 
 
 def _address(value: Any, key: str, *, port: bool = False) -> str:

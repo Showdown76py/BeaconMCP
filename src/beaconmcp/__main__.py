@@ -1,6 +1,7 @@
 import argparse
 import logging
 import os
+import stat
 import sys
 import threading
 import time
@@ -10,10 +11,6 @@ from typing import Any
 from dotenv import load_dotenv
 
 from .health import MARKER, local_health_url as _local_health_url, matches as _healthy
-
-# load_dotenv MUST run before importing server, because server.py
-# triggers Config.from_env() at import time
-load_dotenv()
 
 
 def _configure_logging() -> None:
@@ -25,12 +22,30 @@ def _configure_logging() -> None:
     """
     if not logging.getLogger().handlers:
         level_name = os.environ.get("BEACONMCP_LOG_LEVEL", "INFO").upper()
-        level = getattr(logging, level_name, logging.INFO)
+        level = logging.getLevelNamesMapping().get(level_name, logging.INFO)
         logging.basicConfig(
             level=level,
             format="%(asctime)s %(levelname)s %(name)s: %(message)s",
             stream=sys.stderr,
         )
+
+
+class _AuditHandler(logging.FileHandler):
+    def _open(self):
+        def private_file(path: str, flags: int) -> int:
+            flags |= getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+            fd = os.open(path, flags, 0o600)
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise OSError("expected a dedicated log file")
+                os.fchmod(fd, 0o600)
+            except BaseException:
+                os.close(fd)
+                raise
+            return fd
+
+        return open(self.baseFilename, self.mode, encoding=self.encoding, opener=private_file)
 
 
 def _configure_audit_log(config_path: str | None = None) -> None:
@@ -59,11 +74,9 @@ def _configure_audit_log(config_path: str | None = None) -> None:
     if not path or path == "-":
         return
     try:
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        handler = logging.FileHandler(path, encoding="utf-8")
-        # Client ids, source IPs and tool args land in here -- owner-only,
-        # like clients.json (FileHandler creates it with the default umask).
-        os.chmod(path, 0o600)
+        target = Path(path).expanduser()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        handler = _AuditHandler(target, encoding="utf-8")
         handler.setFormatter(logging.Formatter("%(message)s"))
         audit_logger.addHandler(handler)
         audit_logger.setLevel(logging.INFO)
@@ -71,9 +84,6 @@ def _configure_audit_log(config_path: str | None = None) -> None:
         logging.getLogger("beaconmcp").warning(
             "could not open audit log at %s; auditing to stderr only", path,
         )
-
-
-_configure_logging()
 
 
 def _apply_legacy_env_shim() -> None:
@@ -95,9 +105,6 @@ def _apply_legacy_env_shim() -> None:
         "Rename to BEACONMCP_*; the legacy names will be removed in 2.1.",
         ", ".join(sorted(legacy)),
     )
-
-
-_apply_legacy_env_shim()
 
 
 _logger = logging.getLogger("beaconmcp")
@@ -198,13 +205,14 @@ def main():
     sub = parser.add_subparsers(dest="command")
 
     # --- serve (default) ---
-    doctor_parser = sub.add_parser("doctor", help="Preflight connectivity and config check")
+    doctor_parser = sub.add_parser("doctor", help="Test connectivity to configured infrastructure")
     doctor_parser.add_argument(
         "--config", type=Path, default=None,
         help="Path to beaconmcp.yaml (overrides BEACONMCP_CONFIG and the default search)",
     )
 
     serve_parser = sub.add_parser("serve", help="Start the MCP HTTP server")
+    serve_parser.add_argument("--config", type=Path, help="Path to beaconmcp.yaml")
     # No argparse defaults here: _cmd_serve falls back to BEACONMCP_PORT /
     # BEACONMCP_HOST, then server.port / server.host from the YAML. A default
     # on the flag would always win and silently ignore the YAML value.
@@ -240,15 +248,15 @@ def main():
     # --- init (interactive TUI wizard) ---
     init_parser = sub.add_parser(
         "init",
-        help="Interactive TUI to create or edit beaconmcp.yaml (needs 'beaconmcp[wizard]')",
+        help="Interactive editor for beaconmcp.yaml (requires the wizard extra)",
     )
     init_parser.add_argument(
         "--config", type=Path, default=None,
         help="YAML path to create or edit (default: ./beaconmcp.yaml)",
     )
     init_parser.add_argument(
-        "--env", type=Path, default=Path(".env"),
-        help="Path to .env where referenced ${VAR} names are appended",
+        "--env", type=Path,
+        help="File for missing placeholders (default: .env beside the YAML)",
     )
     init_parser.add_argument(
         "--blank", action="store_true",
@@ -258,7 +266,7 @@ def main():
 
     # --- auth ---
     auth_parser = sub.add_parser("auth", help="Manage OAuth client credentials")
-    auth_sub = auth_parser.add_subparsers(dest="auth_command")
+    auth_sub = auth_parser.add_subparsers(dest="auth_command", required=True)
 
     create_parser = auth_sub.add_parser("create", help="Create a new client")
     create_parser.add_argument("--name", required=True, help="Client name (e.g. 'Assistant Web', 'My iPhone')")
@@ -270,9 +278,40 @@ def main():
     revoke_parser = auth_sub.add_parser("revoke", help="Revoke a client")
     revoke_parser.add_argument("client_id", help="Client ID to revoke")
     revoke_parser.add_argument("--clients-file", type=Path, default=None, help="Path to clients.json")
+    for action in (create_parser, list_parser, revoke_parser):
+        action.add_argument("--config", type=Path, help="Read client settings from this YAML file")
 
     args = parser.parse_args()
 
+    from .config import ConfigError
+
+    try:
+        _load_environment(args)
+        _dispatch(args)
+    except ConfigError as exc:
+        parser.exit(1, f"ERROR: {exc}\n")
+    except (OSError, UnicodeError) as exc:
+        parser.exit(1, f"ERROR: cannot access configuration or state ({type(exc).__name__}). Check permissions and file formats.\n")
+
+
+def _load_environment(args) -> None:
+    # server.py reads config while importing, so resolve the selected directory first
+    override = getattr(args, "config", None)
+    config = override or os.environ.get("BEACONMCP_CONFIG") or os.environ.get("TARKAMCP_CONFIG")
+    if config is None and args.command != "init" and not Path("beaconmcp.yaml").exists():
+        system = Path("/etc/beaconmcp/config.yaml")
+        if system.exists():
+            config = system
+    selected = Path(config or "beaconmcp.yaml")
+    env_path = getattr(args, "env", None) or selected.parent / ".env"
+    load_dotenv(dotenv_path=env_path, override=False)
+    if override is not None and args.command != "init":
+        os.environ["BEACONMCP_CONFIG"] = str(override)
+    _apply_legacy_env_shim()
+    _configure_logging()
+
+
+def _dispatch(args) -> None:
     if args.command is None or args.command == "serve":
         _cmd_serve(args)
     elif args.command == "auth":
@@ -291,7 +330,7 @@ def _cmd_init(args):
     from .wizard import run_wizard
 
     yaml_path = args.config if args.config else Path(os.environ.get("BEACONMCP_CONFIG", "beaconmcp.yaml"))
-    env_path = args.env
+    env_path = args.env or yaml_path.parent / ".env"
     sys.exit(run_wizard(yaml_path=yaml_path, env_path=env_path, start_blank=args.blank))
 
 
@@ -383,25 +422,36 @@ def _cmd_doctor(args):
     print("\nPreflight check complete.")
 
 
-def _cmd_validate_config(args):
-    from .config import Config, ConfigError
-
-    import yaml
+def _dashboard_key_error(cfg) -> str | None:
+    if not cfg.features.dashboard.enabled:
+        return None
+    if not (cfg.server.session_key or "").strip():
+        return "BEACONMCP_SESSION_KEY is required to enable the dashboard. Generate once with openssl rand -base64 32."
+    from .dashboard.session import load_session_key
 
     try:
-        cfg = Config.load(config_path=args.config)
-    except ConfigError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        sys.exit(1)
-    except FileNotFoundError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        sys.exit(1)
+        load_session_key(cfg.server.session_key)
+    except RuntimeError:
+        return "BEACONMCP_SESSION_KEY must be 32 bytes encoded as base64."
+    return None
+
+
+def _cmd_validate_config(args):
+    import yaml
+
+    from .config import Config
+
+    cfg = Config.load(config_path=args.config).effective()
+    if error := _dashboard_key_error(cfg):
+        print(f"WARNING: {error}", file=sys.stderr)
+    if cfg.features.dashboard.mcp_mode == "remote":
+        print("WARNING: dashboard chat requires local MCP mode.", file=sys.stderr)
 
     print(yaml.safe_dump(cfg.redacted(), sort_keys=False, allow_unicode=True))
     print(
         f"OK: loaded {len(cfg.pve_nodes)} Proxmox node(s), "
         f"{len(cfg.bmc_devices)} BMC device(s), "
-        f"SSH {'enabled' if cfg.ssh else 'disabled'}, "
+        f"SSH {'enabled' if cfg.ssh_available else 'disabled'}, "
         f"dashboard {'enabled' if cfg.features.dashboard.enabled else 'disabled'}.",
         file=sys.stderr,
     )
@@ -419,24 +469,18 @@ def _cmd_check_startup(args):
     """
     import shutil
     import tempfile
-    import traceback
-
     from .config import Config, ConfigError
 
-    if args.config:
-        os.environ["BEACONMCP_CONFIG"] = str(args.config)
-    try:
-        cfg = Config.load(config_path=args.config)
-    except (ConfigError, FileNotFoundError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
-        sys.exit(1)
+    cfg = Config.load(config_path=args.config).effective()
+    if error := _dashboard_key_error(cfg):
+        raise ConfigError(f"the server does not start with this configuration. {error}")
 
     with tempfile.TemporaryDirectory(prefix="beaconmcp-check-") as tmp:
         scratch = Path(tmp)
-        clients_src = Config.resolve_clients_file(config=cfg)
+        clients_src = cfg.server.clients_file
         clients_copy = scratch / "clients.json"
-        if clients_src and Path(clients_src).is_file():
-            shutil.copy2(clients_src, clients_copy)
+        if clients_src.is_file():
+            shutil.copyfile(clients_src, clients_copy)
         os.environ["BEACONMCP_CLIENTS_FILE"] = str(clients_copy)
         os.environ["BEACONMCP_TOKENS_DB"] = str(scratch / "tokens.db")
         os.environ["BEACONMCP_DASHBOARD_DB"] = str(scratch / "dashboard.db")
@@ -463,35 +507,42 @@ def _cmd_check_startup(args):
             response = asyncio.run(_probe())
             if not _healthy(response.status_code, response.content):
                 raise RuntimeError(f"Unexpected /health response (HTTP {response.status_code})")
-        except Exception:  # noqa: BLE001 -- report whatever broke, then fail
-            traceback.print_exc()
-            print("ERROR: the server does not start with this configuration.", file=sys.stderr)
-            sys.exit(1)
+        except Exception as exc:
+            raise ConfigError(
+                f"the server does not start with this configuration ({type(exc).__name__}). "
+                "Check dependencies, client registry and state permissions."
+            ) from None
     print("OK: configuration loads, every module imports and /health answers.")
 
 
 def _cmd_serve(args):
+    from .config import ConfigError
     from .server import config, mcp
 
-    _configure_audit_log(config.server.audit_log)
-    cli_host = getattr(args, "host", None)
-    cli_port = getattr(args, "port", None)
-    host = cli_host or os.environ.get("BEACONMCP_HOST") or config.server.host
-    port_raw = cli_port or os.environ.get("BEACONMCP_PORT") or config.server.port
-    _run_http(mcp, host, int(port_raw))
+    cfg = config.effective(host=getattr(args, "host", None), port=getattr(args, "port", None))
+    if error := _dashboard_key_error(cfg):
+        raise ConfigError(error)
+    _configure_audit_log(cfg.server.audit_log)
+    _run_http(mcp, cfg.server.host, cfg.server.port)
+
+
+def _terminal_text(value: str) -> str:
+    return "".join(char if char.isprintable() else "?" for char in value)
 
 
 def _cmd_auth(args):
     from .auth import OPEN_DCR_SOURCE, ClientStore
+    from .config import Config, ConfigError
 
-    from .config import Config
-
-    store = ClientStore(Config.resolve_clients_file(getattr(args, "clients_file", None)))
+    clients = Config.resolve_clients_file(getattr(args, "clients_file", None))
+    store = ClientStore(clients)
 
     if args.auth_command == "create":
         import pyotp
         import qrcode
 
+        if not args.name.strip() or not args.name.isprintable():
+            raise ConfigError("--name must contain printable text")
         client_id, client_secret, totp_secret = store.create(args.name)
         provisioning_uri = pyotp.TOTP(totp_secret).provisioning_uri(
             name=client_id, issuer_name="BeaconMCP"
@@ -516,7 +567,7 @@ def _cmd_auth(args):
         print(f"  otpauth URI                     : {provisioning_uri}")
         print()
         print("  The Client Secret and the TOTP seed are NOT shown again.")
-        print("  Save them now — otherwise you will have to recreate the client.")
+        print("  Save them now or you will have to recreate the client.")
         print()
 
     elif args.auth_command == "list":
@@ -528,7 +579,10 @@ def _cmd_auth(args):
         print("-" * 86)
         from datetime import datetime
         for c in clients:
-            created = datetime.fromtimestamp(c["created_at"]).strftime("%Y-%m-%d %H:%M")
+            try:
+                created = datetime.fromtimestamp(c["created_at"]).strftime("%Y-%m-%d %H:%M")
+            except (ValueError, OverflowError, OSError):
+                created = "unknown"
             if c.get("sso_subject"):
                 kind = "sso user"
             elif c.get("registration_source") == OPEN_DCR_SOURCE:
@@ -537,41 +591,24 @@ def _cmd_auth(args):
                 kind = "connector"
             else:
                 kind = "builtin"
-            print(f"{c['client_id']:<30} {c['name'][:25]:<25} {kind:<10} {created}")
+            print(f"{_terminal_text(c['client_id']):<30} {_terminal_text(c['name'][:25]):<25} {kind:<10} {created}")
             if c.get("sso_subject"):
                 # the name comes from the IdP; the subject is what identifies them
-                print(f"{'':<30} sso subject: {c['sso_subject']}")
+                print(f"{'':<30} sso subject: {_terminal_text(c['sso_subject'])}")
         print()
 
     elif args.auth_command == "revoke":
         from . import audit
 
-        # Best-effort: pick up server.audit_log when a YAML is reachable so
-        # the revoke lands in the same file as the server's events. `auth`
-        # must keep working without any config (legacy env deployments).
-        try:
-            from .config import Config
-
-            path = Config._resolve_config_path(None)
-            if path is not None:
-                import yaml
-                from .config import _resolve_env_refs
-                value = (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("server", {}).get("audit_log")
-                _configure_audit_log(_resolve_env_refs(value, path=path))
-            else:
-                _configure_audit_log()
-        except (Exception, SystemExit):  # noqa: BLE001
-            _configure_audit_log()
+        if not args.client_id.isprintable():
+            raise ConfigError("expected a printable client ID")
+        _configure_audit_log(Config.resolve_auth_audit_log(clients))
         if store.revoke(args.client_id):
             audit.emit("auth.client.revoke", client_id=args.client_id, via="cli")
             print(f"Client {args.client_id} revoked.")
         else:
             print(f"Client {args.client_id} not found.")
             sys.exit(1)
-
-    else:
-        print("Usage: beaconmcp auth {create|list|revoke}")
-        sys.exit(1)
 
 
 _METRICS_EXACT_PATHS = frozenset({
@@ -692,52 +729,19 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     _token_limiter = RateLimiter(limit=30, window_seconds=60.0)
     _login_limiter = RateLimiter(limit=10, window_seconds=60.0)
 
-    from .config import Config
-    clients_path = Config.resolve_clients_file(config=config)
-    client_store = ClientStore(clients_path)
-    # Persist named API tokens so a restart/redeploy no longer silently
-    # invalidates tokens users pasted into external clients. Resolution:
-    # BEACONMCP_TOKENS_DB env var > server.tokens_db in the YAML >
-    # tokens.db next to clients.json.
-    env_tokens_db = os.environ.get("BEACONMCP_TOKENS_DB")
-    tokens_db = (
-        Path(env_tokens_db)
-        if env_tokens_db
-        else (config.server.tokens_db or clients_path.parent / "tokens.db")
-    )
-    # Named-token lifetime: BEACONMCP_NAMED_TOKEN_TTL env (seconds) >
-    # server.named_token_ttl in the YAML > TokenStore default (30 days).
-    env_named_ttl = os.environ.get("BEACONMCP_NAMED_TOKEN_TTL")
-    named_token_ttl = (
-        int(env_named_ttl)
-        if env_named_ttl and env_named_ttl.isdigit()
-        else config.server.named_token_ttl
-    )
-    # Refresh-token idle lifetime: BEACONMCP_REFRESH_TOKEN_TTL env (seconds) >
-    # server.refresh_token_ttl in the YAML > TokenStore default (24 h). The
-    # env path skips the YAML loader, so it gets the same bounds check here:
-    # no sign-in outlives 24 h, and "0 = never" is gone.
-    env_refresh_ttl = os.environ.get("BEACONMCP_REFRESH_TOKEN_TTL")
-    refresh_token_ttl = (
-        int(env_refresh_ttl)
-        if env_refresh_ttl and env_refresh_ttl.isdigit()
-        else config.server.refresh_token_ttl
-    )
-    if refresh_token_ttl is not None and not (
-        0 < refresh_token_ttl <= TokenStore.SESSION_LIFETIME
-    ):
-        print(
-            "ERROR: BEACONMCP_REFRESH_TOKEN_TTL must be between 1 and "
-            f"{TokenStore.SESSION_LIFETIME} seconds (24 h); a sign-in never "
-            "outlives 24 h and 0 (never expires) is not supported.",
-            file=sys.stderr,
-        )
+    from .config import ConfigError
+    try:
+        settings = config.effective(host=host, port=port or None).server
+    except ConfigError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         sys.exit(1)
+    clients_path = settings.clients_file
+    client_store = ClientStore(clients_path)
     token_store = TokenStore(
-        db_path=tokens_db,
+        db_path=settings.tokens_db,
         require_persistence=True,
-        named_token_ttl=named_token_ttl,
-        refresh_token_ttl=refresh_token_ttl,
+        named_token_ttl=settings.named_token_ttl,
+        refresh_token_ttl=settings.refresh_token_ttl,
     )
     # a readable empty registry can mean the last client was revoked offline
     known_clients = client_store.known_client_ids()
@@ -2064,14 +2068,6 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     # lives in the dashboard's SQLite db, opened above).
     dyn_reg_store = None
     if config.server.allow_dynamic_registration:
-        if not _dashboard_mod.is_enabled(config.features.dashboard.enabled):
-            print(
-                "ERROR: server.allow_dynamic_registration requires the dashboard "
-                "(features.dashboard.enabled: true; if set, BEACONMCP_DASHBOARD_ENABLED overrides it). DCR state lives in the "
-                "dashboard's database.",
-                file=sys.stderr,
-            )
-            sys.exit(1)
         from .dashboard.dyn_reg import DynamicSlugStore as _DynamicSlugStore, SlugAlreadyConsumed
         assert shared_database is not None  # required path: creation raised otherwise
         dyn_reg_store = _DynamicSlugStore(shared_database)
@@ -2421,10 +2417,9 @@ def _build_dashboard_routes(client_store, token_store, totp_locked,
                              builtin_login=True, dashboard_config=None, session_key=None,
                              mcp_local_url=None, server_config=None):
     """Build dashboard routes if enabled. Returns [] when disabled."""
-    from . import dashboard
     from .config import DashboardConfig
-    dashboard_config = dashboard_config or DashboardConfig()
-    if not dashboard.is_enabled(dashboard_config.enabled):
+    dashboard_config = (dashboard_config or DashboardConfig()).effective()
+    if not dashboard_config.enabled:
         return []
     from .dashboard.app import DashboardDeps, build_dashboard_routes
     from .dashboard.chat import GeminiChatEngine
@@ -2440,40 +2435,15 @@ def _build_dashboard_routes(client_store, token_store, totp_locked,
     conversations = ConversationStore(database)
     confirmations = ConfirmationStore()
 
-    # Usage accounting. Both caps are applied globally to every client.
-    # Setting a cap to 0 (or leaving the var unset and letting the float
-    # parse to 0) disables enforcement on that window. Defaults follow
-    # the decision captured in docs/superpowers/specs: $2 / 5h, $10 / week.
-    def _float_env(name: str, default: float) -> float:
-        raw = os.environ.get(name, "").strip()
-        if not raw:
-            return default
-        try:
-            import math
-            value = float(raw)
-            if not math.isfinite(value) or value < 0:
-                raise ValueError
-            return value
-        except ValueError:
-            print(
-                f"WARNING: {name}={raw!r} is not a valid float; "
-                f"using default {default}.",
-                file=sys.stderr,
-            )
-            return default
-
     budget = Budget(
-        limit_5h_usd=_float_env("BEACONMCP_DASHBOARD_LIMIT_5H_USD", dashboard_config.limit_5h_usd),
-        limit_week_usd=_float_env("BEACONMCP_DASHBOARD_LIMIT_WEEK_USD", dashboard_config.limit_week_usd),
+        limit_5h_usd=dashboard_config.limit_5h_usd,
+        limit_week_usd=dashboard_config.limit_week_usd,
     )
     usage = UsageStore(database, budget)
-
-    api_key = os.environ.get("GEMINI_API_KEY", dashboard_config.gemini_api_key)
+    api_key = dashboard_config.gemini_api_key
     engine = GeminiChatEngine(api_key=api_key) if api_key else None
-    mcp_public_url = os.environ.get("BEACONMCP_DASHBOARD_PUBLIC_URL", dashboard_config.public_url or "").strip() or None
-    mcp_mode = os.environ.get("BEACONMCP_DASHBOARD_MCP_MODE", dashboard_config.mcp_mode).strip().lower()
-    if mcp_mode not in ("local", "remote"):
-        mcp_mode = "local"
+    mcp_public_url = dashboard_config.public_url
+    mcp_mode = dashboard_config.mcp_mode
     if mcp_mode == "remote":
         print(
             "WARNING: BEACONMCP_DASHBOARD_MCP_MODE=remote is unsupported "

@@ -62,3 +62,19 @@ def test_unwritable_path_degrades_gracefully(tmp_path: Path, monkeypatch) -> Non
     monkeypatch.setenv("BEACONMCP_AUDIT_LOG", str(blocker / "audit.log"))
     # Must warn and keep going, never raise.
     _configure_audit_log()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
+def test_audit_file_never_follows_a_link(tmp_path, monkeypatch, kind):
+    existing = tmp_path / "other"
+    existing.write_text("untouched")
+    existing.chmod(0o640)
+    path = tmp_path / "audit.log"
+    if kind == "symlink":
+        path.symlink_to(existing)
+    else:
+        path.hardlink_to(existing)
+    monkeypatch.setenv("BEACONMCP_AUDIT_LOG", str(path))
+    _configure_audit_log()
+    logging.getLogger("beaconmcp.audit").warning("entry")
+    assert existing.read_text() == "untouched" and stat.S_IMODE(existing.stat().st_mode) == 0o640

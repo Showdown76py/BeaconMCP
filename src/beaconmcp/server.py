@@ -1,6 +1,5 @@
 import base64
 import inspect
-import os
 from importlib.metadata import PackageNotFoundError, version as _pkg_version
 from pathlib import Path
 
@@ -40,25 +39,7 @@ ssh_client = SSHClient(config)
 bmc_registry = build_bmc_registry(config)
 
 
-def _csv_env(name: str, default: list[str]) -> list[str]:
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    return [v.strip() for v in raw.split(",") if v.strip()]
-
-
-# DNS-rebinding protection: the MCP SDK rejects any Host header that is not
-# explicitly allowlisted. The public hostname behind the reverse proxy MUST
-# appear either in ``server.allowed_hosts`` in beaconmcp.yaml or in the
-# legacy BEACONMCP_ALLOWED_HOSTS env var.
-_allowed_hosts = config.server.allowed_hosts or _csv_env(
-    "BEACONMCP_ALLOWED_HOSTS",
-    ["127.0.0.1:*", "localhost:*", "[::1]:*"],
-)
-_allowed_origins = config.server.allowed_origins or _csv_env(
-    "BEACONMCP_ALLOWED_ORIGINS",
-    ["https://claude.ai", "https://chat.openai.com", "https://gemini.google.com"],
-)
+_allowed_hosts, _allowed_origins = config.server.transport_allowlists()
 
 
 def _load_icons() -> list[Icon]:
