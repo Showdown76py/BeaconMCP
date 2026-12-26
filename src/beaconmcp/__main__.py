@@ -676,6 +676,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     """
     import asyncio
     import datetime as _dt
+    import re
     import secrets
     import sqlite3
     import uvicorn
@@ -684,7 +685,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     from starlette.applications import Starlette
     from starlette.middleware import Middleware
     from starlette.middleware.base import BaseHTTPMiddleware
-    from starlette.requests import Request
+    from starlette.requests import ClientDisconnect, Request
     from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
     from starlette.routing import Mount, Route
 
@@ -706,6 +707,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         current_bearer_token,
     )
     from .hostguard import HostGuardMiddleware
+    from .utils import load_json_object
     from .ratelimit import (
         RateLimiter,
         TotpLockout,
@@ -1617,10 +1619,9 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
 
     async def _authorize_json_body(request: Request) -> dict:
         try:
-            data = await request.json()
-        except Exception:  # noqa: BLE001
+            return load_json_object(await request.body())
+        except (ClientDisconnect, ValueError, RecursionError):
             return {}
-        return data if isinstance(data, dict) else {}
 
     async def oauth_passkey_options(request: Request) -> Response:
         blocked = _authorize_passkey_guard(request)
@@ -1789,7 +1790,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             )
         try:
             if request.headers.get("content-type", "").startswith("application/json"):
-                body = _oauth_fields(await request.json())
+                body = _oauth_fields(await _authorize_json_body(request))
             else:
                 body = _oauth_fields(await request.form())
         except Exception:
@@ -1980,8 +1981,15 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             return None
         return client, owner
 
+    registration_paths = (
+        "/.well-known/oauth-protected-resource/mcp/c/",
+        "/.well-known/oauth-authorization-server/as/",
+        "/oauth/register/c/",
+    )
+
     async def auth_middleware(request: Request, call_next):
-        path = request.url.path
+        # URL parsing can split a decoded path segment at a literal ? or #
+        path = request.scope["path"]
         if path in (
             "/",
             "/health",
@@ -1996,14 +2004,14 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         ):
             return await call_next(request)
 
-        # Slug-scoped DCR endpoints are public by design — the slug is the
-        # capability. The downstream handler rejects unknown/expired slugs.
-        if (
-            path.startswith("/.well-known/oauth-protected-resource/mcp/c/")
-            or path.startswith("/.well-known/oauth-authorization-server/as/")
-            or path.startswith("/oauth/register/c/")
-        ):
-            return await call_next(request)
+        # only a single URL-safe alias can be reflected in discovery or a challenge
+        for prefix in (*registration_paths, "/mcp/c/"):
+            if path.startswith(prefix):
+                if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}/?", path[len(prefix):]):
+                    return _sensitive_json({"error": "not_found"}, status_code=404)
+                if prefix in registration_paths:
+                    return await call_next(request)
+                break
 
         # One-shot upload and download links: the token in the path is the
         # credential, minted by an authenticated proxmox_upload_link or
@@ -2044,17 +2052,19 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         issuer = _issuer(request)
         if path.startswith("/mcp/c/") and dyn_reg_store is not None:
             resource_meta = (
-                f"{issuer}/.well-known/oauth-protected-resource{path}"
+                f"{issuer}/.well-known/oauth-protected-resource{path.rstrip('/')}"
             )
         else:
             resource_meta = f"{issuer}/.well-known/oauth-protected-resource"
 
-        authorization = request.headers.get("authorization", "")
+        credentials = request.headers.getlist("authorization")
+        authorization = credentials[0] if len(credentials) == 1 else ""
         if not authorization.startswith("Bearer "):
             return JSONResponse(
                 _build_unauthorized_body(request.headers, error="unauthorized"),
                 status_code=401,
                 headers={
+                    **oauth_ui.SENSITIVE_HEADERS,
                     "WWW-Authenticate": f'Bearer realm="beaconmcp", resource_metadata="{resource_meta}"',
                 },
             )
@@ -2069,6 +2079,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
                 _build_unauthorized_body(request.headers, error="invalid_token"),
                 status_code=401,
                 headers={
+                    **oauth_ui.SENSITIVE_HEADERS,
                     "WWW-Authenticate": f'Bearer realm="beaconmcp", error="invalid_token", resource_metadata="{resource_meta}"',
                 },
             )
@@ -2120,7 +2131,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
         slug = request.path_params["slug"]
         issuer = _issuer(request)
         resource = f"{issuer}/mcp/c/{slug}"
-        return JSONResponse({
+        return _sensitive_json({
             "resource": resource,
             "authorization_servers": [f"{issuer}/as/{slug}"],
             "bearer_methods_supported": ["header"],
@@ -2129,7 +2140,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     async def dcr_oauth_metadata(request: Request) -> Response:
         slug = request.path_params["slug"]
         issuer = _issuer(request)
-        return JSONResponse({
+        return _sensitive_json({
             "issuer": f"{issuer}/as/{slug}",
             "authorization_endpoint": f"{issuer}/oauth/authorize",
             "token_endpoint": f"{issuer}/oauth/token",
@@ -2145,12 +2156,7 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
     ) -> dict[str, Any] | Response:
         """RFC 7591 body shared by the slug and the open registration:
         client_name, redirect_uris (checked), https logo_uri / client_uri."""
-        try:
-            body = await request.json()
-        except Exception:
-            body = {}
-        if not isinstance(body, dict):
-            body = {}
+        body = await _authorize_json_body(request)
         client_name = default_name
         candidate = body.get("client_name")
         if isinstance(candidate, str) and candidate.strip():
@@ -2276,19 +2282,8 @@ def _run_http(mcp, host: str, port: int, *, serve: bool = True):
             self._inner = inner
 
         async def __call__(self, scope, receive, send):
-            if scope["type"] == "http":
-                path = scope.get("path", "")
-                if path.startswith("/mcp/c/"):
-                    remainder = path[len("/mcp/c/"):]
-                    # Drop the slug segment itself; keep whatever follows.
-                    slash = remainder.find("/")
-                    suffix = remainder[slash:] if slash >= 0 else ""
-                    new_path = "/mcp" + suffix
-                    scope = dict(scope)
-                    scope["path"] = new_path
-                    raw = scope.get("raw_path")
-                    if isinstance(raw, bytes):
-                        scope["raw_path"] = new_path.encode("ascii")
+            if scope["type"] == "http" and scope.get("path", "").startswith("/mcp/c/"):
+                scope = {**scope, "path": "/mcp", "raw_path": b"/mcp"}
             await self._inner(scope, receive, send)
 
     mcp_app = _McpSlugRewriteApp(

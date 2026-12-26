@@ -12,7 +12,6 @@ import asyncio
 import base64
 import hashlib
 import hmac
-import json
 import logging
 import math
 import secrets
@@ -28,6 +27,7 @@ import jwt
 
 from .config import OIDC_WILDCARD as WILDCARD
 from .config import OidcConfig, OidcRule
+from .utils import load_json_object
 
 _logger = logging.getLogger("beaconmcp.oidc")
 
@@ -182,11 +182,9 @@ class OidcProvider:
         except (httpx.HTTPError, httpx.InvalidURL, TimeoutError) as exc:
             raise OidcError(f"{kind} request failed ({type(exc).__name__})") from exc
         try:
-            result = json.loads(body)
+            result = load_json_object(body)
         except (ValueError, RecursionError) as exc:
             raise OidcError(f"{kind} returned invalid JSON (HTTP {resp.status_code})") from exc
-        if not isinstance(result, dict):
-            raise OidcError(f"{kind} returned an invalid object")
         if resp.status_code != 200:
             raise OidcError(f"{kind} HTTP {resp.status_code} {provider_error(result.get('error'))}")
         return result

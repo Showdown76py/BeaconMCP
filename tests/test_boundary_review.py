@@ -872,3 +872,193 @@ async def test_oidc_callback_requires_one_decision_and_the_advertised_issuer(
             assert not local_provider.token_requests
             assert result.headers["cache-control"] == "no-store"
             assert "location" not in result.headers
+
+
+def test_forwarded_fields_preserve_proxy_order_across_header_lines():
+    from starlette.requests import Request
+
+    from beaconmcp.ratelimit import client_ip, forwarded_host
+
+    trusted = ("10.0.0.1",)
+    request = Request(
+        {
+            "type": "http",
+            "client": ("10.0.0.1", 443),
+            "headers": [
+                (b"host", b"internal.example"),
+                (b"x-forwarded-host", b"first.example"),
+                (b"x-forwarded-host", b"public.example"),
+                (b"x-forwarded-for", b"192.0.2.1"),
+                (b"x-forwarded-for", b"198.51.100.1, 10.0.0.1"),
+            ],
+        }
+    )
+    assert (client_ip(request, trusted), forwarded_host(request, trusted)) == (
+        "198.51.100.1",
+        "public.example",
+    )
+    assert (client_ip(request), forwarded_host(request)) == (
+        "10.0.0.1",
+        "internal.example",
+    )
+
+
+@pytest.mark.parametrize(
+    "unknown", ["unknown", "[2001:db8::1]extra", "192.0.2.20:99999"]
+)
+def test_forwarding_stops_at_an_unusable_hop(unknown):
+    from starlette.requests import Request
+
+    from beaconmcp.ratelimit import client_ip
+
+    request = Request(
+        {
+            "type": "http",
+            "client": ("10.0.0.1", 443),
+            "headers": [(b"x-forwarded-for", f"192.0.2.1, {unknown}".encode())],
+        }
+    )
+    assert client_ip(request, ("10.0.0.1",)) == "10.0.0.1"
+
+
+@pytest.mark.parametrize("first", ["", "beacon.example"])
+async def test_guard_checks_the_last_forwarded_host_across_fields(first):
+    from test_hostguard import _app, _client
+
+    async with _client(_app(trusted_proxies=("10.0.0.1",)), peer="10.0.0.1") as browser:
+        result = await browser.get(
+            "/",
+            headers=[
+                ("X-Forwarded-Host", first),
+                ("X-Forwarded-Host", "other.invalid"),
+            ],
+        )
+    assert result.status_code == 421
+
+
+async def test_repeated_credentials_do_not_choose_a_bearer(tmp_path, monkeypatch):
+    from test_mcp_http_stack import _INIT, _client, _headers
+
+    stack = _build_stack(tmp_path, monkeypatch)
+    headers = list(_headers(stack["token"]).items())
+    headers.append(("Authorization", f"Bearer {stack['token']}"))
+    app = stack["app"]
+    async with app.router.lifespan_context(app), _client(app) as browser:
+        result = await browser.post("/mcp", headers=headers, json=_INIT)
+    assert result.status_code == 401
+    assert "mcp-session-id" not in result.headers
+    assert stack["token"] not in result.text
+
+
+async def test_duplicate_json_resource_never_spends_an_authorization_code(delegation):
+    import json
+
+    from test_oidc import _browser
+
+    async with _browser(delegation.app) as browser:
+        code = await _permit(browser, delegation)
+        data = {
+            **delegation.credentials,
+            "grant_type": "authorization_code",
+            "code": code,
+            "code_verifier": delegation.verifier,
+            "redirect_uri": delegation.params["redirect_uri"],
+            "resource": "http://mcp.example.com/mcp",
+        }
+        raw = '{"resource":"https://other.invalid/mcp",' + json.dumps(data)[1:]
+        rejected = await browser.post(
+            "/oauth/token", content=raw, headers={"content-type": "application/json"}
+        )
+        assert rejected.status_code == 400
+        assert rejected.json() == {"error": "invalid_request"}
+        assert (await _exchange(browser, delegation, code)).status_code == 200
+
+
+def test_duplicate_registry_fields_never_replace_a_valid_client(tmp_path):
+    from beaconmcp.auth import ClientRegistryUnavailable, ClientStore
+
+    path = tmp_path / "clients.json"
+    store = ClientStore(path)
+    client, _, _ = store.create("owner")
+    path.write_text('{"clients": [],' + path.read_text()[1:])
+    with pytest.raises(ClientRegistryUnavailable):
+        store.read_current()
+    assert store.exists(client)
+
+
+async def test_repeated_dcr_redirect_fields_do_not_register_a_client(
+    tmp_path, monkeypatch
+):
+    import json
+
+    from beaconmcp.auth import ClientStore
+    from test_oidc import REDIRECT, _browser
+    from test_sso_identity import _build
+
+    app, _ = _build(tmp_path, monkeypatch)
+    clients = ClientStore(tmp_path / "clients.json")
+    before = clients.known_client_ids()
+    raw = '{"redirect_uris": [],' + json.dumps({"redirect_uris": [REDIRECT]})[1:]
+    async with _browser(app) as browser:
+        result = await browser.post(
+            "/oauth/register", content=raw, headers={"content-type": "application/json"}
+        )
+        assert result.status_code == 400
+        assert clients.known_client_ids() == before
+
+
+async def test_ambiguous_provider_metadata_is_invalid(monkeypatch, local_provider):
+    import httpx
+
+    from beaconmcp import oidc
+    from test_oidc import _cfg
+
+    def discovery(request):
+        result = local_provider.handler(request)
+        return httpx.Response(
+            200, content=b'{"issuer":"https://other.invalid/",' + result.content[1:]
+        )
+
+    provider = oidc.OidcProvider(_cfg())
+    monkeypatch.setattr(provider, "transport", httpx.MockTransport(discovery))
+    with pytest.raises(oidc.OidcError):
+        await provider.metadata()
+
+
+@pytest.mark.parametrize(
+    "tail", ["é", "fixture/sub", "fixture space", "fixture%3Fextra", "fixture%23extra"]
+)
+async def test_malformed_bootstrap_aliases_do_not_generate_a_challenge(
+    tmp_path, monkeypatch, tail
+):
+    import httpx
+
+    from test_oidc import HOST
+    from test_sso_identity import _build
+
+    app, _ = _build(tmp_path, monkeypatch)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(
+        transport=transport, base_url=f"http://{HOST}"
+    ) as browser:
+        result = await browser.post("/mcp/c/" + tail)
+    assert result.status_code == 404
+    assert "www-authenticate" not in result.headers
+
+
+async def test_bootstrap_discovery_does_not_cache_the_registration_capability(
+    tmp_path, monkeypatch
+):
+    from test_oidc import _browser
+    from test_sso_identity import _build
+
+    app, _ = _build(tmp_path, monkeypatch)
+    async with _browser(app) as browser:
+        for path, expected in (
+            ("/mcp/c/fixture-alias", 401),
+            ("/.well-known/oauth-authorization-server/as/fixture-alias", 200),
+            ("/.well-known/oauth-protected-resource/mcp/c/fixture-alias", 200),
+        ):
+            response = await browser.get(path)
+            assert response.status_code == expected
+            assert response.headers["cache-control"] == "no-store"

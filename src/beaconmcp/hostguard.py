@@ -102,7 +102,7 @@ class HostGuardMiddleware:
             await self._reject(conn, "Host", raw_host, scope, receive, send)
             return
 
-        if self.trusted_proxies and conn.headers.get("x-forwarded-host"):
+        if self.trusted_proxies and "x-forwarded-host" in conn.headers:
             effective = forwarded_host(conn, self.trusted_proxies)
             if not host_allowed(effective, self.allowed_hosts):
                 await self._reject(

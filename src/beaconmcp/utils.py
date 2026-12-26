@@ -22,6 +22,23 @@ from datetime import datetime, timezone
 from typing import Any
 
 
+def load_json_object(data: str | bytes | bytearray) -> dict[str, Any]:
+    """Reject ambiguous identity or authorization fields before conversion to dict."""
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(pairs)
+        if len(fields) != len(pairs):
+            raise ValueError("duplicate JSON field")
+        return fields
+
+    def invalid_number(_value: str) -> None:
+        raise ValueError("invalid JSON number")
+
+    value = json.loads(data, object_pairs_hook=unique, parse_constant=invalid_number)
+    if not isinstance(value, dict):
+        raise ValueError("expected a JSON object")
+    return value
+
+
 def filter_fields(data: Any, fields: list[str] | None) -> Any:
     """Return ``data`` trimmed to only the keys listed in ``fields``.
 

@@ -191,6 +191,10 @@ class TotpLockout:
                     del self._known_good[min(self._known_good, key=self._known_good.__getitem__)]
 
 
+def _valid_port(port: str) -> bool:
+    return 1 <= len(port) <= 5 and port.isascii() and port.isdigit() and 0 < int(port) <= 65535
+
+
 def _coerce_ip(value: object) -> str | None:
     raw = str(value).strip()
     if not raw:
@@ -199,14 +203,17 @@ def _coerce_ip(value: object) -> str | None:
         return str(ipaddress.ip_address(raw))
     except ValueError:
         pass
-    if raw.startswith("[") and "]" in raw:
+    if raw.startswith("["):
+        address, end, suffix = raw[1:].partition("]")
+        if not end or (suffix and not (suffix.startswith(":") and _valid_port(suffix[1:]))):
+            return None
         try:
-            return str(ipaddress.ip_address(raw[1 : raw.index("]")]))
+            return str(ipaddress.IPv6Address(address))
         except ValueError:
-            pass
+            return None
     if raw.count(":") == 1:
         host, _, port = raw.rpartition(":")
-        if host and port.isdigit():
+        if host and _valid_port(port):
             try:
                 return str(ipaddress.ip_address(host))
             except ValueError:
@@ -288,6 +295,13 @@ def _warn_ignored_forwarded(header: str, peer: str | None, consequence: str) -> 
     )
 
 
+def _forwarded(headers, name: str) -> str | None:
+    # ASGI can deliver the proxy's appended hop on a separate line
+    if hasattr(headers, "getlist"):
+        return ",".join(headers.getlist(name))
+    return headers.get(name) if hasattr(headers, "get") else None
+
+
 def client_ip(request: object, trusted_proxies: tuple[str, ...] = ()) -> str:
     """Best-effort client IP for a Starlette ``Request``.
 
@@ -309,13 +323,12 @@ def client_ip(request: object, trusted_proxies: tuple[str, ...] = ()) -> str:
                 "TOTP-lockout budget.",
             )
     if headers is not None and peer_trusted:
-        fwd = headers.get("x-forwarded-for") if hasattr(headers, "get") else None
+        fwd = _forwarded(headers, "x-forwarded-for")
         if fwd:
-            chain: list[str] = [
-                ip for ip in (_coerce_ip(part) for part in fwd.split(",")) if ip is not None
-            ]
-            chain.append(direct_ip)
-            for hop in reversed(chain):
+            for value in reversed(fwd.split(",")):
+                hop = _coerce_ip(value)
+                if hop is None:
+                    break
                 if not _is_trusted_proxy(hop, trusted_proxies):
                     return hop
 
@@ -354,7 +367,7 @@ def forwarded_host(
         return headers.get(name) if has_get else None
 
     host_header = _hdr("host") or default
-    fwd = _hdr("x-forwarded-host")
+    fwd = _forwarded(headers, "x-forwarded-host")
     if not fwd:
         return host_header
 
@@ -367,10 +380,7 @@ def forwarded_host(
         # right-to-left walk. Proxies that overwrite (the common case:
         # nginx ``proxy_set_header X-Forwarded-Host $host``) leave a single
         # entry, so first and last coincide.
-        parts = [p.strip() for p in fwd.split(",") if p.strip()]
-        if parts:
-            return parts[-1]
-        return host_header
+        return fwd.rsplit(",", 1)[-1].strip() or host_header
 
     _warn_ignored_forwarded(
         "X-Forwarded-Host", direct_ip,

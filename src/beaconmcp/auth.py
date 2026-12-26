@@ -43,6 +43,7 @@ import pyotp
 
 from .access import ROLES, Consent
 from .sqlite_state import prepare_database
+from .utils import load_json_object
 
 try:
     import fcntl
@@ -531,10 +532,10 @@ class ClientStore:
             # in-memory clients and last observed disk signature.
             return False
         try:
-            data = json.loads(self._path.read_text(encoding="utf-8"))
+            data = load_json_object(self._path.read_text(encoding="utf-8"))
         except (ValueError, RecursionError) as exc:
             raise ClientRegistryUnavailable("invalid registry JSON") from exc
-        if not isinstance(data, dict) or not isinstance(data.get("clients"), list):
+        if not isinstance(data.get("clients"), list):
             raise ClientRegistryUnavailable("invalid registry format")
 
         # Clients missing totp_secret predate the 2FA migration and are
