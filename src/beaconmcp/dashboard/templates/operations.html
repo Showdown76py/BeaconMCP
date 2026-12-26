@@ -3,6 +3,20 @@
 {% set refreshable = console.nodes or (console.hosts and can_list_sessions) %}
 {% block content %}
 {% if refreshable %}
+{% if console.nodes %}
+<div class="task-lookup">
+  <details class="track" id="track-panel">
+    <summary>Look up a task by UPID</summary>
+    <p class="console-muted">Resume tracking a submission from this server. The check never repeats the original operation.</p>
+    <form class="filters" id="track-form">
+      <label>Node<select id="track-node">{% for node in console.nodes %}<option>{{ node }}</option>{% endfor %}</select></label>
+      <label>Proxmox task ID<input id="track-upid" type="text" maxlength="512" placeholder="UPID:…" required autocomplete="off" spellcheck="false"></label>
+      <button class="btn" id="track-check" type="submit">Check task</button>
+    </form>
+  </details>
+</div>
+{% include "dialog.html" %}
+{% endif %}
 <div id="console-content" hidden>
   {% if console.nodes %}
   <section class="console-section" aria-labelledby="task-heading">
@@ -26,17 +40,7 @@
         <tbody id="task-rows"></tbody>
       </table>
     </div>
-    <details class="track">
-      <summary>Look up a task by UPID</summary>
-      <p class="console-muted">Resume tracking a submission from this server. The check never repeats the original operation.</p>
-      <form class="filters" id="track-form">
-        <label>Node<select id="track-node">{% for node in console.nodes %}<option>{{ node }}</option>{% endfor %}</select></label>
-        <label>Proxmox task ID<input id="track-upid" type="text" maxlength="512" placeholder="UPID:…" required autocomplete="off" spellcheck="false"></label>
-        <button class="btn" type="submit">Check task</button>
-      </form>
-    </details>
   </section>
-  {% include "dialog.html" %}
   {% endif %}
   {% if console.hosts and can_list_sessions %}
   <section class="console-section" aria-labelledby="sessions">

@@ -215,3 +215,24 @@ test("a disabled usage store is never shown as zero spend", async () => {
   assert.equal(el["console-content"].hidden, true);
   assert.match(el["console-status"].textContent, /off/);
 });
+
+test("operation links prefill a known node and wait for an explicit status check", () => {
+  const upid = "UPID:lab:00001234:00000001:640B77FA:qmstart:201:ops@pve!api:";
+  for (const [node, task, valid] of [
+    ["lab", upid, true], ["offline", upid, false], ["lab", "UPID:other:123:", false],
+    ["lab", "UPID:lab:incomplete", false],
+  ]) {
+    const {elements: el, document} = harness([
+      "console-view", "track-form", "track-node", "track-upid", "track-panel", "track-check",
+    ]);
+    el["console-view"].dataset.consoleView = "operations";
+    el["track-node"].options = [{value: "lab"}, {value: "other"}];
+    const location = {hash: "#" + new URLSearchParams({task, node})};
+    let sent = 0;
+    runInNewContext(source("console.js"), { document, URLSearchParams, window: {location}, fetch: () => sent++ });
+    assert.equal(el["track-upid"].value, valid ? upid : "");
+    assert.equal(Boolean(el["track-panel"].open), valid);
+    assert.equal(Boolean(el["track-check"].focused), valid);
+    assert.equal(sent, 0);
+  }
+});

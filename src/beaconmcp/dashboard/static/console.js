@@ -395,6 +395,19 @@
   $("task-state")?.addEventListener("change", taskList);
   $("detail-refresh")?.addEventListener("click", () => checkDetail());
   $("detail")?.addEventListener("close", () => { detailEpoch++; });
+  if ($("track-form") && window.location.hash) {
+    const params = new URLSearchParams(window.location.hash.slice(1));
+    const node = params.get("node");
+    const upid = params.get("task") || "";
+    const known = Array.from($("track-node").options).some((entry) => entry.value === node);
+    const format = /^UPID:[a-z0-9-]+:[a-f0-9]{8}:[a-f0-9]{8,9}:[a-f0-9]{8}:[a-z0-9._~+@!-]+:[a-z0-9._~+@!-]*:[a-z0-9._~+@!-]+:$/i;
+    if (known && upid.length <= 512 && upid.startsWith("UPID:" + node + ":") && format.test(upid)) {
+      $("track-node").value = node;
+      $("track-upid").value = upid;
+      $("track-panel").open = true;
+      $("track-check").focus();
+    }
+  }
   $("track-form")?.addEventListener("submit", (event) => {
     event.preventDefault();
     taskDetails({node: field("track-node"), upid: field("track-upid").trim()});

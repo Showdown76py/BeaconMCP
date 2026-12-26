@@ -25,7 +25,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Protocol, 
 
 from .. import audit
 from ..outcomes import tool_outcome
-from .conversations import Message, ToolCall
+from .conversations import Message, ToolCall, task_reference
 
 _logger = logging.getLogger("beaconmcp.dashboard.chat")
 
@@ -109,6 +109,7 @@ class ToolCallEnd:
     # ``ui://`` URI plus the full ``CallToolResult`` -- the panel needs the
     # whole payload, not the 500-char ``preview`` the tool card shows.
     ui: dict[str, Any] | None = None
+    task: dict[str, str] | None = None
 
 
 @dataclass
@@ -540,6 +541,7 @@ def assemble_assistant_message(
             tc.status = event.status
             tc.preview = None if tc.name in private_results else event.preview
             tc.duration_ms = event.duration_ms
+            tc.task = event.task
             if isinstance(event.ui, dict):
                 # Only the URI is persisted, not the payload behind it. A
                 # cluster snapshot is large and goes stale the moment the
@@ -793,8 +795,13 @@ class GeminiChatEngine:
                         status = "unknown"
                         payload = {"error": "transport_failure", "message": "Outcome unknown. Check the target before retrying."}
 
+                task = None
+                if status in ("pending", "running") and name.startswith("proxmox_"):
+                    ref = task_reference(payload.get("structured"))
+                    if ref and args.get("node", ref["node"]) == ref["node"]:
+                        task = ref
                 yield ToolCallEnd(
-                    id=tool_id, status=status, preview=_short_preview(payload),
+                    id=tool_id, status=status, task=task, preview=_short_preview(payload),
                     duration_ms=int((time.monotonic() - started) * 1000), ui=ui,
                 )
                 if status == "unknown":

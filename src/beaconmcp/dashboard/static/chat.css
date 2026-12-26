@@ -112,6 +112,7 @@
   font-size: .875rem;
 }
 .tool-event summary, .thoughts summary { padding-block: .75rem; min-height: 2.75rem; font-weight: 550 }
+.task-link { display: inline-flex; align-items: center; min-height: 2.75rem; font-size: .875rem }
 .tool-event code { font-weight: 580 }
 .tool-state { margin-left: .875rem; font-weight: 500; color: var(--fg-muted) }
 .tool-event:is([data-state="ok"],[data-state="success"]) .tool-state { color: var(--success) }

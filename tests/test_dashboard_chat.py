@@ -1269,3 +1269,30 @@ def test_timed_out_stream_cannot_resume_after_another_turn_starts(tmp_path, monk
             assert second and first != second
             assert not store.renew_turn("c", first)
             assert store.renew_turn("c", second)
+
+
+def test_pending_task_can_be_resumed_from_stream_and_history(app_and_client, engine, deps):
+    _, client = app_and_client
+    task = {"node": "lab", "upid": "UPID:lab:00001234:00000001:640B77FA:qmstart:201:ops@pve!api:"}
+    engine.script = FakeScript(events=[
+        ToolCallStart(id="op", name="proxmox_vm_start", args={"node": "lab", "vmid": 201}),
+        ToolCallEnd(id="op", status="pending", preview="submitted", duration_ms=11, task=task),
+    ])
+    headers = {"X-CSRF-Token": _login(client)}
+    cid = client.post("/app/api/conversations", headers=headers, json={}).json()["conversation"]["id"]
+    response = client.post(
+        "/app/api/chat/stream", headers=headers, json={"conversation_id": cid, "content": "start"},
+    )
+    assert dict(_parse_sse(response.text))["tool_result"]["task"] == task
+    assistant = deps.conversations.list_messages(cid)[1]
+    assert assistant.tool_calls[0].task == task
+
+
+def test_unknown_history_never_becomes_a_completed_task():
+    from beaconmcp.dashboard.conversations import _decode_tool_calls
+
+    for raw in ["null", "0", "false", "{}", "[null]"]:
+        assert not _decode_tool_calls(raw)
+    incomplete = _decode_tool_calls('[{"name":"incomplete","id":"op","task":{"node":"lab","upid":"?"}}]')
+    assert incomplete[0].status == "unknown"
+    assert incomplete[0].task is None

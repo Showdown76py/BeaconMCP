@@ -198,7 +198,7 @@ async def stream_turn(
                         yield reviews.prompt(event)
                     elif isinstance(event, ToolCallEnd):
                         yield _sse("tool_result", {
-                            "id": event.id, "status": event.status,
+                            "id": event.id, "status": event.status, "task": event.task,
                             "preview": event.preview, "duration_ms": event.duration_ms, "ui": event.ui,
                         })
                     elif isinstance(event, ErrorEvent):

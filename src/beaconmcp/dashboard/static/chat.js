@@ -163,6 +163,11 @@
       change(data.status);
       if (Number.isFinite(data.duration_ms)) state.title = data.duration_ms + " ms";
       if (data.preview) details.append(element("pre", "", data.preview));
+      if (data.task?.node && data.task.upid) {
+        const link = element("a", "task-link", "Check task on " + data.task.node);
+        link.href = "/app/operations#" + new URLSearchParams({node: data.task.node, task: data.task.upid});
+        row.append(link);
+      }
       const uri = data.ui?.resourceUri || data.ui_resource_uri;
       if (uri) panels.mount(row, tool, uri, data.ui?.result);
     }

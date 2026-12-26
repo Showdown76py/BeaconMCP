@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from ..proxmox.client import valid_upid
 from .db import Database
 
 
@@ -62,6 +63,7 @@ class ToolCall:
     # Enough to re-open the frame from history; the snapshot behind it is
     # deliberately not stored -- see assemble_assistant_message.
     ui_resource_uri: str | None = None
+    task: dict[str, str] | None = None
 
     def to_json(self) -> dict[str, Any]:
         return asdict(self)
@@ -103,12 +105,23 @@ def _new_id() -> str:
     return str(uuid.uuid4())
 
 
+def task_reference(value: Any) -> dict[str, str] | None:
+    if not isinstance(value, dict):
+        return None
+    node, upid = value.get("node"), value.get("upid")
+    if not isinstance(node, str) or not valid_upid(node, upid):
+        return None
+    return {"node": node, "upid": upid}
+
+
 def _decode_tool_calls(raw: str | None) -> list[ToolCall]:
     if not raw:
         return []
     try:
         items = json.loads(raw)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        return []
+    if not isinstance(items, list):
         return []
     out: list[ToolCall] = []
     for item in items:
@@ -119,7 +132,8 @@ def _decode_tool_calls(raw: str | None) -> list[ToolCall]:
                 id=item.get("id", ""),
                 name=item.get("name", ""),
                 args=item.get("args") or {},
-                status=item.get("status", "ok"),
+                status=item.get("status") or "unknown",
+                task=task_reference(item.get("task")),
                 preview=item.get("preview"),
                 duration_ms=item.get("duration_ms"),
                 ui_resource_uri=item.get("ui_resource_uri"),

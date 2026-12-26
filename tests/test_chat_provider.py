@@ -282,3 +282,32 @@ async def test_next_turn_does_not_repeat_an_interrupted_request(provider):
     contents = provider.engine._build_contents(prior, "Check current state")
     assert len(contents) == 1
     assert contents[0].parts[0].text == "Check current state"
+
+
+@pytest.mark.parametrize("node,expected", [("orion", True), ("other", False)])
+async def test_pending_task_carries_only_its_matching_reference(provider, node, expected):
+    upid = "UPID:orion:00001234:00000001:640B77FA:qmstart:201:ops@pve!api:"
+
+    async def tools():
+        return mcp.ListToolsResult(tools=[mcp.Tool(name="proxmox_vm_start", input_schema={
+            "type": "object", "properties": {"node": {"type": "string"}, "vmid": {"type": "integer"}},
+        })])
+
+    async def submit(name, args):
+        return mcp.CallToolResult(content=[], structured_content={
+            "node": node, "upid": upid, "state": "pending", "extra": "not part of the task reference",
+        })
+
+    async def approve(request):
+        return True
+
+    provider.call_tool = submit
+    provider.list_tools = tools
+    provider.rounds = [
+        [_reply(_call("proxmox_vm_start", node="orion", vmid=201))],
+        [_reply(types.Part(text="Submitted."))],
+    ]
+    events = await provider.run(confirm_tool=approve)
+    result = next(e for e in events if isinstance(e, ToolCallEnd))
+    assert result.status == "pending"
+    assert result.task == ({"node": node, "upid": upid} if expected else None)
