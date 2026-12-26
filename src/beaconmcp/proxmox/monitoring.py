@@ -106,7 +106,7 @@ def guest_id(value: Any) -> int | None:
     return value if type(value) is int and 100 <= value <= 999_999_999 else None
 
 
-def _guest_matches(data: Any, node: str, kind: str, vmid: int) -> bool:
+def guest_matches(data: Any, node: str, kind: str, vmid: int) -> bool:
     return (
         _verified(data, node)
         and data.get("type", kind) == kind
@@ -118,7 +118,7 @@ def guest_config(client: ProxmoxClient, node: str, kind: str, vmid: int) -> dict
     data = client.get(node, f"nodes/{node}/{kind}/{vmid}/config")
     if isinstance(data, dict) and data.get("error"):
         return {"error": data["error"]}
-    if not _guest_matches(data, node, kind, vmid):
+    if not guest_matches(data, node, kind, vmid):
         return {"error": "Invalid guest configuration."}
     return data
 
@@ -133,7 +133,7 @@ def guest_status(client: ProxmoxClient, node: str, vmid: int) -> dict[str, Any]:
                 continue
             return {"error": data["error"] or "Invalid guest status."}
         if (
-            not _guest_matches(data, node, kind, vmid)
+            not guest_matches(data, node, kind, vmid)
             or not isinstance(data.get("status"), str)
             or not data["status"].strip()
         ):
@@ -170,7 +170,7 @@ def guest_inventory(client: ProxmoxClient, nodes: list[str]) -> dict[str, list[d
             continue
         for vm in data:
             vmid = guest_id(vm.get("vmid")) if isinstance(vm, dict) else None
-            if vmid is None or not _guest_matches(vm, node, kind, vmid):
+            if vmid is None or not guest_matches(vm, node, kind, vmid):
                 entries.append({"type": kind, "error": "Invalid guest in inventory."})
                 continue
             disk = vm.get("disk")

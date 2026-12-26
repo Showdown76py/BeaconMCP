@@ -83,6 +83,14 @@ def test_guest_argv_picks_the_guest_shell(osinfo, expected_prefix) -> None:
     assert _guest_argv(client, "pve1", 100, cmd)[0] == expected_prefix + [cmd]
 
 
+@pytest.mark.parametrize("extra", [{"vmid": 101}, {"node": "p2"}, {"errors": ["failed"]}])
+async def test_inconsistent_os_report_does_not_choose_the_guest_shell(extra):
+    client = FakeClient({**WINDOWS, **extra})
+    result = await _tools(client)["proxmox_run"](node="pve1", vmid=100, command="diagnostic")
+    assert result["status"] == "failed"
+    assert not client.exec_commands
+
+
 async def test_qemu_command_is_passed_whole_to_the_shell() -> None:
     client = FakeClient(LINUX)
     run = _tools(client)["proxmox_run"]

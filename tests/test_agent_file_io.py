@@ -125,6 +125,10 @@ async def test_read_refuses_more_than_the_limit(pve, monkeypatch: pytest.MonkeyP
     {"content": "eA==", "bytes-read": 2},
     {"content": "eA==", "bytes-read": True},
     {"content": "eA==", "truncated": 1},
+    {"content": "eA==", "errors": ["failed"]},
+    {"content": "eA==", "partial": True},
+    {"content": "eA==", "vmid": VM + 1},
+    {"content": "eA==", "node": "other"},
     {"content": {"unexpected": "fixture-payload"}},
 ])
 async def test_read_never_returns_an_incomplete_or_unexpected_payload(pve, monkeypatch, reply):
@@ -166,6 +170,10 @@ async def test_write_only_accepts_the_documented_acknowledgement(pve, monkeypatc
     {"exited": 1, "exitcode": 0, "out-data": "no?", "out-data-encoding": "base64"},
     {"exited": 1, "exitcode": 0, "out-data": "-1"},
     {"exited": 1, "exitcode": 0, "out-data": "123", "out-truncated": 1},
+    {"exited": 1, "exitcode": 0, "out-data": "123", "pid": 8},
+    {"exited": 1, "exitcode": 0, "out-data": "123", "partial": True},
+    {"exited": 1, "exitcode": False, "out-data": "123"},
+    {"exited": 1.0, "exitcode": 0, "out-data": "123"},
 ])
 def test_failed_stat_is_an_immediate_best_effort_miss(monkeypatch, reply):
     def no_wait(_):

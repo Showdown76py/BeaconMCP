@@ -94,7 +94,11 @@ async def test_verified_container_uses_ssh_and_keeps_command_together(fixture):
 
 
 @pytest.mark.parametrize(
-    "reply", [None, {}, {"pid": 0}, {"pid": -1}, {"pid": True}, {"pid": "42"}]
+    "reply", [
+        None, {}, {"pid": 0}, {"pid": -1}, {"pid": True}, {"pid": "42"},
+        {"pid": 42, "errors": ["failed"]}, {"pid": 42, "partial": True},
+        {"pid": 42, "node": "p2"}, {"pid": 42, "vmid": 101}, {"pid": 42, "type": "lxc"},
+    ]
 )
 async def test_no_running_session_without_a_valid_pid(fixture, reply):
     fixture.guest.start = reply
@@ -104,8 +108,23 @@ async def test_no_running_session_without_a_valid_pid(fixture, reply):
     assert not any(path.endswith("exec-status") for path in fixture.guest.observed)
 
 
+async def test_consistent_guest_and_pid_metadata_preserves_the_receipt(fixture):
+    identity = {"node": "p1", "vmid": "100", "type": "qemu", "pid": 42, "errors": []}
+    fixture.guest.start = identity
+    fixture.guest.responses = [{**identity, "exited": True, "exitcode": 0, "out-data": "ok"}]
+    result = await fixture.run("p1", 100, "diagnostic")
+    assert result["status"] == "ok" and result["stdout"] == "ok"
+
+
 @pytest.mark.parametrize(
-    "reply", [None, {}, {"exited": "0"}, {"error": "node offline"}]
+    "reply", [
+        None, {}, {"exited": "0"}, {"error": "node offline"},
+        {"exited": 1, "exitcode": 0, "pid": 43},
+        {"exited": 1, "exitcode": 0, "errors": ["failed"]},
+        {"exited": 1, "exitcode": 0, "partial": True},
+        {"exited": 1, "exitcode": 0, "vmid": 101},
+        {"exited": 1, "exitcode": 0, "node": "p2"},
+    ]
 )
 async def test_poll_failure_is_retryable_without_resubmitting_the_command(
     fixture, reply

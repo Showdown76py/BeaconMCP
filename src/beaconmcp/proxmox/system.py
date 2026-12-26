@@ -29,7 +29,7 @@ from ..ssh.client import SFTPTooLarge
 from ..ssh.tools import session_to_result, wait_for_session
 from ..utils import session_owner
 from .client import NodeNotFoundError, ProxmoxClient
-from .monitoring import guest_status, storage_inventory
+from .monitoring import guest_matches, guest_status, storage_inventory
 
 
 @dataclass
@@ -149,6 +149,10 @@ _OS_UNKNOWN_HINT = (
 )
 
 
+class _ConflictingGuestOS(ValueError):
+    pass
+
+
 def _guest_argv(
     client: ProxmoxClient, node: str, vmid: int, command: str,
 ) -> tuple[list[str], str | None]:
@@ -169,6 +173,8 @@ def _guest_argv(
     """
     info = client.get(node, f"nodes/{node}/qemu/{vmid}/agent/get-osinfo")
     result = info.get("result") if isinstance(info, dict) else None
+    if result is not None and not guest_matches(info, node, "qemu", vmid):
+        raise _ConflictingGuestOS
     if not isinstance(result, dict) or not result.get("id"):
         return ["/bin/sh", "-c", command], _OS_UNKNOWN_HINT
     if result.get("id") == "mswindows":
@@ -314,7 +320,7 @@ def _agent_read_bytes(
         legacy = True
     if isinstance(result, dict) and "error" in result:
         return {"status": "error", "error": result["error"]}
-    if not isinstance(result, dict) or not isinstance(result.get("content"), str):
+    if not guest_matches(result, node, "qemu", vmid) or not isinstance(result.get("content"), str):
         return {"status": "error", "error": "Unexpected guest file-read response."}
     declared = result.get("bytes-read")
     if declared is not None and (type(declared) is not int or declared < 0):
@@ -337,6 +343,20 @@ def _agent_read_bytes(
     return data
 
 
+def _agent_pid(data: Any, node: str, vmid: int) -> int | None:
+    pid = data.get("pid") if guest_matches(data, node, "qemu", vmid) else None
+    return pid if type(pid) is int and pid > 0 else None
+
+
+def _agent_exited(data: Any, node: str, vmid: int, pid: int | None) -> bool | None:
+    if pid is None or not guest_matches(data, node, "qemu", vmid):
+        return None
+    if "pid" in data and (type(data["pid"]) is not int or data["pid"] != pid):
+        return None
+    exited = data.get("exited")
+    return bool(exited) if type(exited) in (bool, int) and exited in (0, 1) else None
+
+
 def _qemu_file_size(client: ProxmoxClient, node: str, vmid: int, path: str) -> int | None:
     """Best-effort size (bytes) of ``path`` inside a QEMU VM via the guest agent.
 
@@ -350,18 +370,19 @@ def _qemu_file_size(client: ProxmoxClient, node: str, vmid: int, path: str) -> i
         node, f"nodes/{node}/qemu/{vmid}/agent/exec",
         command=["stat", "-c", "%s", "--", path],
     )
-    if not isinstance(start, dict) or type(start.get("pid")) is not int or start["pid"] <= 0:
+    pid = _agent_pid(start, node, vmid)
+    if pid is None:
         return None
-    pid = start["pid"]
     deadline = time.monotonic() + 10
     while time.monotonic() < deadline:
         status = client.get(
             node, f"nodes/{node}/qemu/{vmid}/agent/exec-status", pid=pid,
         )
-        if not isinstance(status, dict) or "error" in status or status.get("exited") not in (0, 1):
+        exited = _agent_exited(status, node, vmid, pid)
+        if exited is None:
             return None
-        if status.get("exited"):
-            if status.get("exitcode") != 0 or "signal" in status:
+        if exited:
+            if type(status.get("exitcode")) is not int or status["exitcode"] != 0 or "signal" in status:
                 return None
             try:
                 out, clipped = _agent_stream(status, "out")
@@ -1517,6 +1538,9 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
             if session_owner() != session.owner:
                 raise PermissionError
             result = client.post(node, f"nodes/{node}/qemu/{vmid}/agent/exec", command=parts)
+        except _ConflictingGuestOS:
+            session.finish("failed", "Inconsistent guest OS report. Command was not sent.")
+            return
         except PermissionError:
             session.finish("failed", "Request authorization expired before command dispatch.")
             return
@@ -1529,8 +1553,8 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 error = f"{error} ({os_hint})"
             session.finish("failed", error)
             return
-        pid = result.get("pid") if isinstance(result, dict) else None
-        if type(pid) is not int or pid <= 0:
+        pid = _agent_pid(result, node, vmid)
+        if pid is None:
             session.finish("failed", "No valid guest PID returned. Remote completion is unconfirmed.")
             return
         session.pid = pid
@@ -1545,8 +1569,8 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                 f"nodes/{session.node}/qemu/{session.vmid}/agent/exec-status",
                 pid=session.pid,
             )
-            exited = data.get("exited") if isinstance(data, dict) and "error" not in data else None
-            if type(exited) in (bool, int) and exited == 1:
+            exited = _agent_exited(data, session.node, session.vmid, session.pid)
+            if exited:
                 try:
                     session.stdout, session.stdout_truncated = _agent_stream(data, "out")
                     session.stderr, session.stderr_truncated = _agent_stream(data, "err")
@@ -1566,7 +1590,7 @@ def register_system_tools(mcp: MCPServer, client: ProxmoxClient, ssh_client: Any
                         session.finish("failed", f"Guest command exited with status {code}.")
             elif time.monotonic() - session.started_at >= _EXEC_TIMEOUT:
                 session.finish("timeout", "Guest command monitoring timed out. Remote completion is unconfirmed.")
-            elif type(exited) not in (bool, int) or exited != 0:
+            elif exited is None:
                 return {
                     "status": "error", "exec_id": session.exec_id,
                     "error": "Guest status unavailable. Retry the poll with this exec_id before running another command.",
