@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-import os
+import base64
 import copy
 import errno
+import io
 import json
-import tempfile
+import os
 import secrets
 import stat
-import re
 import sys
+import tempfile
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
@@ -18,8 +20,8 @@ from typing import Any, Callable
 import yaml
 
 from .config import (
-    MAX_REFRESH_TOKEN_TTL, ConfigError, OidcConfig, ServerConfig, _ENV_REF, _bool, _integer,
-    parse_config_yaml, validate_port,
+    MAX_REFRESH_TOKEN_TTL, Config, ConfigError, OidcConfig, ServerConfig, _ENV_REF, _bool,
+    _distinct_paths, _integer, _resolve_env_refs, parse_config_yaml, validate_port,
 )
 
 try:
@@ -507,13 +509,16 @@ def render_yaml(draft: ConfigDraft) -> str:
     return yaml.safe_dump(merged, sort_keys=False, allow_unicode=True)
 
 
+_SECRETS = {"password", "token_secret", "client_secret", "session_key", "gemini_api_key"}
+
+
 def preview_yaml(draft: ConfigDraft) -> str:
     def hide(value: Any, key: str = "") -> Any:
         if key in {"infrastructure", "allow", "clients"} or key.startswith("x-"):
             return "(omitted)"
         if key == "oidc" and isinstance(value, dict):
             return {k: hide(v, k) for k, v in value.items() if k in OidcConfig.__dataclass_fields__}
-        if key in {"password", "token_secret", "client_secret", "session_key", "gemini_api_key"}:
+        if key in _SECRETS:
             return value if isinstance(value, str) and _ENV_REF.fullmatch(value) else "***"
         if key == "redirect_uri" and isinstance(value, str):
             return value.partition("?")[0]
@@ -530,7 +535,9 @@ def preview_yaml(draft: ConfigDraft) -> str:
 def load_yaml_into_draft(path: Path) -> ConfigDraft:
     """Keep placeholders and hidden fields intact until the operator changes them."""
     draft = ConfigDraft()
-    source = path.read_text(encoding="utf-8")
+    source = _existing_text(path)
+    if source is None:
+        raise ConfigError("The selected configuration no longer exists.")
     raw = parse_config_yaml(source)
 
     def flag(value: Any, name: str) -> bool:
@@ -1599,6 +1606,9 @@ class ConfigWizardApp(App[None]):
         self.draft = draft if draft is not None else ConfigDraft()
         self.yaml_path = yaml_path
         self.env_path = env_path
+        self._expected_yaml = self.draft._source_text
+        if self._expected_yaml is None:
+            self._expected_yaml = _existing_text(yaml_path)
         self._current_section = "proxmox"
 
     def compose(self) -> ComposeResult:
@@ -1683,33 +1693,91 @@ class ConfigWizardApp(App[None]):
             self.notify(f"Save failed: {exc}", severity="error")
 
     def _write_files(self, yaml_path: Path, env_path: Path) -> None:
-        yaml_path.parent.mkdir(parents=True, exist_ok=True)
-        import yaml
-        if self.draft._source_text is not None and (
-            not yaml_path.exists() or yaml_path.read_text(encoding="utf-8") != self.draft._source_text
-        ):
-            raise ValueError("configuration changed on disk; reopen it before saving")
+        _distinct_paths({"configuration": yaml_path, "environment": env_path})
         rendered = render_yaml(self.draft)
-        yaml.safe_load(rendered)
-        _backup_existing(yaml_path)
-        _merge_env_placeholders(env_path, self.draft.referenced_env_vars())
-        _atomic_private_write(
-            yaml_path, rendered.encode("utf-8"), preserve_mode=True,
-            expected=self.draft._source_text if self.draft._source_text is not None else _MISSING,
-        )
+        document = parse_config_yaml(rendered)
+        cfg = _validate_for_save(document, yaml_path, env_path)
+        dashboard = cfg.features.dashboard.enabled
+        names = _references(document, dashboard)
+        baseline = parse_config_yaml(_render_draft(self.draft))
+        save_paths = (yaml_path, env_path) if names else (yaml_path,)
+        with _save_locks(*save_paths):
+            if _existing_text(yaml_path) != self._expected_yaml:
+                raise ConfigError("Configuration changed on disk. Reopen it before saving.")
+            if rendered != self._expected_yaml:
+                _backup_existing(yaml_path, expected=self._expected_yaml)
+            change = _merge_env_placeholders(
+                env_path, names, generate_session_key=dashboard and self._expected_yaml is None,
+            )
+            try:
+                if rendered != self._expected_yaml:
+                    _atomic_private_write(
+                        yaml_path, rendered.encode("utf-8"), preserve_mode=True,
+                        expected=self._expected_yaml,
+                    )
+            except BaseException:
+                if change is not None:
+                    try:
+                        change.rollback()
+                    except (OSError, ValueError, ConfigError):
+                        raise ConfigError(
+                            "YAML save failed. Check the environment file before retrying. "
+                            "It changed or could not be restored."
+                        ) from None
+                raise
+        self._expected_yaml = rendered
         self.draft._source_text = rendered
-        self.draft._baseline = yaml.safe_load(_render_draft(self.draft))
+        self.draft._baseline = baseline
 
 
-def _atomic_private_write(
-    path: Path, data: bytes, *, preserve_mode: bool = False, expected: Any = _MISSING,
-) -> None:
-    """Replace a regular file, retaining the owner's access policy for YAML.
+def _validate_for_save(document: dict, path: Path, env: Path) -> Config:
+    from .dashboard.db import db_path
 
-    Resolve an existing symlink rather than replace the link itself. New
-    files, .env contents and backups remain private; the YAML's existing
-    permission bits and ownership are not silently changed on save.
-    """
+    def pending(value: Any, key: str = "") -> Any:
+        # credentials may still be empty placeholders until the operator supplies them
+        if key in _SECRETS and isinstance(value, str) and _ENV_REF.fullmatch(value):
+            return "pending"
+        if isinstance(value, dict):
+            return {k: pending(v, k) for k, v in value.items()}
+        if isinstance(value, list):
+            return [pending(item) for item in value]
+        return value
+
+    resolved = _resolve_env_refs(pending(document), path=path)
+    cfg = Config._build(resolved, source_path=path).effective()
+    files = {
+        "environment": env,
+        "server.clients_file": cfg.server.clients_file,
+        "server.tokens_db": cfg.server.tokens_db,
+        "BEACONMCP_DASHBOARD_DB": db_path(),
+    }
+    if cfg.server.audit_log != "-":
+        files["server.audit_log"] = Path(cfg.server.audit_log).expanduser()
+    _distinct_paths(files)
+    return cfg
+
+
+@contextmanager
+def _save_locks(*paths: Path):
+    import fcntl
+
+    with ExitStack() as cleanup:
+        parents = {
+            _save_target(path)[0].parent if path.is_symlink() else path.resolve().parent
+            for path in paths
+        }
+        for parent in sorted(parents):
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            directory = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            cleanup.callback(os.close, directory)
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ConfigError("Another editor is saving. Wait and retry.") from None
+        yield
+
+
+def _save_target(path: Path) -> tuple[Path, os.stat_result | None]:
     path = path.absolute()
     try:
         entry = path.lstat()
@@ -1732,6 +1800,39 @@ def _atomic_private_write(
             raise PermissionError("privileged chained symlink save: specify the real configuration path")
         if any(p.stat().st_uid != 0 or p.stat().st_mode & 0o022 for p in target.parents):
             raise PermissionError("privileged symlink target is not in a trusted directory")
+    return target, alias
+
+
+def _fingerprint(info: os.stat_result | None) -> tuple | None:
+    if info is None:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_mode, info.st_uid, info.st_gid)
+
+
+def _existing_text(path: Path) -> str | None:
+    try:
+        target, _ = _save_target(path)
+        fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ConfigError("Expected a regular configuration file.")
+        return stream.read().decode("utf-8")
+
+
+def _atomic_private_write(
+    path: Path, data: bytes, *, preserve_mode: bool = False, expected: Any = _MISSING,
+    retain_group_read: bool = False,
+) -> None:
+    """Replace a regular file, retaining the owner's access policy for YAML.
+
+    Resolve an existing symlink rather than replace the link itself. New
+    files and backups stay private. Existing service files can retain group read.
+    """
+    path = path.absolute()
+    target, alias = _save_target(path)
     directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     name = f".{target.name}.{secrets.token_hex(16)}"
     temporary_created = False
@@ -1745,12 +1846,14 @@ def _atomic_private_write(
         previous = current()
         if previous is not None and not stat.S_ISREG(previous.st_mode):
             raise ValueError("configuration target must be a regular file")
+        if retain_group_read and previous is not None and stat.S_IMODE(previous.st_mode) == 0o640:
+            preserve_mode = True
         acl = None
         actual = None
         if previous is not None and (expected is not _MISSING or preserve_mode):
             fd = os.open(target.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
                          dir_fd=directory)
-            with os.fdopen(fd, "r", encoding="utf-8") as old:
+            with os.fdopen(fd, "r", encoding="utf-8", newline="") as old:
                 opened = os.fstat(old.fileno())
                 if (opened.st_dev, opened.st_ino) != (previous.st_dev, previous.st_ino):
                     raise ValueError("configuration changed on disk; reopen it before saving")
@@ -1792,18 +1895,12 @@ def _atomic_private_write(
                             if exc.errno not in (errno.ENODATA, errno.ENOTSUP):
                                 raise
             os.fsync(stream.fileno())
-        def fingerprint(info: os.stat_result | None) -> tuple | None:
-            if info is None:
-                return None
-            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
-                    info.st_ctime_ns, info.st_mode, info.st_uid, info.st_gid)
-
         if (path.resolve(strict=alias is not None) != target
-                or fingerprint(current()) != fingerprint(previous)
+                or _fingerprint(current()) != _fingerprint(previous)
                 or (os.fstat(directory).st_dev, os.fstat(directory).st_ino)
                 != (target.parent.stat().st_dev, target.parent.stat().st_ino)):
             raise ValueError("configuration changed on disk; reopen it before saving")
-        if alias is not None and fingerprint(path.lstat()) != fingerprint(alias):
+        if alias is not None and _fingerprint(path.lstat()) != _fingerprint(alias):
             raise ValueError("configuration symlink changed on disk; reopen it before saving")
         os.replace(name, target.name, src_dir_fd=directory, dst_dir_fd=directory)
         temporary_created = False
@@ -1815,14 +1912,15 @@ def _atomic_private_write(
             os.close(directory)
 
 
-def _backup_existing(path: Path) -> None:
+def _backup_existing(path: Path, *, expected: Any = _MISSING) -> None:
     """Back up existing bytes privately and fail the save if backup fails."""
-    if not path.exists():
+    if expected is None or not path.exists():
         return
+    previous = path.read_bytes() if expected is _MISSING else expected.encode("utf-8")
     fd, backup = tempfile.mkstemp(prefix=f"{path.name}.bak.", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
-            stream.write(path.read_bytes())
+            stream.write(previous)
             stream.flush()
             os.fsync(stream.fileno())
     except BaseException:
@@ -1830,36 +1928,58 @@ def _backup_existing(path: Path) -> None:
         raise
 
 
-def _merge_env_placeholders(env_path: Path, names: list[str]) -> None:
-    """Ensure every referenced env var has a line in ``.env``.
+@dataclass(frozen=True)
+class _EnvironmentChange:
+    path: Path
+    old: str | None = field(repr=False)
+    written: str = field(repr=False)
+    identity: os.stat_result
 
-    Existing values are preserved. Missing names get an empty placeholder
-    with a comment noting the wizard added them. Passing an empty list is
-    a no-op.
-    """
+    def rollback(self) -> None:
+        if _existing_text(self.path) != self.written or _fingerprint(self.path.stat()) != _fingerprint(self.identity):
+            raise ConfigError("The environment file changed.")
+        if self.old is None:
+            if self.path.is_symlink():
+                raise ConfigError("The environment file changed.")
+            self.path.unlink()
+        else:
+            _atomic_private_write(
+                self.path, self.old.encode("utf-8"), expected=self.written, retain_group_read=True,
+            )
+
+
+def _merge_env_placeholders(
+    env_path: Path, names: list[str], *, generate_session_key: bool = False,
+) -> _EnvironmentChange | None:
+    from dotenv.parser import parse_stream
+
     if not names:
-        return
-    env_path.parent.mkdir(parents=True, exist_ok=True)
-    existing = {}
-    old = env_path.read_text(encoding="utf-8") if env_path.exists() else None
-    if old is not None:
-        for line in old.splitlines():
-            if "=" in line and not line.lstrip().startswith("#"):
-                key = line.split("=", 1)[0].strip()
-                if key:
-                    existing[key] = True
-    to_add = [n for n in names if n not in existing]
-    if not to_add:
-        return
+        return None
+    old = _existing_text(env_path)
+    existing = set()
+    for binding in parse_stream(io.StringIO(old or "")):
+        if binding.error:
+            raise ConfigError(f"Invalid environment file near line {binding.original.line}.")
+        if binding.key:
+            existing.add(binding.key)
+    entries = []
+    for name in dict.fromkeys(names):
+        _env(name)
+        if name in existing:
+            continue
+        value = ""
+        if name == "BEACONMCP_SESSION_KEY" and generate_session_key and old is None and name not in os.environ:
+            value = base64.b64encode(secrets.token_bytes(32)).decode("ascii")
+        entries.append(f"{name}={value}\n")
+    if not entries:
+        return None
     current = old or ""
     if current and not current.endswith("\n"):
         current += "\n"
-    current += "\n# Added by `beaconmcp init` — fill these in.\n"
-    for name in to_add:
-        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
-            raise ValueError("invalid environment variable name")
-        current += f"{name}=\n"
-    _atomic_private_write(env_path, current.encode("utf-8"), expected=old)
+    current += "\n# fill missing values before starting BeaconMCP\n" + "".join(entries)
+    env_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    _atomic_private_write(env_path, current.encode("utf-8"), expected=old, retain_group_read=True)
+    return _EnvironmentChange(env_path, old, current, env_path.stat())
 
 
 def run_wizard(
@@ -1868,39 +1988,30 @@ def run_wizard(
     *,
     start_blank: bool = False,
 ) -> int:
-    """Launch the wizard. Returns a process exit code.
-
-    If ``yaml_path`` already exists and ``start_blank`` is False, the file
-    is parsed into the draft so the user edits the existing config
-    in-place. ``start_blank=True`` discards whatever's on disk — the
-    caller is responsible for confirming this is safe.
-    """
     if _WIZARD_IMPORT_ERROR is not None:
         print(
-            "The interactive wizard needs the optional 'textual' dependency.\n"
-            "Install it with:\n"
-            "  pip install 'beaconmcp[wizard]'\n"
-            f"Import failed with: {_WIZARD_IMPORT_ERROR}",
+            "The editor requires Textual. From a reviewed checkout run\n"
+            "  python -m pip install -c constraints.txt '.[wizard]'",
+            file=sys.stderr,
         )
         return 1
 
     yaml_path = yaml_path or Path(os.environ.get("BEACONMCP_CONFIG", "beaconmcp.yaml"))
-    env_path = env_path or Path(".env")
+    env_path = env_path or yaml_path.parent / ".env"
 
     draft: ConfigDraft | None = None
-    if yaml_path.exists() and not start_blank:
-        try:
+    try:
+        if yaml_path.exists() and not start_blank:
             draft = load_yaml_into_draft(yaml_path)
-        except Exception as exc:  # noqa: BLE001 - YAML, OS, encoding, ...
-            print(
-                f"ERROR: could not parse existing {yaml_path}: {exc}\n"
-                f"Refusing to start the wizard because saving would "
-                f"overwrite the file with an empty config.\n"
-                f"Fix the YAML by hand, or rerun with --blank to start "
-                f"fresh (back up the file first).",
-                file=sys.stderr,
-            )
-            return 1
+        app = ConfigWizardApp(yaml_path=yaml_path, env_path=env_path, draft=draft)
+    except (ConfigError, OSError, UnicodeError, ValueError, TypeError) as exc:
+        problem = str(exc) if isinstance(exc, ConfigError) else type(exc).__name__
+        print(
+            f"ERROR: Cannot edit {yaml_path}. {problem}\n"
+            "No files changed. Check the path, permissions and YAML before retrying.",
+            file=sys.stderr,
+        )
+        return 1
 
-    ConfigWizardApp(yaml_path=yaml_path, env_path=env_path, draft=draft).run()
+    app.run()
     return 0
