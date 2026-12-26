@@ -833,3 +833,38 @@ async def test_dashboard_connector_revoke_registry_unavailable_reports_failure(
         assert (await browser.post("/app/connectors/revoke", data=data)).status_code == 303
         assert not registry.exists(derived)
         assert tokens.validate(bearer) is None
+
+
+@pytest.mark.parametrize("delay", [0, 15])
+async def test_sso_update_rechecks_provider_time_at_dispatch(tmp_path, monkeypatch, idp, delay):
+    import asyncio
+    from types import SimpleNamespace
+
+    from beaconmcp import updates
+    from beaconmcp.dashboard import app as dashboard
+
+    app, _ = _build(tmp_path, monkeypatch, mode="sso")
+    now = int(time.time())
+    idp.claims.update(groups=["tsa-beaconmcp"], auth_time=now - dashboard.SSO_STEP_UP_WINDOW + 10)
+    calls = []
+
+    def apply(**kwargs):
+        calls.append(kwargs["expected_sha"])
+        return updates.UpdateResult(ok=True)
+
+    async def delayed(function, *args, **kwargs):
+        clock[0] += delay
+        return await asyncio.to_thread(function, *args, **kwargs)
+
+    async with _browser(app) as browser:
+        await _idp_round_trip(browser, idp, "/app/sso", {})
+        clock = [now]
+        monkeypatch.setattr(updates, "apply_update", apply)
+        monkeypatch.setattr(dashboard, "asyncio", SimpleNamespace(to_thread=delayed))
+        monkeypatch.setattr(dashboard, "time", SimpleNamespace(time=lambda: clock[0], monotonic=time.monotonic))
+        response = await browser.post("/app/api/update/apply", json={"expected_sha": "b" * 40},
+                                      headers={"X-CSRF-Token": browser.cookies["beaconmcp_csrf_token"]})
+    assert calls == ([] if delay else ["b" * 40])
+    assert response.status_code == (401 if delay else 200)
+    if delay:
+        assert "SSO" in response.json()["error"]

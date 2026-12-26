@@ -2278,3 +2278,79 @@ def test_update_force_requires_csrf_and_check_revalidates_its_session(tmp_path, 
     assert response.status_code == 401
     assert "latest_sha" not in response.json()
     assert checks == [True]
+
+
+@pytest.mark.parametrize("operation", ["check", "apply"])
+@pytest.mark.parametrize(("change", "expected"), [("revoke", 401), ("degrade", 403), ("none", 200)])
+def test_queued_dashboard_update_rechecks_access_before_work(tmp_path, monkeypatch, operation, change, expected):
+    import asyncio
+    from types import SimpleNamespace
+
+    from beaconmcp.access import AccessPolicy
+    from beaconmcp.dashboard import app
+
+    client, deps = _make_client(tmp_path, monkeypatch)
+    csrf = _sign_in(client)
+    calls = []
+
+    def check(**kwargs):
+        calls.append("check")
+        return updates.UpdateInfo(checked_at=time.time())
+
+    def apply(**kwargs):
+        calls.append("apply")
+        return updates.UpdateResult(ok=True)
+
+    async def delayed(function, *args, **kwargs):
+        if function != deps.client_store.check_totp:
+            if change == "revoke":
+                deps.token_store._tokens.clear()
+            elif change == "degrade":
+                deps.access = AccessPolicy("observer", {})
+        return await asyncio.to_thread(function, *args, **kwargs)
+
+    monkeypatch.setattr(app, "asyncio", SimpleNamespace(to_thread=delayed))
+    monkeypatch.setattr(updates, "check_for_update", check)
+    monkeypatch.setattr(updates, "apply_update", apply)
+    headers = {"X-CSRF-Token": csrf}
+    if operation == "apply":
+        response = client.post(
+            "/app/api/update/apply", json={"expected_sha": "a" * 40, "totp": "123456"}, headers=headers,
+        )
+    else:
+        response = client.get("/app/api/update?force=1", headers=headers)
+    assert calls == ([operation] if change == "none" else [])
+    assert response.status_code == expected
+
+
+def test_dashboard_update_approval_can_expire_in_queue(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+
+    from beaconmcp.dashboard import app
+    from beaconmcp.dashboard.confirmations import APPROVAL_TTL
+
+    client, deps = _make_client(tmp_path, monkeypatch)
+    csrf = _sign_in(client)
+    clock = [0.0]
+    calls = []
+
+    def apply(**kwargs):
+        calls.append("apply")
+        return updates.UpdateResult(ok=True)
+
+    async def delayed(function, *args, **kwargs):
+        if function != deps.client_store.check_totp:
+            clock[0] += APPROVAL_TTL
+        return await asyncio.to_thread(function, *args, **kwargs)
+
+    monkeypatch.setattr(app, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time))
+    monkeypatch.setattr(app, "asyncio", SimpleNamespace(to_thread=delayed))
+    monkeypatch.setattr(updates, "apply_update", apply)
+    response = client.post(
+        "/app/api/update/apply", json={"expected_sha": "b" * 40, "totp": "123456"},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert not calls
+    assert response.status_code == 401
+    assert "expired" in response.json()["error"]

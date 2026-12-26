@@ -41,7 +41,7 @@ from .brand import brand_asset
 from .console import ConsoleConfig
 from .chat import ChatEngine, TurnInput
 from .turns import stream_turn
-from .confirmations import ConfirmationStore
+from .confirmations import APPROVAL_TTL, ConfirmationStore
 from .conversations import (
     DEFAULT_EFFORT,
     DEFAULT_MODEL,
@@ -1441,15 +1441,17 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
             audit.emit("dashboard.login.ok", client_id=client_id, via="passkey")
         return response
 
-    # --- Update notifications --------------------------------------------
+    def _update_actor(request: Request, original: Session, tool: str) -> Session | Response:
+        current = _require_active_session(request, deps)
+        if isinstance(current, Response):
+            return current
+        if (current.session_id, current.client_id) != (original.session_id, original.client_id):
+            return _json({"error": "unauthorized"}, status=401)
+        if _role(current) != "admin":
+            return _role_denied(current, tool)
+        return current
 
     async def api_update_status(request: Request) -> Response:
-        """Update status for the signed-in operator.
-
-        Deliberately session-gated: an anonymous visitor learning the exact
-        revision a server runs is free reconnaissance, and the banner is
-        only ever rendered to someone already signed in.
-        """
         session = _require_active_session(request, deps)
         if isinstance(session, Response):
             return session
@@ -1463,14 +1465,19 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         force = request.query_params.get("force") == "1"
         if force and not await csrf.verify(request):
             return _json({"error": "csrf"}, status=403)
-        info = await asyncio.to_thread(
-            updates_mod.check_for_update, force=force, config_path=deps.config_path,
-        )
-        current = _require_active_session(request, deps)
+
+        def check():
+            current = _update_actor(request, session, "beaconmcp_check_update")
+            if isinstance(current, Response):
+                return current
+            return updates_mod.check_for_update(force=force, config_path=deps.config_path)
+
+        info = await asyncio.to_thread(check)
+        if isinstance(info, Response):
+            return info
+        current = _update_actor(request, session, "beaconmcp_check_update")
         if isinstance(current, Response):
             return current
-        if current.session_id != session.session_id or _role(current) != "admin":
-            return _role_denied(current, "beaconmcp_check_update")
         payload = info.to_json()
         payload["enabled"] = True
         payload["self_update_allowed"] = deps.allow_self_update
@@ -1481,13 +1488,6 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         return _json(payload)
 
     async def api_update_apply(request: Request) -> Response:
-        """Apply an update from the dashboard, behind a fresh 2FA code.
-
-        Pulling code and restarting the process is the most privileged
-        thing this panel can do, so it is gated exactly like minting a
-        token: a session is not enough, the operator re-proves the second
-        factor at the moment of the action.
-        """
         session = _require_active_session(request, deps)
         if isinstance(session, Response):
             return session
@@ -1520,22 +1520,30 @@ def build_dashboard_routes(deps: DashboardDeps) -> list[Route | Mount]:
         if step_up is not None:
             return _json({"ok": False, "error": step_up}, status=status)
 
-        current = _require_active_session(request, deps)
-        if isinstance(current, Response):
-            return current
-        if current.session_id != session.session_id or _role(current) != "admin":
-            return _role_denied(current, "beaconmcp_self_update")
-        audit.emit("dashboard.update.start", client_id=session.client_id)
-        result = await asyncio.to_thread(
-            updates_mod.apply_update, config_path=deps.config_path, expected_sha=expected_sha,
-        )
-        audit.emit(
-            "dashboard.update.finish", client_id=session.client_id,
-            ok=result.ok, from_ref=result.from_ref, to_ref=result.to_ref,
-            rolled_back=result.rolled_back,
-        )
-        updates_mod.invalidate_cache()
-        return _json(result.to_json(), status=200 if result.ok else 500)
+        deadline = time.monotonic() + APPROVAL_TTL
+
+        def apply() -> Response:
+            # the thread pool can queue work past logout or approval expiry
+            current = _update_actor(request, session, "beaconmcp_self_update")
+            if isinstance(current, Response):
+                return current
+            if time.monotonic() >= deadline:
+                return _json({"ok": False, "error": "Approval expired. Review the update again."}, status=401)
+            if _is_sso_user(deps, current.client_id):
+                error = _sso_step_up_error(current)
+                if error:
+                    return _json({"ok": False, "error": error}, status=401)
+            audit.emit("dashboard.update.start", client_id=current.client_id)
+            result = updates_mod.apply_update(config_path=deps.config_path, expected_sha=expected_sha)
+            audit.emit(
+                "dashboard.update.finish", client_id=current.client_id,
+                ok=result.ok, from_ref=result.from_ref, to_ref=result.to_ref,
+                rolled_back=result.rolled_back,
+            )
+            updates_mod.invalidate_cache()
+            return _json(result.to_json(), status=200 if result.ok else 500)
+
+        return await asyncio.to_thread(apply)
 
     async def chat_get(request: Request) -> Response:
         session = _load_session(request, deps)

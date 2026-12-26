@@ -285,7 +285,9 @@ configuration, validate it and restart the service.
 to inspect the running revision, checkout and target. Before applying anything, read the
 [update and rollback guide](updates.md), back up configuration and state, and resolve any local changes
 or signature warnings. If self-update is enabled and eligible, choose **Review and apply**, compare the
-exact revisions again and complete fresh verification. A scheduled restart can interrupt open sessions.
+exact revisions again and complete fresh verification. If the server is busy, approval expires after
+five minutes in the queue. An SSO session still needs recent provider authentication when the work
+starts. Signing out cannot stop an update already in progress. A restart can interrupt open sessions.
 Reconnect and verify the running revision before declaring success.
 
 ## Stored data
