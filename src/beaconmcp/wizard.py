@@ -1,18 +1,4 @@
-"""Interactive TUI config wizard for BeaconMCP (`beaconmcp init`).
-
-Three-pane layout: section menu on the left, section-specific form in the
-middle, live ``beaconmcp.yaml`` preview on the right. The draft stays in
-memory until the user saves — at which point the YAML gets written to
-disk and any referenced ``${VAR}`` placeholders are appended to ``.env``
-with empty values for the user to fill in.
-
-The wizard is intentionally a **bootstrap** tool, not a full config
-editor. It covers the capabilities (Proxmox, SSH, BMC), the critical
-server fields (allowed_hosts / allowed_origins / trusted_proxies), and nothing else —
-tweaks to dashboard settings or obscure fields happen by editing the
-resulting YAML directly. Keeping the scope small means the preview pane
-stays honest: what you see is the whole file.
-"""
+"""Interactive configuration editor with a redacted preview and private backups."""
 
 from __future__ import annotations
 
@@ -29,7 +15,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import MAX_REFRESH_TOKEN_TTL
+import yaml
+
+from .config import (
+    MAX_REFRESH_TOKEN_TTL, ConfigError, OidcConfig, ServerConfig, _ENV_REF, _bool, _integer,
+    parse_config_yaml, validate_port,
+)
 
 try:
     from textual.app import App, ComposeResult
@@ -83,7 +74,7 @@ class PVENodeDraft:
     # Raw (non-${VAR}) secret read from an existing YAML. Round-trip
     # preservation for users who inlined their token — we re-emit it
     # verbatim if token_secret_env is empty.
-    token_secret_literal: str = ""
+    token_secret_literal: str = field(default="", repr=False)
 
 
 @dataclass
@@ -95,7 +86,7 @@ class SSHDefaultsDraft:
     # user can start typing.
     password_env: str = ""
     key_file: str = ""
-    password_literal: str = ""
+    password_literal: str = field(default="", repr=False)
 
 
 @dataclass
@@ -106,7 +97,7 @@ class SSHHostDraft:
     port: int = 22
     password_env: str = ""
     key_file: str = ""
-    password_literal: str = ""
+    password_literal: str = field(default="", repr=False)
     # Per-host host-key overrides. Empty string means "inherit the global
     # ssh-level setting"; strict is tri-state ("", "true", "false") for the
     # same reason.
@@ -118,7 +109,7 @@ class SSHHostDraft:
 class SSHDraft:
     enabled: bool = True
     vmid_to_ip: str = ""
-    inherit_proxmox_nodes: bool = True
+    inherit_proxmox_nodes: bool = False
     defaults: SSHDefaultsDraft = field(default_factory=SSHDefaultsDraft)
     hosts: list[SSHHostDraft] = field(default_factory=list)
     # Global host-key verification (see beaconmcp.yaml.example). Strict is
@@ -136,23 +127,19 @@ class BMCDeviceDraft:
     user: str = ""
     password_env: str = ""
     jump_host: str = ""  # references ssh.hosts[].name
-    password_literal: str = ""
+    password_literal: str = field(default="", repr=False)
+    system_id: str = ""
+    verify_tls: bool = True
 
 
 @dataclass
 class ServerDraft:
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"
     port: int = 8420
-    allowed_hosts: list[str] = field(default_factory=lambda: ["127.0.0.1:*", "localhost:*", "[::1]:*"])
-    allowed_origins: list[str] = field(
-        default_factory=lambda: [
-            "https://claude.ai",
-            "https://chatgpt.com",
-            "https://chat.mistral.ai",
-            "https://gemini.google.com",
-        ]
-    )
-    trusted_proxies: list[str] = field(default_factory=lambda: ["127.0.0.1", "::1"])
+    allowed_hosts: list[str] = field(default_factory=list)
+    allowed_origins: list[str] = field(default_factory=list)
+    trusted_proxies: list[str] = field(default_factory=list)
+    clients_file: str = ""
     session_key_env: str = ""  # env var name
     allow_dynamic_registration: bool = False
     # Optional paths; empty string means "use the built-in default"
@@ -180,7 +167,7 @@ class DashboardDraft:
 class ConfigDraft:
     server: ServerDraft = field(default_factory=ServerDraft)
     pve_nodes: list[PVENodeDraft] = field(default_factory=list)
-    verify_ssl: bool = False  # proxmox.verify_ssl
+    verify_ssl: bool = True
     # CA bundle path for proxmox.verify_ssl; when set it is written instead
     # of the boolean (verification on, against this CA).
     verify_ssl_ca: str = ""
@@ -191,37 +178,35 @@ class ConfigDraft:
     _baseline: dict | None = field(default=None, repr=False)
 
     def referenced_env_vars(self) -> list[str]:
-        """Collect every ``${VAR}`` name the draft references.
+        return _references(parse_config_yaml(render_yaml(self)), self.dashboard.enabled)
 
-        Used when saving to append placeholders to ``.env`` so the user has
-        one file to fill in after the wizard exits.
-        """
-        names: list[str] = []
-        if self.server.session_key_env:
-            names.append(self.server.session_key_env)
-        for n in self.pve_nodes:
-            if n.token_secret_env:
-                names.append(n.token_secret_env)
-        if self.ssh.enabled:
-            if self.ssh.defaults.password_env:
-                names.append(self.ssh.defaults.password_env)
-            for h in self.ssh.hosts:
-                if h.password_env:
-                    names.append(h.password_env)
-        for d in self.bmc_devices:
-            if d.password_env:
-                names.append(d.password_env)
-        if self.dashboard.enabled and self.dashboard.gemini_api_key_env:
-            names.append(self.dashboard.gemini_api_key_env)
-        # Dedupe while preserving order
-        seen: set[str] = set()
-        out: list[str] = []
-        for name in names:
-            if name in seen:
-                continue
-            seen.add(name)
-            out.append(name)
-        return out
+
+def _references(document: dict, dashboard: bool) -> list[str]:
+    names: dict[str, None] = {}
+
+    def collect(value: Any, path: tuple = ()) -> None:
+        if isinstance(value, dict):
+            if path == ("server", "oidc"):
+                enabled = value.get("enabled", False)
+                if isinstance(enabled, str) and (ref := _ENV_REF.fullmatch(enabled)):
+                    names[ref.group(1)] = None
+                    enabled = os.environ.get(ref.group(1))
+                if not _bool(enabled, "server.oidc.enabled"):
+                    return
+            for key, child in value.items():
+                if path or not str(key).startswith("x-"):
+                    collect(child, path + (key,))
+        elif isinstance(value, list):
+            for child in value:
+                collect(child, path)
+        elif isinstance(value, str) and (match := _ENV_REF.fullmatch(value)):
+            names[match.group(1)] = None
+
+    collect(document)
+    server = document.get("server")
+    if dashboard and not (isinstance(server, dict) and server.get("session_key")):
+        names["BEACONMCP_SESSION_KEY"] = None
+    return list(names)
 
 
 # ---------------------------------------------------------------------------
@@ -231,15 +216,27 @@ class ConfigDraft:
 
 def _q(value: str) -> str:
     """Quote strings using JSON string escaping, which is valid YAML."""
-    import yaml
     if not value or any(ch in value for ch in '!@:#&*`{}[]|>?,%\\"\'\n\r\t'):
         return json.dumps(value, ensure_ascii=False)
     try:
         if yaml.safe_load(value) != value:
             return json.dumps(value, ensure_ascii=False)
-    except yaml.YAMLError:
+    except (yaml.YAMLError, ValueError, OverflowError):
         return json.dumps(value, ensure_ascii=False)
     return value
+
+
+def _env(name: str) -> str:
+    value = "${" + name + "}"
+    if not _ENV_REF.fullmatch(value):
+        raise ConfigError("Enter an environment variable name without braces or a value.")
+    return value
+
+
+def _number(value: str | int, field: str, *, port: bool = False) -> str:
+    if isinstance(value, str) and _ENV_REF.fullmatch(value):
+        return value
+    return str(validate_port(value, field) if port else _integer(value, field))
 
 
 def _render_draft(draft: ConfigDraft) -> str:
@@ -252,7 +249,7 @@ def _render_draft(draft: ConfigDraft) -> str:
     # Server
     lines.append("server:")
     lines.append(f"  host: {_q(draft.server.host)}")
-    lines.append(f"  port: {draft.server.port}")
+    lines.append(f"  port: {_number(draft.server.port, 'server.port', port=True)}")
     if draft.server.allowed_hosts:
         lines.append("  allowed_hosts:")
         for h in draft.server.allowed_hosts:
@@ -265,8 +262,10 @@ def _render_draft(draft: ConfigDraft) -> str:
         lines.append("  trusted_proxies:")
         for p in draft.server.trusted_proxies:
             lines.append(f"    - {_q(p)}")
+    if draft.server.clients_file:
+        lines.append(f"  clients_file: {_q(draft.server.clients_file)}")
     if draft.server.session_key_env:
-        lines.append(f"  session_key: ${{{draft.server.session_key_env}}}")
+        lines.append(f"  session_key: {_env(draft.server.session_key_env)}")
     if draft.server.allow_dynamic_registration:
         lines.append("  allow_dynamic_registration: true")
     if draft.server.tokens_db:
@@ -274,9 +273,9 @@ def _render_draft(draft: ConfigDraft) -> str:
     if draft.server.audit_log:
         lines.append(f"  audit_log: {_q(draft.server.audit_log)}")
     if draft.server.named_token_ttl:
-        lines.append(f"  named_token_ttl: {draft.server.named_token_ttl}")
+        lines.append(f"  named_token_ttl: {_number(draft.server.named_token_ttl, 'server.named_token_ttl')}")
     if draft.server.refresh_token_ttl:
-        lines.append(f"  refresh_token_ttl: {draft.server.refresh_token_ttl}")
+        lines.append(f"  refresh_token_ttl: {_number(draft.server.refresh_token_ttl, 'server.refresh_token_ttl')}")
     lines.append("")
 
     # Proxmox
@@ -292,7 +291,7 @@ def _render_draft(draft: ConfigDraft) -> str:
             lines.append(f"      host: {_q(n.host)}")
             lines.append(f"      token_id: {_q(n.token_id)}")
             if n.token_secret_env:
-                secret = f"${{{n.token_secret_env}}}"
+                secret = _env(n.token_secret_env)
             elif n.token_secret_literal:
                 secret = _q(n.token_secret_literal)
             else:
@@ -305,20 +304,22 @@ def _render_draft(draft: ConfigDraft) -> str:
         draft.ssh.hosts
         or draft.ssh.inherit_proxmox_nodes
         or draft.ssh.vmid_to_ip
+        or draft.ssh.known_hosts
+        or draft.ssh.strict_host_key_checking
     ):
         lines.append("ssh:")
         if draft.ssh.vmid_to_ip:
             lines.append(f"  vmid_to_ip: {_q(draft.ssh.vmid_to_ip)}")
         d = draft.ssh.defaults
-        if draft.ssh.inherit_proxmox_nodes or d.password_env or d.key_file:
+        if draft.ssh.inherit_proxmox_nodes or d.password_env or d.password_literal or d.key_file:
             lines.append("  defaults:")
             lines.append(f"    user: {_q(d.user)}")
-            if d.port and d.port != 22:
-                lines.append(f"    port: {d.port}")
+            if d.port != 22:
+                lines.append(f"    port: {_number(d.port, 'ssh.defaults.port', port=True)}")
             if d.key_file:
                 lines.append(f"    key_file: {_q(d.key_file)}")
             elif d.password_env:
-                lines.append(f"    password: ${{{d.password_env}}}")
+                lines.append(f"    password: {_env(d.password_env)}")
             elif d.password_literal:
                 lines.append(f"    password: {_q(d.password_literal)}")
         if draft.ssh.inherit_proxmox_nodes:
@@ -335,12 +336,12 @@ def _render_draft(draft: ConfigDraft) -> str:
                 lines.append(f"    - name: {_q(h.name)}")
                 lines.append(f"      host: {_q(h.host)}")
                 lines.append(f"      user: {_q(h.user)}")
-                if h.port and h.port != 22:
-                    lines.append(f"      port: {h.port}")
+                if h.port != 22:
+                    lines.append(f"      port: {_number(h.port, 'ssh.hosts.port', port=True)}")
                 if h.key_file:
                     lines.append(f"      key_file: {_q(h.key_file)}")
                 elif h.password_env:
-                    lines.append(f"      password: ${{{h.password_env}}}")
+                    lines.append(f"      password: {_env(h.password_env)}")
                 elif h.password_literal:
                     lines.append(f"      password: {_q(h.password_literal)}")
                 if h.known_hosts:
@@ -357,11 +358,11 @@ def _render_draft(draft: ConfigDraft) -> str:
         lines.append("  devices:")
         for b in draft.bmc_devices:
             lines.append(f"    - id: {_q(b.id)}")
-            lines.append(f"      type: {b.type}")
+            lines.append(f"      type: {_q(b.type)}")
             lines.append(f"      host: {_q(b.host)}")
             lines.append(f"      user: {_q(b.user)}")
             if b.password_env:
-                secret = f"${{{b.password_env}}}"
+                secret = _env(b.password_env)
             elif b.password_literal:
                 secret = _q(b.password_literal)
             else:
@@ -369,6 +370,10 @@ def _render_draft(draft: ConfigDraft) -> str:
             lines.append(f"      password: {secret}")
             if b.jump_host:
                 lines.append(f"      jump_host: {_q(b.jump_host)}")
+            if b.system_id:
+                lines.append(f"      system_id: {_q(b.system_id)}")
+            if b.type != "ipmi":
+                lines.append(f"      verify_tls: {'true' if b.verify_tls else 'false'}")
         lines.append("")
 
     # Features (dashboard). Only emit when the user has departed from the
@@ -390,7 +395,7 @@ def _render_draft(draft: ConfigDraft) -> str:
         lines.append("  dashboard:")
         lines.append(f"    enabled: {'true' if dash.enabled else 'false'}")
         if dash.gemini_api_key_env:
-            lines.append(f"    gemini_api_key: ${{{dash.gemini_api_key_env}}}")
+            lines.append(f"    gemini_api_key: {_env(dash.gemini_api_key_env)}")
         if dash.public_url:
             lines.append(f"    public_url: {_q(dash.public_url)}")
         if dash.mcp_mode and dash.mcp_mode != "local":
@@ -410,29 +415,11 @@ def _render_draft(draft: ConfigDraft) -> str:
 # ---------------------------------------------------------------------------
 
 
-# Accept any shell-valid identifier, case-insensitive. Earlier versions
-# of the loader required uppercase and silently dropped secrets that
-# didn't match — a lossy round-trip we're not repeating.
-_ENV_REF = re.compile(r"^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$")
-
-
 def _split_secret(value: Any) -> tuple[str, str]:
-    """Classify a secret scalar.
-
-    Returns ``(env_name, literal)`` where exactly one side is populated:
-    - ``(NAME, "")`` when ``value`` is ``${NAME}``
-    - ``("", raw)`` when ``value`` is a non-empty string that isn't a ``${VAR}``
-    - ``("", "")`` when ``value`` is empty / missing / non-string
-    """
-    if not isinstance(value, str):
+    if not isinstance(value, str) or not value:
         return "", ""
-    s = value.strip()
-    if not s:
-        return "", ""
-    m = _ENV_REF.match(s)
-    if m:
-        return m.group(1), ""
-    return "", s
+    match = _ENV_REF.fullmatch(value)
+    return (match.group(1), "") if match else ("", value)
 
 
 _MISSING = object()
@@ -473,46 +460,96 @@ def _merge_edits(original: Any, before: Any, after: Any) -> Any:
     return copy.deepcopy(after) if after is not _MISSING else _MISSING
 
 
+def _patch_scalars(source: str, original: dict, merged: dict) -> str | None:
+    replacements: list[tuple[int, int, str]] = []
+
+    def walk(node: yaml.Node, old: Any, new: Any) -> bool:
+        if old == new:
+            return True
+        if isinstance(node, yaml.MappingNode) and isinstance(old, dict) and isinstance(new, dict):
+            if old.keys() != new.keys():
+                return False
+            children = {key.value: item for key, item in node.value}
+            return all(old[k] == new[k] or (k in children and walk(children[k], old[k], new[k])) for k in old)
+        if isinstance(node, yaml.SequenceNode) and isinstance(old, list) and isinstance(new, list):
+            return len(old) == len(new) and all(walk(child, a, b) for child, a, b in zip(node.value, old, new))
+        if not isinstance(node, yaml.ScalarNode) or not isinstance(new, (str, int, float, bool)):
+            return False
+        replacements.append((node.start_mark.index, node.end_mark.index, json.dumps(new, ensure_ascii=False)))
+        return True
+
+    if not walk(yaml.compose(source, Loader=yaml.SafeLoader), original, merged):
+        return None
+    candidate = source
+    for start, end, value in sorted(replacements, reverse=True):
+        candidate = candidate[:start] + value + candidate[end:]
+    try:
+        # aliases can make a single edit affect other fields
+        return candidate if parse_config_yaml(candidate) == merged else None
+    except ConfigError:
+        return None
+
+
 def render_yaml(draft: ConfigDraft) -> str:
-    import yaml
     rendered = _render_draft(draft)
     if draft._source_text is None or draft._baseline is None:
         return rendered
-    current = yaml.safe_load(rendered)
+    current = parse_config_yaml(rendered)
+    source = draft._source_text
     if current == draft._baseline:
-        return draft._source_text
-    merged = _merge_edits(yaml.safe_load(draft._source_text), draft._baseline, current)
+        return source
+    original = parse_config_yaml(source)
+    merged = _merge_edits(original, draft._baseline, current)
+    if patched := _patch_scalars(source, original, merged):
+        return patched
+    if any(isinstance(t, (yaml.tokens.AnchorToken, yaml.tokens.AliasToken)) for t in yaml.scan(source)):
+        raise ConfigError("This edit would rewrite YAML anchors. Edit the structure in a text editor.")
     return yaml.safe_dump(merged, sort_keys=False, allow_unicode=True)
 
 
+def preview_yaml(draft: ConfigDraft) -> str:
+    def hide(value: Any, key: str = "") -> Any:
+        if key in {"infrastructure", "allow", "clients"} or key.startswith("x-"):
+            return "(omitted)"
+        if key == "oidc" and isinstance(value, dict):
+            return {k: hide(v, k) for k, v in value.items() if k in OidcConfig.__dataclass_fields__}
+        if key in {"password", "token_secret", "client_secret", "session_key", "gemini_api_key"}:
+            return value if isinstance(value, str) and _ENV_REF.fullmatch(value) else "***"
+        if key == "redirect_uri" and isinstance(value, str):
+            return value.partition("?")[0]
+        if isinstance(value, dict):
+            return {k: hide(v, str(k)) for k, v in value.items()}
+        if isinstance(value, list):
+            return [hide(item) for item in value]
+        return value
+
+    raw = parse_config_yaml(render_yaml(draft))
+    return yaml.safe_dump(hide(raw), sort_keys=False, allow_unicode=True)
+
+
 def load_yaml_into_draft(path: Path) -> ConfigDraft:
-    """Parse ``beaconmcp.yaml`` into a ``ConfigDraft`` for the wizard.
-
-    Unknown or malformed sections are skipped rather than raised — this is
-    an editing convenience, not a validating loader. ``beaconmcp
-    validate-config`` remains the source of truth.
-
-    Secret fields (``token_secret``, ``password``) are read as raw strings;
-    if they match ``${VAR}`` the env var name is stored in the ``*_env``
-    draft field so saving renders the same placeholder back.
-    """
-    import yaml  # lazy: keep import cost off the module load path
-
+    """Keep placeholders and hidden fields intact until the operator changes them."""
     draft = ConfigDraft()
-    # Deliberately not swallowing yaml.YAMLError / OSError here: a
-    # parse failure used to silently return an empty draft, which —
-    # combined with the wizard overwriting on save — wiped users'
-    # configs. run_wizard() now catches and refuses to start.
     source = path.read_text(encoding="utf-8")
-    from .config import parse_config_yaml
     raw = parse_config_yaml(source)
 
+    def flag(value: Any, name: str) -> bool:
+        if isinstance(value, str) and (ref := _ENV_REF.fullmatch(value)):
+            if ref.group(1) not in os.environ:
+                raise ConfigError(f"{name}: set the referenced variable before editing this switch")
+            value = os.environ[ref.group(1)]
+        return _bool(value, name)
+
+    def strict(value: Any) -> str:
+        return "" if value is None else str(flag(value, "strict_host_key_checking")).lower()
+
+    draft.server.host = ServerConfig().host
     server = raw.get("server") or {}
     if isinstance(server, dict):
         if server.get("host"):
             draft.server.host = str(server["host"])
-        if isinstance(server.get("port"), int):
-            draft.server.port = int(server["port"])
+        if "port" in server:
+            draft.server.port = server["port"]
         hosts = server.get("allowed_hosts")
         if isinstance(hosts, list):
             draft.server.allowed_hosts = [str(h) for h in hosts if h]
@@ -524,9 +561,10 @@ def load_yaml_into_draft(path: Path) -> ConfigDraft:
             draft.server.trusted_proxies = [str(p) for p in proxies if p]
         sk_env, _ = _split_secret(server.get("session_key"))
         draft.server.session_key_env = sk_env
-        draft.server.allow_dynamic_registration = bool(
-            server.get("allow_dynamic_registration", False)
+        draft.server.allow_dynamic_registration = flag(
+            server.get("allow_dynamic_registration", False), "server.allow_dynamic_registration",
         )
+        draft.server.clients_file = str(server.get("clients_file") or "")
         draft.server.tokens_db = str(server.get("tokens_db") or "")
         draft.server.audit_log = str(server.get("audit_log") or "")
         # ``0`` is meaningful (never expires) -- only absence means default.
@@ -567,18 +605,13 @@ def load_yaml_into_draft(path: Path) -> ConfigDraft:
     if isinstance(ssh, dict):
         draft.ssh.enabled = True
         draft.ssh.vmid_to_ip = str(ssh.get("vmid_to_ip") or "")
-        draft.ssh.inherit_proxmox_nodes = bool(ssh.get("inherit_proxmox_nodes", False))
+        draft.ssh.inherit_proxmox_nodes = flag(ssh.get("inherit_proxmox_nodes", False), "ssh.inherit_proxmox_nodes")
         draft.ssh.known_hosts = str(ssh.get("known_hosts") or "")
-        strict = ssh.get("strict_host_key_checking")
-        draft.ssh.strict_host_key_checking = (
-            "" if strict is None
-            else ("true" if str(strict).strip().lower() in ("1", "true", "yes", "on") else "false")
-        )
+        draft.ssh.strict_host_key_checking = strict(ssh.get("strict_host_key_checking"))
         defaults = ssh.get("defaults") or {}
         if isinstance(defaults, dict):
             draft.ssh.defaults.user = str(defaults.get("user") or "root")
-            port = defaults.get("port")
-            draft.ssh.defaults.port = int(port) if isinstance(port, int) else 22
+            draft.ssh.defaults.port = defaults.get("port", 22)
             draft.ssh.defaults.key_file = str(defaults.get("key_file") or "")
             env_name, literal = _split_secret(defaults.get("password"))
             draft.ssh.defaults.password_env = env_name
@@ -586,21 +619,18 @@ def load_yaml_into_draft(path: Path) -> ConfigDraft:
         for host in ssh.get("hosts") or []:
             if not isinstance(host, dict):
                 continue
-            port = host.get("port")
             env_name, literal = _split_secret(host.get("password"))
             strict_raw = host.get("strict_host_key_checking")
             draft.ssh.hosts.append(SSHHostDraft(
                 name=str(host.get("name") or ""),
                 host=str(host.get("host") or ""),
                 user=str(host.get("user") or "root"),
-                port=int(port) if isinstance(port, int) else 22,
+                port=host.get("port", 22),
                 password_env=env_name,
                 password_literal=literal,
                 key_file=str(host.get("key_file") or ""),
                 known_hosts=str(host.get("known_hosts") or ""),
-                strict_host_key_checking=(
-                    "" if strict_raw is None else ("true" if strict_raw else "false")
-                ),
+                strict_host_key_checking=strict(strict_raw),
             ))
     else:
         # No ssh block means SSH is disabled in the saved config.
@@ -620,16 +650,17 @@ def load_yaml_into_draft(path: Path) -> ConfigDraft:
                 password_env=env_name,
                 password_literal=literal,
                 jump_host=str(dev.get("jump_host") or ""),
+                system_id=str(dev.get("system_id") or ""),
+                verify_tls=flag(dev.get("verify_tls", False), "bmc.devices.verify_tls"),
             ))
 
     features = raw.get("features") or {}
     if isinstance(features, dict):
-        from .config import _bool
         if isinstance(features.get("ssh"), dict) and "enabled" in features["ssh"]:
-            draft.ssh.enabled = _bool(features["ssh"]["enabled"], "features.ssh.enabled")
+            draft.ssh.enabled = flag(features["ssh"]["enabled"], "features.ssh.enabled")
         dash_raw = features.get("dashboard") or {}
         if isinstance(dash_raw, dict):
-            draft.dashboard.enabled = _bool(dash_raw.get("enabled", True), "features.dashboard.enabled")
+            draft.dashboard.enabled = flag(dash_raw.get("enabled", True), "features.dashboard.enabled")
             gk_env, _ = _split_secret(dash_raw.get("gemini_api_key"))
             draft.dashboard.gemini_api_key_env = gk_env
             if dash_raw.get("public_url"):
@@ -647,7 +678,7 @@ def load_yaml_into_draft(path: Path) -> ConfigDraft:
                     pass
 
     draft._source_text = source
-    draft._baseline = yaml.safe_load(_render_draft(draft))
+    draft._baseline = parse_config_yaml(_render_draft(draft))
     return draft
 
 
@@ -1515,9 +1546,13 @@ class _SavePanel(Static):
             f".env will be extended at: {self.env_path}",
             classes="hint",
         )
-        yield Static("Referenced env vars (need values in .env):", classes="section-heading")
-        refs = self.draft.referenced_env_vars()
-        yield Static("\n".join(f"  - {n}" for n in refs) if refs else "(none)")
+        yield Static("Environment variables", classes="section-heading")
+        try:
+            refs = self.draft.referenced_env_vars()
+        except ConfigError as exc:
+            yield Static(str(exc), markup=False)
+        else:
+            yield Static("\n".join(f"  - {n}" for n in refs) if refs else "(none)")
         with Horizontal(classes="form-actions"):
             yield Button("Save config", id="save", variant="primary")
             yield Button("Cancel", id="cancel")
@@ -1584,7 +1619,7 @@ class ConfigWizardApp(App[None]):
             with VerticalScroll(id="main"):
                 yield Static("Select a section on the left.", id="main-content")
             with Vertical(id="preview"):
-                yield Static("beaconmcp.yaml (live preview)", id="preview-title")
+                yield Static("YAML preview · sensitive fields hidden", id="preview-title")
                 yield TextArea("", id="preview-area", read_only=True, show_line_numbers=False)
         yield Footer()
 
@@ -1633,7 +1668,11 @@ class ConfigWizardApp(App[None]):
         container.mount(panel)
 
     def _refresh_preview(self) -> None:
-        self.query_one("#preview-area", TextArea).text = render_yaml(self.draft)
+        try:
+            preview = preview_yaml(self.draft)
+        except ConfigError as exc:
+            preview = f"Cannot preview this change. {exc}"
+        self.query_one("#preview-area", TextArea).text = preview
 
     def action_quick_save(self) -> None:
         # Triggered by Ctrl+S anywhere in the app. Doesn't exit — user can
