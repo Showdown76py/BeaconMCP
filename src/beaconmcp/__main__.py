@@ -110,22 +110,14 @@ def _apply_legacy_env_shim() -> None:
 _logger = logging.getLogger("beaconmcp")
 
 
-# Edge header set by Cloudflare on every request it proxies. Its presence on a
-# request that reached us *without* a usable Authorization header is the
-# fingerprint of a Cloudflare WAF / Access / Bot-management rule stripping or
-# blocking the header before it ever reached the app.
 _CF_EDGE_HEADER = "cf-ray"
 _CF_HINT = (
-    "Request arrived via Cloudflare (cf-ray present) without an Authorization "
-    "header -- a WAF/Access/Bot-Fight-Mode rule may be stripping or blocking it; "
-    "see docs/cloudflare.md"
+    "No valid bearer was accepted. An initial 401 is normal during OAuth discovery. "
+    "If this continues after sign-in, check the token and header forwarding. "
+    "For Cloudflare deployments, see docs/cloudflare.md."
 )
 
-# A public /mcp endpoint gets scanned continuously, and every one of those
-# unauthenticated hits carries a cf-ray. Logging each one hands any anonymous
-# caller a journal-flooding lever, so the warning is throttled: it exists to
-# tell an operator "your edge is eating the header", which one line per
-# interval conveys just as well as ten thousand.
+# untrusted edge headers can arrive on every discovery request
 _CF_LOG_INTERVAL_SECONDS = 300.0
 _cf_log_state = {"last": 0.0, "suppressed": 0}
 _cf_log_lock = threading.Lock()
@@ -137,7 +129,7 @@ _cf_log_lock = threading.Lock()
 _SHUTDOWN_GRACE_SECONDS = 10
 
 
-def _log_cloudflare_unauthorized(cf_ray: str) -> None:
+def _log_cloudflare_unauthorized() -> None:
     now = time.monotonic()
     with _cf_log_lock:
         elapsed = now - _cf_log_state["last"]
@@ -149,10 +141,7 @@ def _log_cloudflare_unauthorized(cf_ray: str) -> None:
         _cf_log_state["suppressed"] = 0
 
     _logger.warning(
-        "Unauthorized MCP request proxied by Cloudflare (cf-ray=%s) with no "
-        "valid Authorization header. A Cloudflare WAF/Access/Bot-Fight-Mode "
-        "rule is likely stripping or blocking it. See docs/cloudflare.md.%s",
-        cf_ray,
+        "MCP 401 with cf-ray. %s%s", _CF_HINT,
         f" ({suppressed} similar suppressed)" if suppressed else "",
     )
 
@@ -181,22 +170,10 @@ def _oauth_server_metadata(issuer: str, *, open_registration: bool = False) -> d
 
 
 def _build_unauthorized_body(headers, *, error: str) -> dict:
-    """Build the JSON body for a 401 on an MCP/OAuth-protected request.
-
-    For a plain direct request (curl, a misconfigured client) the body stays
-    minimal: ``{"error": "unauthorized"}``. When the request carries
-    Cloudflare's ``cf-ray`` edge header but no usable bearer, that strongly
-    signals an edge rule ate the ``Authorization`` header, so we enrich the
-    body with a ``hint`` pointing at the Cloudflare guide and emit a throttled
-    warning (the operator sees this in ``journalctl -u beaconmcp``). The 401
-    status and ``WWW-Authenticate`` header are set by the caller and never
-    change -- OAuth discovery depends on them.
-    """
     body: dict[str, str] = {"error": error}
-    cf_ray = headers.get(_CF_EDGE_HEADER)
-    if cf_ray:
+    if headers.get(_CF_EDGE_HEADER):
         body["hint"] = _CF_HINT
-        _log_cloudflare_unauthorized(cf_ray)
+        _log_cloudflare_unauthorized()
     return body
 
 

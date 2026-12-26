@@ -1,15 +1,4 @@
-"""Cloudflare 401 diagnostic tests.
-
-When an MCP request reaches BeaconMCP without a usable ``Authorization``
-header but *with* Cloudflare's ``cf-ray`` edge header, the 401 body gains an
-actionable ``hint`` (and the server logs a throttled warning) because a
-Cloudflare WAF / Access / Bot-Fight-Mode rule is the overwhelmingly likely
-cause. See ``docs/cloudflare.md``.
-
-The 401 status and ``WWW-Authenticate`` header are the caller's job and are
-covered where ``auth_middleware`` is exercised; these tests own the body and
-the logging contract.
-"""
+"""401 diagnostics for requests with or without a cf-ray header."""
 
 from __future__ import annotations
 
@@ -71,3 +60,16 @@ def test_repeated_unauthorized_hits_do_not_flood_the_log(caplog) -> None:
     cf_records = [r for r in caplog.records if "Cloudflare" in r.message]
     assert len(cf_records) == 1
     assert _cf_log_state["suppressed"] == 199
+
+
+@pytest.mark.parametrize("error", ["unauthorized", "invalid_token"])
+def test_edge_hint_explains_discovery_without_echoing_or_blame(error, caplog):
+    with caplog.at_level(logging.WARNING, logger="beaconmcp"):
+        response = _build_unauthorized_body(
+            {_CF_EDGE_HEADER: "untrusted-header", "authorization": "Bearer synthetic"},
+            error=error,
+        )
+    for message in (response["hint"], caplog.text):
+        assert "discovery" in message
+        assert "untrusted-header" not in message and "synthetic" not in message
+        assert "stripping" not in message
