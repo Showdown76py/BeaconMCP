@@ -42,13 +42,13 @@
     };
   }
 
-  function context(mode) {
+  function context(mode, maxHeight) {
     return {
       theme: document.documentElement.dataset.theme === "dark" ? "dark" : "light",
       styles: { variables: palette() },
       displayMode: mode,
       availableDisplayModes: ["inline", "fullscreen"],
-      containerDimensions: { maxHeight: mode === "inline" ? 640 : window.innerHeight },
+      containerDimensions: { maxHeight: mode === "inline" ? maxHeight : window.innerHeight },
       locale: navigator.language,
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
       platform: "web",
@@ -85,6 +85,8 @@
 
       function attach() {
         open.hidden = true;
+        const key = Symbol();
+        const timeline = parent.closest(".timeline");
         const dialog = element("dialog", "live-panel");
         const header = element("header");
         const title = element("h3", "", label);
@@ -97,7 +99,7 @@
         frame.src = "/app/api/mcp/panel?uri=" + encodeURIComponent(uri);
         let phase = "new";
         let mode = "inline";
-        let height = 300;
+        let height = null;
         let inFlight = 0;
         const pending = new Set();
         const expand = button("Expand", () => display(mode === "inline" ? "fullscreen" : "inline"));
@@ -106,7 +108,40 @@
         dialog.setAttribute("aria-label", label);
         dialog.dataset.mode = mode;
         dialog.append(header, note, frame);
-        const theme = new MutationObserver(() => notify("ui/notifications/host-context-changed", context(mode)));
+        function inlineLimit() {
+          if (!timeline) return 640;
+          const room = timeline.clientHeight - header.offsetHeight - note.offsetHeight;
+          return Math.min(640, Math.max(140, room - 26));
+        }
+        function fit() {
+          frame.style.height = mode === "fullscreen" ? "" : Math.min(height ?? 300, inlineLimit()) + "px";
+          place();
+        }
+        let placed = false;
+        function place() {
+          if (placed || !timeline || mode !== "inline" || note.textContent || !height || frame.offsetHeight !== inlineLimit()) return;
+          placed = true;
+          firstLayout.disconnect();
+          const view = timeline.getBoundingClientRect();
+          const panel = dialog.getBoundingClientRect();
+          if (panel.top < view.bottom && panel.bottom > view.top) {
+            timeline.scrollTop += panel.top - view.top - (view.height > panel.height ? 12 : 0);
+          }
+        }
+        // the frame can take another layout pass to reach its requested height
+        const firstLayout = new ResizeObserver(place);
+        firstLayout.observe(frame);
+        function sendContext() {
+          notify("ui/notifications/host-context-changed", context(mode, inlineLimit()));
+        }
+        const layout = new ResizeObserver(() => {
+          fit();
+          sendContext();
+        });
+        if (timeline) layout.observe(timeline);
+        layout.observe(header);
+        layout.observe(note);
+        const theme = new MutationObserver(sendContext);
         theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
         const timer = setTimeout(() => {
           if (phase !== "ready") {
@@ -133,8 +168,8 @@
           if (mode === "fullscreen") dialog.showModal();
           else dialog.show();
           expand.focus({ preventScroll: true });
-          frame.style.height = mode === "fullscreen" ? "" : height + "px";
-          notify("ui/notifications/host-context-changed", context(mode));
+          fit();
+          sendContext();
         }
         function destroy(restore) {
           if (phase === "ready") post({ id: "teardown", method: "ui/resource-teardown", params: {} });
@@ -142,8 +177,10 @@
           clearTimeout(timer);
           window.removeEventListener("message", receive);
           theme.disconnect();
+          layout.disconnect();
+          firstLayout.disconnect();
           active.delete(destroy);
-          changeContext(tool.id, null);
+          changeContext(key, null);
           dialog.close();
           dialog.remove();
           result = null;
@@ -184,7 +221,7 @@
                 updateModelContext: { text: {}, structuredContent: {} },
                 message: { text: {} },
               },
-              hostContext: context(mode),
+              hostContext: context(mode, inlineLimit()),
             });
           }
           if (method === "ping") return success({});
@@ -198,7 +235,6 @@
               success(await relay(params.name, args));
             } catch (error) {
               if (refused.has(error.code)) {
-                note.textContent = error.message;
                 fail(error.message, -32003, error.code);
               } else {
                 fail("No result received. Check the target before retrying.", -32603);
@@ -212,14 +248,17 @@
           }
           if (method === "ui/message") {
             const text = textContent(params);
-            if (!text || text.length > 32768 || !draft(text)) return fail("Finish or clear the current draft first.");
+            const editor = text && text.length <= 32768 && draft(text);
+            if (!editor) return fail("Finish or clear the current draft first.");
             display("inline");
+            editor.focus();
             return success({});
           }
           if (method === "ui/update-model-context") {
             const value = { tool: tool.name, text: textContent(params), structured: params.structuredContent ?? null };
             if (JSON.stringify(value).length > 16000) return fail("The panel context is too long.");
-            changeContext(tool.id, value.text || value.structured ? value : null);
+            if (value.structured && value.text === JSON.stringify(value.structured)) value.text = "";
+            changeContext(key, value.text || value.structured ? value : null);
             return success({});
           }
           fail("Unsupported method.", -32601);
@@ -238,7 +277,7 @@
             deliver();
           } else if (method === "ui/notifications/size-changed" && phase === "ready" && Number.isFinite(params?.height)) {
             height = Math.min(640, Math.max(140, Math.ceil(params.height)));
-            if (mode === "inline") frame.style.height = height + "px";
+            if (mode === "inline") fit();
           }
         }
         dialog.addEventListener("cancel", (event) => {

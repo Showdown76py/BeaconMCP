@@ -46,8 +46,16 @@
     }
 
     display(false);
-    narrow.addEventListener("change", () => display(false));
+    narrow.addEventListener("change", () => {
+      const wasInside = menu.contains(document.activeElement);
+      display(false);
+      if (narrow.matches && wasInside) toggle.focus();
+    });
     toggle.addEventListener("click", () => display(menu.hidden));
+    document.addEventListener("keyup", (event) => {
+      if (event.key === "Tab" && narrow.matches && !menu.hidden &&
+          event.target !== toggle && !menu.contains(event.target)) display(false);
+    });
     document.addEventListener("keydown", (event) => {
       if (event.key === "Escape" && narrow.matches && !menu.hidden) {
         display(false);

@@ -26,7 +26,7 @@
 .wide-name { white-space: pre }
 .chat-room {
   display: grid;
-  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-rows: minmax(7rem, 1fr) auto;
   min-height: 0;
   min-width: 0;
 }
@@ -87,8 +87,10 @@
 .prose blockquote { margin-inline: 0; padding: .75rem 1rem; color: var(--fg-mid); background: var(--bg-soft) }
 .prose :not(pre) > code { font-size: .875em; background: var(--bg-softer); padding: .125em .25em; border-radius: .25em }
 .answer-table { overflow: auto; border: 1px solid var(--border); border-radius: var(--radius) }
-.answer-table .console-table { min-width: 0 }
-.answer-table .console-table td { white-space: normal }
+.answer-table table { width: 100%; border-collapse: collapse; font-size: .90625rem }
+.answer-table :is(th, td) { padding: .625rem .875rem; vertical-align: top }
+.answer-table th { background: var(--bg-soft); font-weight: 580; white-space: nowrap }
+.answer-table td { min-width: 6rem; border-top: 1px solid var(--border) }
 .interrupted, .chat-dialog [role="alert"], #chat-error { color: var(--danger) }
 .interrupted, .panel-note { font-size: .875rem; margin-top: .625rem }
 .message pre, .chat-dialog pre {
@@ -114,12 +116,12 @@
 .tool-event summary, .thoughts summary { padding-block: .75rem; min-height: 2.75rem; font-weight: 550 }
 .task-link { display: inline-flex; align-items: center; min-height: 2.75rem; font-size: .875rem }
 .tool-event code { font-weight: 580 }
-.tool-state { margin-left: .875rem; font-weight: 500; color: var(--fg-muted) }
+.tool-state { display: inline-block; max-width: calc(100% - .875rem); margin-left: .875rem; font-weight: 500; color: var(--fg-muted) }
 .tool-event:is([data-state="ok"],[data-state="success"]) .tool-state { color: var(--success) }
 .tool-event:is([data-state="error"],[data-state="failed"],[data-state="timeout"]) .tool-state { color: var(--danger) }
 .tool-event:is([data-state="unknown"],[data-state="review"],[data-state="partial"]) .tool-state { color: var(--warn) }
 .thoughts p { margin-bottom: .875rem }
-.composer { padding-block: .5rem max(1.125rem, env(safe-area-inset-bottom)) }
+.composer { container-type: inline-size; padding-block: .5rem max(1.125rem, env(safe-area-inset-bottom)) }
 #composer {
   padding: .875rem;
   border: 1px solid var(--border-strong);
@@ -175,7 +177,7 @@
   font-size: .90625rem;
 }
 .chat-dialog .close { border: 0; padding-inline: .5rem; min-width: 2.5rem }
-.chat-dialog .section-head { margin: -.25rem -.5rem .875rem 0 }
+.chat-dialog .section-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; margin: -.25rem -.5rem .875rem 0 }
 .chat-dialog p:not(:empty) { font-size: .875rem; margin-top: .75rem }
 .chat-dialog label:not(.check) { display: block; font-weight: 550; margin-block: 1rem .375rem }
 .chat-dialog :is(input:not([type="checkbox"]),select) { width: 100%; padding-inline: .625rem }
@@ -234,7 +236,7 @@
   .starter { padding-block: .75rem }
   .chat-dialog .chat-actions .btn { flex: 1 }
   .review-foot .chat-actions { width: 100% }
-  .review-foot .btn { white-space: nowrap }
+  .review-foot .btn { white-space: normal }
   .review-foot #approve { flex-basis: auto }
   .live-panel .btn { font-size: .8125rem; padding-inline: .5rem }
 }
@@ -245,9 +247,12 @@
   #composer-send .symbol { display: none }
   .chat-meta, .chat-page .chat-meta .text-action { font-size: .75rem }
 }
+@container (max-width: 15rem) {
+  .composer-controls { flex-wrap: wrap }
+  .composer-controls :is(.model-picker, .btn) { width: 100% }
+}
 @media (max-height: 36rem) {
   .chat-root > .console-header { padding-block: .375rem }
-  .chat-room { grid-template-rows: minmax(7rem, 1fr) auto }
   .timeline { padding-block: .75rem }
   .composer { padding-block: .25rem max(.25rem, env(safe-area-inset-bottom)) }
   #composer { padding: .5rem }

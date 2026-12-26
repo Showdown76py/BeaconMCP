@@ -316,6 +316,8 @@ dialog::backdrop { background: var(--bg-overlay) }
     height: auto;
   }
   .nav-top { margin: 0; padding: 0 }
+  .nav-top .console-brand { min-width: 0 }
+  .nav-top .menu-toggle { flex: none; white-space: nowrap }
   .nav-top img { width: 8.625rem }
   #navigation { padding-top: 1rem }
   .nav-foot select { font-size: 1rem }

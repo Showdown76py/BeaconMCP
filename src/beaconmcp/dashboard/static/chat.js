@@ -9,6 +9,7 @@
   const timeline = $("timeline");
   const csrf = document.querySelector('meta[name="csrf-token"]').content;
   const context = new Map();
+  const drafts = new Map();
   const labels = new Map([
     ["gemini-3.6-flash", "Gemini 3.6 Flash"],
     ["gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"],
@@ -93,12 +94,13 @@
     input.value = text;
     resize();
     input.focus();
-    return true;
+    return input;
   }
 
   function changeContext(id, value) {
+    context.delete(id);
     if (value) context.set(id, value);
-    else context.delete(id);
+    if (context.size > 8) context.delete(context.keys().next().value);
     $("context").hidden = !context.size;
   }
   function clearContext() {
@@ -182,7 +184,15 @@
     return details.lastElementChild;
   }
 
-  function showSaved(data) {
+  function showSaved(data, discarded = false) {
+    const current = active?.id ?? null;
+    const next = data?.conversation?.id ?? null;
+    if (current !== next) {
+      drafts.delete(current);
+      if (!discarded && input.value.trim()) drafts.set(current, input.value);
+      input.value = drafts.get(next) || "";
+      drafts.delete(next);
+    } else if (!data) input.value = "";
     panels.closeAll();
     clearContext();
     thread.replaceChildren();
@@ -209,8 +219,8 @@
       }
     }
     alertUser("");
-    status("");
-    controls();
+    status(input.value ? "Restored your unsent draft." : "");
+    resize();
     moveToEnd();
     input.focus({ preventScroll: true });
   }
@@ -223,11 +233,7 @@
       if (!draft(item.dataset.prompt)) input.focus();
     };
   }
-  $("new-chat").onclick = () => {
-    input.value = "";
-    showSaved(null);
-    resize();
-  };
+  $("new-chat").onclick = () => showSaved(null);
   const conversationPath = (id) => "/app/api/conversations/" + encodeURIComponent(id);
 
   function renderHistory() {
@@ -309,7 +315,8 @@
         $("delete-review").close();
         $("edit-chat").close();
       }
-      if (active?.id === row.id) showSaved(null);
+      drafts.delete(row.id);
+      if (active?.id === row.id) showSaved(null, true);
       await loadHistory();
     } catch (error) {
       $("delete-error").textContent = messages.get(error.code) || "Could not confirm deletion. Refresh history.";
@@ -386,7 +393,10 @@
   }
 
   function showReview(data, tool) {
-    if (review || !data.approval_id || !Number.isFinite(data.expires_in) || data.expires_in <= 0) {
+    const fields = [data.id, data.approval_id, data.name, data.question];
+    if (review || fields.some(value => typeof value !== "string" || !value.trim()) ||
+        !data.args || typeof data.args !== "object" || Array.isArray(data.args) ||
+        !Number.isFinite(data.expires_in) || data.expires_in <= 0) {
       tool.change("unavailable");
       status("No valid review request. The operation has not been approved.");
       return;
@@ -417,7 +427,15 @@
     current.timer = setInterval(tick, 500);
     tick();
     status("Review the pending action.");
-    $("action-review").showModal();
+    const dialog = $("action-review");
+    dialog.showModal();
+    if (dialog.scrollHeight > dialog.clientHeight) {
+      // start at the question when the decision sits below the fold
+      const title = $("review-title");
+      title.tabIndex = -1;
+      title.focus({ preventScroll: true });
+      dialog.scrollTop = 0;
+    }
   }
 
   async function decide(approve) {
@@ -499,9 +517,11 @@
           usage(data);
         } else if (event === "error" || event === "aborted" || event === "session_expired") {
           failed = true;
+          finishReview();
           alertUser(data.message || (event === "session_expired" ? "Your session expired." : "Reply interrupted."), data.code || event);
         } else if (event === "done") {
           complete = true;
+          finishReview();
           if (data.status !== "complete" && !failed) {
             failed = true;
             alertUser("Reply interrupted. Check Operations before trying again.");
@@ -540,7 +560,7 @@
       if (controller.signal.aborted) return;
       const turn = {
         conversation_id: active.id, content: text, model, effort, allow_search: search,
-        app_context: [...context.values()].slice(-8),
+        app_context: [...context.values()],
       };
       search = false;
       clearContext();
@@ -575,7 +595,10 @@
     $("composer").requestSubmit();
   });
   $("stop-turn").onclick = () => running?.abort();
-  window.addEventListener("pagehide", () => running?.abort());
+  window.addEventListener("pagehide", () => {
+    drafts.clear();
+    running?.abort();
+  });
   $("chat-room").hidden = false;
   resize();
   loadUsage();

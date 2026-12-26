@@ -43,11 +43,15 @@
 
   async function* frames(body) {
     const decoder = new TextDecoder("utf-8", { fatal: true });
+    const limit = 4 * 1024 * 1024;
     let pending = "";
+    let failed = false;
+    let complete = false;
     for await (const chunk of body) {
       pending += decoder.decode(chunk, { stream: true });
       let delimiter;
       while ((delimiter = /\r?\n\r?\n/.exec(pending))) {
+        if (delimiter.index > limit) throw new Error("The stream event is too large.");
         const lines = pending.slice(0, delimiter.index).split(/\r?\n/);
         pending = pending.slice(delimiter.index + delimiter[0].length);
         const data = lines.filter((line) => line.startsWith("data:")).map((line) => line.slice(5).trimStart());
@@ -58,9 +62,15 @@
         if (!event || !value || typeof value !== "object" || Array.isArray(value)) {
           throw new Error("Invalid stream event.");
         }
+        // the server can append a title after done or usage after a budget error
+        if (complete ? event !== "title_updated" : failed && !["error", "usage_update", "done"].includes(event)) {
+          throw new Error("Unexpected event after stream end.");
+        }
+        if (["error", "aborted", "session_expired"].includes(event)) failed = true;
+        if (event === "done") complete = true;
         yield { event, data: value };
       }
-      if (pending.length > 4 * 1024 * 1024) throw new Error("The stream event is too large.");
+      if (pending.length > limit) throw new Error("The stream event is too large.");
     }
     if ((pending + decoder.decode()).trim()) throw new Error("Incomplete stream event.");
   }
@@ -100,7 +110,7 @@
     wrap.setAttribute("role", "region");
     wrap.setAttribute("aria-label", "Response table");
     wrap.tabIndex = 0;
-    const table = element("table", "console-table");
+    const table = element("table");
     for (const [index, row] of [header, ...rows].entries()) {
       if (index < 2) table.append(element(index === 0 ? "thead" : "tbody"));
       const tr = element("tr");
