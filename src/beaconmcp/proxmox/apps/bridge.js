@@ -88,7 +88,7 @@ const MCPApp = (() => {
     if (changes.styles) {
       const colors = changes.styles.variables;
       for (const name of ["background-primary", "background-secondary", "text-primary", "text-secondary",
-                         "border-primary", "text-success", "text-danger", "text-warning", "ring-primary"]) {
+                         "border-primary", "border-secondary", "text-success", "text-danger", "text-warning", "ring-primary"]) {
         const key = "--color-" + name;
         const value = colors?.[key];
         if (typeof value === "string" && CSS.supports("color", value) && !value.includes("var(")) {

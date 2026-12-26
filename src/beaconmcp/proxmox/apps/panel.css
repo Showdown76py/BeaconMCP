@@ -5,7 +5,7 @@
   --ink: #101726;
   --secondary: #566377;
   --rule: #dfe4ed;
-  --control: #8e9bb0;
+  --control: #7d889f;
   --blue: #304fe4;
   --on-blue: #fff;
   --warning: #824300;
@@ -17,7 +17,7 @@
   --soft: var(--color-background-secondary, var(--quiet));
   --text: var(--color-text-primary, var(--ink));
   --muted: var(--color-text-secondary, var(--secondary));
-  --line: var(--color-border-primary, var(--rule));
+  --line: var(--color-border-secondary, var(--color-border-primary, var(--rule)));
   --ring: var(--color-ring-primary, var(--blue));
   --warn: var(--color-text-warning, var(--warning));
   --danger: var(--color-text-danger, var(--negative));
@@ -30,7 +30,7 @@
   --ink: #f3f6fe;
   --secondary: #a7b3c9;
   --rule: #303b50;
-  --control: #657693;
+  --control: #71819e;
   --blue: #91a8ff;
   --on-blue: #101726;
   --warning: #ffc97e;

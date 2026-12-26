@@ -35,7 +35,7 @@
 
 body.auth-journey {
   --auth-mono: var(--mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace);
-  --auth-input: #818ca3;
+  --auth-input: #7d889f;
   --auth-inset: 32px;
   min-height: 100vh;
   min-height: 100svh;
