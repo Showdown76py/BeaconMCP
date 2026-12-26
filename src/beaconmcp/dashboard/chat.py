@@ -23,7 +23,9 @@ from contextlib import AsyncExitStack, aclosing
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Awaitable, Callable, Iterable, Protocol, runtime_checkable
 
-from .. import audit
+from mcp.server.mcpserver.exceptions import ToolError
+
+from .. import audit, confirm
 from ..outcomes import tool_outcome
 from .conversations import Message, ToolCall, task_reference
 
@@ -285,8 +287,6 @@ def _server_rule_requires_confirmation(name: str, args: Any) -> bool:
     pydantic ignores undeclared ones, so a stray ``dry_run`` must not hide a
     call the server will really run.
     """
-    from .. import confirm
-
     kw = dict(args) if isinstance(args, dict) else {}
     if name not in _DRY_RUN_AWARE:
         kw.pop("dry_run", None)
@@ -761,6 +761,13 @@ class GeminiChatEngine:
                     return
                 had_text = had_text or reply.visible
                 name = call.name
+                try:
+                    args = confirm.bind_bmc_target(name, args)
+                except ToolError:
+                    yield ErrorEvent(
+                        "invalid_target", "Choose one configured controller by device ID. No power action was submitted.",
+                    )
+                    return
                 tool_id = uuid.uuid4().hex
                 yield ToolCallStart(id=tool_id, name=name, args=args)
                 started = time.monotonic()

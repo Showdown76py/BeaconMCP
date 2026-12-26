@@ -311,3 +311,31 @@ async def test_pending_task_carries_only_its_matching_reference(provider, node, 
     result = next(e for e in events if isinstance(e, ToolCallEnd))
     assert result.status == "pending"
     assert result.task == ({"node": node, "upid": upid} if expected else None)
+
+
+@pytest.mark.parametrize("targets", [("only-one",), ("left", "right"), ()])
+async def test_power_confirmation_has_an_unambiguous_target(provider, monkeypatch, targets):
+    from beaconmcp import confirm
+
+    monkeypatch.setattr(confirm, "_bmc_targets", targets)
+    monkeypatch.setattr(confirm, "_active_tools", frozenset({"bmc_power_off"}))
+
+    async def tools():
+        return mcp.ListToolsResult(tools=[mcp.Tool(name="bmc_power_off", input_schema={
+            "type": "object", "properties": {"device_id": {"type": ["string", "null"]}},
+        })])
+
+    async def approve(request):
+        return True
+
+    provider.list_tools = tools
+    provider.rounds = [[_reply(_call("bmc_power_off"))], [_reply(types.Part(text="Next."))]]
+    events = await provider.run(confirm_tool=approve)
+    cards = [event for event in events if isinstance(event, ToolConfirmRequired)]
+    if len(targets) == 1:
+        assert len(cards) == 1
+        assert cards[0].args == {"device_id": "only-one"}
+        assert provider.calls == [("bmc_power_off", cards[0].args)]
+    else:
+        assert not cards and not provider.calls
+        assert any(isinstance(event, ErrorEvent) and event.code == "invalid_target" for event in events)
