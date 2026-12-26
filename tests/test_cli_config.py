@@ -214,3 +214,63 @@ def test_registry_identity_text_cannot_control_operator_terminal(tmp_path):
     result = run_cli(tmp_path, "auth", "list", "--clients-file", str(path))
     assert result.returncode == 0 and "edge" in result.stdout
     assert "\x1b" not in result.stdout and "\nextra" not in result.stdout
+
+
+@pytest.mark.parametrize("command", ["validate-config", "check-startup"])
+def test_preflight_names_all_unknown_fields_without_rewriting_source(tmp_path, command):
+    source = FIXTURE.replace("  port:", "  access: {default_role: observer, clints: {}}\n  port:")
+    source = source.replace("password: fixture", 'password: "${MISSING_SECRET}", strict_keys: true')
+    source += "servers: {session_key: fixture-secret}\nfeature: {}\n"
+    path = tmp_path / "settings.yaml"
+    path.write_text(source)
+    result = run_cli(tmp_path, command, "--config", str(path))
+    assert result.returncode == 1
+    for location in ("server.access.clints", "ssh.hosts[0].strict_keys", "servers", "feature", "x-"):
+        assert location in result.stderr
+    assert "fixture-secret" not in result.stderr and path.read_text() == source
+    assert list(tmp_path.iterdir()) == [path]
+
+
+def test_explicit_extension_blocks_preserve_anchors_and_do_not_load_unused_secrets(tmp_path):
+    source = """\
+version: 1
+x-retired: {secret: "${UNUSED}"}
+x-host: &edge
+  host: 192.0.2.10
+  user: operator
+  password: "${KEY}"
+ssh:
+  hosts:
+    - <<: *edge
+      name: branch
+features:
+  dashboard: {enabled: false}
+"""
+    path = tmp_path / "settings.yaml"
+    path.write_text(source)
+    result = run_cli(tmp_path, "validate-config", "--config", str(path), KEY="fixture-secret")
+    assert result.returncode == 0, result.stderr
+    assert yaml.safe_load(result.stdout)["ssh"]["hosts"][0]["user"] == "operator"
+    assert "fixture-secret" not in result.stdout + result.stderr and path.read_text() == source
+    result = run_cli(tmp_path, "validate-config", "--config", str(path))
+    assert result.returncode == 1 and "KEY" in result.stderr and "UNUSED" not in result.stderr
+
+
+def test_misspelled_top_level_policy_is_never_ignored(tmp_path):
+    path = tmp_path / "beaconmcp.yaml"
+    path.write_text(FIXTURE + "servers: {access: {default_role: observer}}\n")
+    result = run_cli(tmp_path, "validate-config")
+    assert result.returncode != 0 and "servers" in result.stderr
+    assert "admin" not in result.stdout
+
+
+@pytest.mark.parametrize("extra", [
+    'infrastructure: {"fixture-secret": "${UNSET}"}\n',
+    'infrastructure: {tags: [{"fixture-secret": "${UNSET}"}]}\n',
+    'fixture-secret: {token: private}\n',
+])
+def test_unknown_or_freeform_keys_do_not_expose_values_in_errors(tmp_path, extra):
+    (tmp_path / "beaconmcp.yaml").write_text(FIXTURE + extra)
+    result = run_cli(tmp_path, "validate-config")
+    assert result.returncode == 1
+    assert "fixture-secret" not in result.stdout + result.stderr and "Traceback" not in result.stderr

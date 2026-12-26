@@ -461,7 +461,6 @@ class Config:
                 server = {}
             if not isinstance(server, dict):
                 raise ConfigError("Expected configuration and server mappings")
-            _check_keys(server, "server", ServerConfig.__dataclass_fields__)
             value = server.get("clients_file", str(ServerConfig().clients_file))
             value = _resolve_env_refs(value, path=path, _crumbs=("server", "clients_file"))
             return _path(value, "server.clients_file")
@@ -606,8 +605,8 @@ class Config:
 
     @classmethod
     def _build(cls, raw: dict, *, source_path: Path | None = None) -> Config:
-        proxmox_raw = _mapping(raw.get("proxmox"), "proxmox", {"nodes", "verify_ssl"})
-        nodes_raw = _entries(proxmox_raw.get("nodes"), "proxmox.nodes", PVENode)
+        proxmox_raw = _mapping(raw.get("proxmox"), "proxmox")
+        nodes_raw = _entries(proxmox_raw.get("nodes"), "proxmox.nodes")
 
         pve_nodes = [
             PVENode(
@@ -622,8 +621,8 @@ class Config:
         if len({node.name for node in pve_nodes}) != len(pve_nodes):
             raise ConfigError("duplicate Proxmox node name")
 
-        bmc = _mapping(raw.get("bmc"), "bmc", {"devices"})
-        bmc_raw = _entries(bmc.get("devices"), "bmc.devices", BMCDevice)
+        bmc = _mapping(raw.get("bmc"), "bmc")
+        bmc_raw = _entries(bmc.get("devices"), "bmc.devices")
         bmc_devices: list[BMCDevice] = []
         seen_ids: set[str] = set()
         for d in bmc_raw:
@@ -669,9 +668,8 @@ class Config:
                     "beaconmcp.yaml.example."
                 )
 
-            _check_keys(ssh_raw, "ssh", SSHConfig.__dataclass_fields__)
             defaults: SSHDefaults | None = None
-            defaults_raw = _mapping(ssh_raw.get("defaults"), "ssh.defaults", SSHDefaults.__dataclass_fields__)
+            defaults_raw = _mapping(ssh_raw.get("defaults"), "ssh.defaults")
             if defaults_raw:
                 d_password = _optional_text(defaults_raw.get("password"), "ssh.defaults.password")
                 d_key_file = _optional_text(defaults_raw.get("key_file"), "ssh.defaults.key_file")
@@ -697,7 +695,7 @@ class Config:
                     "credentials to authenticate."
                 )
 
-            hosts_raw = _entries(ssh_raw.get("hosts"), "ssh.hosts", SSHHost)
+            hosts_raw = _entries(ssh_raw.get("hosts"), "ssh.hosts")
             # An 'ssh:' section with neither 'hosts' nor 'inherit_proxmox_nodes'
             # would load into an empty SSH config -- equivalent to no SSH at
             # all. Be explicit so the user notices the mis-config early.
@@ -785,7 +783,7 @@ class Config:
                 ),
             )
 
-        srv_raw = _mapping(raw.get("server"), "server", ServerConfig.__dataclass_fields__)
+        srv_raw = _mapping(raw.get("server"), "server")
         confirm_tools = _confirmation_tools(srv_raw.get("confirm_tools"))
         tokens_db = _optional_text(srv_raw.get("tokens_db"), "server.tokens_db")
         server = ServerConfig(
@@ -840,11 +838,9 @@ class Config:
                 "24 h; 0 (never expires) is not supported."
             )
 
-        feat_raw = _mapping(raw.get("features"), "features", {"dashboard", "ssh", "updates"})
-        dash_raw = _mapping(feat_raw.get("dashboard"), "features.dashboard", {
-            "enabled", "gemini_api_key", "limits", "public_url", "mcp_mode",
-        })
-        limits_raw = _mapping(dash_raw.get("limits"), "features.dashboard.limits", {"per_5h_usd", "per_week_usd"})
+        feat_raw = _mapping(raw.get("features"), "features")
+        dash_raw = _mapping(feat_raw.get("dashboard"), "features.dashboard")
+        limits_raw = _mapping(dash_raw.get("limits"), "features.dashboard.limits")
         mode = _text(dash_raw.get("mcp_mode", "local"), "features.dashboard.mcp_mode").lower()
         if mode not in ("local", "remote"):
             raise ConfigError("features.dashboard.mcp_mode must be local or remote")
@@ -856,8 +852,8 @@ class Config:
             public_url=_public_url(dash_raw.get("public_url"), "features.dashboard.public_url"),
             mcp_mode=mode,
         )
-        updates_raw = _mapping(feat_raw.get("updates"), "features.updates", UpdatesConfig.__dataclass_fields__)
-        ssh_feature = _mapping(feat_raw.get("ssh"), "features.ssh", {"enabled"})
+        updates_raw = _mapping(feat_raw.get("updates"), "features.updates")
+        ssh_feature = _mapping(feat_raw.get("ssh"), "features.ssh")
         update_channel = _text(updates_raw.get("channel", "branch"), "features.updates.channel").lower()
         if update_channel not in UPDATE_CHANNELS:
             raise ConfigError(
@@ -1156,6 +1152,8 @@ def parse_config_yaml(text: str, *, check_version: bool = True) -> dict:
     version = raw.get("version", 1)
     if check_version and not (type(version) is int and version == 1 or version == "1"):
         raise ConfigError("unsupported configuration version, expected version 1")
+    if check_version:
+        _check_config_keys(raw)
     return raw
 
 
@@ -1215,6 +1213,7 @@ def _resolve_env_refs(
         return {
             k: _resolve_env_refs(v, path=path, _crumbs=_crumbs + (str(k),))
             for k, v in value.items()
+            if _crumbs or not (isinstance(k, str) and k.startswith("x-"))
         }
     if isinstance(value, list):
         return [
@@ -1222,10 +1221,14 @@ def _resolve_env_refs(
             for i, v in enumerate(value)
         ]
     if isinstance(value, str):
-        m = _ENV_REF.match(value)
+        m = _ENV_REF.fullmatch(value)
         if m:
             env_name = m.group(1)
             location = ".".join(_crumbs) or "<root>"
+            if _crumbs[:1] == ("infrastructure",):
+                location = "infrastructure"
+            elif _crumbs[:3] == ("server", "access", "clients"):
+                location = "server.access.clients"
             if env_name not in os.environ:
                 raise ConfigError(
                     f"{path}: environment variable ${{{env_name}}} referenced "
@@ -1245,22 +1248,76 @@ def _resolve_env_refs(
     return value
 
 
-def _check_keys(data: dict, key: str, allowed: Collection[str]) -> None:
-    if any(field not in allowed for field in data):
-        raise ConfigError(f"{key}: unknown field, expected one of {', '.join(sorted(allowed))}")
+_CONFIG_FIELDS: dict[str, Collection[str]] = {
+    "": {"version", "server", "proxmox", "bmc", "ssh", "features", "infrastructure"},
+    "server": ServerConfig.__dataclass_fields__,
+    "server.access": {"default_role", "clients"},
+    "server.oidc": OidcConfig.__dataclass_fields__,
+    "server.oidc.allow": OIDC_RULE_KEYS,
+    "proxmox": {"nodes", "verify_ssl"},
+    "proxmox.nodes": PVENode.__dataclass_fields__,
+    "ssh": SSHConfig.__dataclass_fields__,
+    "ssh.hosts": SSHHost.__dataclass_fields__,
+    "ssh.defaults": SSHDefaults.__dataclass_fields__,
+    "bmc": {"devices"},
+    "bmc.devices": BMCDevice.__dataclass_fields__,
+    "features": {"dashboard", "ssh", "updates"},
+    "features.ssh": {"enabled"},
+    "features.dashboard": {"enabled", "gemini_api_key", "limits", "public_url", "mcp_mode"},
+    "features.dashboard.limits": {"per_5h_usd", "per_week_usd"},
+    "features.updates": UpdatesConfig.__dataclass_fields__,
+}
 
 
-def _mapping(value: Any, key: str, allowed: Collection[str] | None = None) -> dict:
+def _check_config_keys(raw: dict) -> None:
+    # report all misspellings before resolving any credentials
+    unknown = []
+
+    def visit(value: Any, section: str, location: str) -> None:
+        fields = _CONFIG_FIELDS.get(section)
+        if not fields:
+            return
+        if isinstance(value, list):
+            for i, row in enumerate(value):
+                if isinstance(row, dict):
+                    visit(row, section, f"{location}[{i}]")
+            return
+        if not isinstance(value, dict):
+            return
+        if section == "server.oidc":
+            enabled = value.get("enabled")
+            if isinstance(enabled, str) and (ref := _ENV_REF.fullmatch(enabled)):
+                enabled = os.environ.get(ref.group(1))
+            if str(enabled).strip().lower() not in _TRUE_STRINGS:
+                return
+        for i, (name, child) in enumerate(value.items(), 1):
+            if name in fields:
+                visit(child, f"{section}.{name}".lstrip("."), f"{location}.{name}".lstrip("."))
+            elif not section and isinstance(name, str) and name.startswith("x-"):
+                continue
+            elif section == "ssh" and name in ("user", "password") and not {"hosts", "defaults"} & value.keys():
+                continue  # preserve the legacy credential migration hint
+            else:
+                label = name if isinstance(name, str) and re.fullmatch(r"[a-z][a-z_0-9]{0,62}", name) else f"entry #{i}"
+                unknown.append(f"{location}.{label}".lstrip("."))
+
+    visit(raw, "", "")
+    if unknown:
+        raise ConfigError(
+            "unknown key(s): " + ", ".join(unknown)
+            + ". Correct misspellings. Prefix standalone top-level extension or anchor blocks with x-."
+        )
+
+
+def _mapping(value: Any, key: str) -> dict:
     if value is None:
         return {}
     if not isinstance(value, dict):
         raise ConfigError(f"{key}: expected a mapping")
-    if allowed is not None:
-        _check_keys(value, key, allowed)
     return value
 
 
-def _entries(value: Any, key: str, model: type) -> list[dict]:
+def _entries(value: Any, key: str) -> list[dict]:
     if value is None:
         return []
     if not isinstance(value, list):
@@ -1268,7 +1325,6 @@ def _entries(value: Any, key: str, model: type) -> list[dict]:
     for i, row in enumerate(value):
         if not isinstance(row, dict):
             raise ConfigError(f"{key}[{i}]: expected a mapping")
-        _check_keys(row, f"{key}[{i}]", model.__dataclass_fields__)
     return value
 
 
@@ -1546,7 +1602,8 @@ def _parse_oidc(raw: Any) -> OidcConfig:
         return OidcConfig()
 
     ctx = "server.oidc"
-    _check_keys(raw, ctx, OidcConfig.__dataclass_fields__)
+    if raw.keys() - _CONFIG_FIELDS[ctx]:
+        raise ConfigError(f"{ctx}: unknown key(s)")
     issuer = _oidc_url(raw.get("issuer"), f"{ctx}.issuer", issuer=True)
     redirect_uri = _optional_text(raw.get("redirect_uri"), f"{ctx}.redirect_uri")
     if redirect_uri is not None:
@@ -1574,10 +1631,9 @@ def _parse_oidc(raw: Any) -> OidcConfig:
         if not isinstance(entry, dict):
             raise ConfigError(f"{rctx}: expected a mapping.")
         # a misspelt `client` must not silently turn into an identity rule
-        unknown = sorted(str(k) for k in entry if k not in OIDC_RULE_KEYS)
-        if unknown:
+        if entry.keys() - set(OIDC_RULE_KEYS):
             raise ConfigError(
-                f"{rctx}: unknown key(s) {', '.join(unknown)}. "
+                f"{rctx}: unknown key(s). "
                 f"expected {', '.join(OIDC_RULE_KEYS)}."
             )
         rule = OidcRule(
