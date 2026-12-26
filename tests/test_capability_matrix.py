@@ -112,7 +112,8 @@ def test_confirmation_profile_preserves_tool_schemas(tmp_path):
     default = schemas("default")
     assert default == schemas("extended")
     for name, (_, output) in default.items():
-        assert "result" not in (output or {}).get("required", []), name
+        assert output and output.get("type") == "object", name
+        assert "result" not in output.get("required", []), name
 
 
 async def test_guarded_tool_returns_the_same_error_in_both_channels(stack):

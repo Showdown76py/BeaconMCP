@@ -27,7 +27,7 @@ def register_maintenance_tools(
         return
 
     @mcp.tool()
-    def beaconmcp_check_update(force: bool = False) -> dict:
+    def beaconmcp_check_update(force: bool = False) -> dict[str, object]:
         """Check whether a newer BeaconMCP revision is available.
 
         Reports the running version, how many commits this install is
@@ -64,7 +64,7 @@ def register_maintenance_tools(
     @mcp.tool()
     def beaconmcp_self_update(
         confirm: bool = False, restart: bool = True, expected_sha: str | None = None,
-    ) -> dict:
+    ) -> dict[str, object]:
         """Update this BeaconMCP server to the latest upstream revision.
 
         Runs, in order: fetch the target (default branch tip, or newest

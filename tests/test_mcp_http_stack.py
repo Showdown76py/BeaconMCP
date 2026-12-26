@@ -546,6 +546,7 @@ async def test_end_session_revokes_the_request_bearer_after_rotation(stack) -> N
         result = _body(response)["result"]
         assert not result["isError"]
         assert json.loads(result["content"][0]["text"])["revoked"] is True
+        assert result["structuredContent"] == json.loads(result["content"][0]["text"])
         assert store.family_of(original.refresh_token) is None
         rejected = await client.post("/mcp", headers=headers, json=_rpc("tools/list", 3))
         assert rejected.status_code == 401

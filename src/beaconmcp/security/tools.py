@@ -9,7 +9,7 @@ from ..auth import TokenStore, revoke_current_token
 
 def register_security_tools(mcp: MCPServer) -> None:
     @mcp.tool()
-    def security_end_session() -> dict:
+    def security_end_session() -> dict[str, object]:
         """Revoke this bearer and any other tokens from the same OAuth sign-in.
 
         Call this as the very last step of a task when the caller has
