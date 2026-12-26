@@ -7,6 +7,8 @@ build/
 .eggs/
 *.egg
 .env
+.env.*
+!.env.example
 .beaconmcp-update.json
 .venv/
 venv/
@@ -16,6 +18,8 @@ beaconmcp.yaml
 beaconmcp.yaml.bak.*
 clients.json
 clients.json.tmp
+clients.json.lock
+ssh_known_hosts
 tokens.db*
 dashboard.db*
 audit.log*

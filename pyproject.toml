@@ -5,7 +5,8 @@ build-backend = "hatchling.build"
 [project]
 name = "beaconmcp"
 version = "2.0.0"
-description = "Remote MCP server for Proxmox VE and BMC (iLO/IPMI) infrastructure management"
+description = "MCP server and web console for Proxmox VE, SSH and management controllers"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     # 2.x: mcp.server.mcpserver / MCPServer (see docs/updates.md for the migration).
@@ -44,10 +45,44 @@ dev = ["pytest", "pytest-asyncio", "ruff"]
 beaconmcp = "beaconmcp.__main__:main"
 
 [tool.hatch.build.targets.wheel]
-# Templates, static assets and the logo already ship with the package
-# directory; re-declaring them under force-include aborted the build on a
-# duplicate archive entry.
-packages = ["src/beaconmcp"]
+sources = ["src"]
+include = [
+    "/src/beaconmcp/**/*.py",
+    "/src/beaconmcp/dashboard/templates/**/*.html",
+    "/src/beaconmcp/dashboard/static/**/*.js",
+    "/src/beaconmcp/dashboard/static/**/*.css",
+    "/src/beaconmcp/proxmox/apps/*.html",
+    "/src/beaconmcp/proxmox/apps/*.css",
+    "/src/beaconmcp/proxmox/apps/*.js",
+    "/src/beaconmcp/assets/**/*.png",
+    "/src/beaconmcp/assets/**/*.svg",
+    "/src/beaconmcp/assets/**/*.webp",
+    "/src/beaconmcp/assets/client_logos/SOURCE.md",
+    "/src/beaconmcp/assets/client_logos/simpleicons/_meta.json",
+]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "/src/beaconmcp/**/*.py",
+    "/src/beaconmcp/dashboard/templates/**/*.html",
+    "/src/beaconmcp/dashboard/static/**/*.js",
+    "/src/beaconmcp/dashboard/static/**/*.css",
+    "/src/beaconmcp/proxmox/apps/*.html",
+    "/src/beaconmcp/proxmox/apps/*.css",
+    "/src/beaconmcp/proxmox/apps/*.js",
+    "/src/beaconmcp/assets/**/*.png",
+    "/src/beaconmcp/assets/**/*.svg",
+    "/src/beaconmcp/assets/**/*.webp",
+    "/src/beaconmcp/assets/client_logos/SOURCE.md",
+    "/src/beaconmcp/assets/client_logos/simpleicons/_meta.json",
+    "/scripts/*.py", "/tests/**/*.py", "/tests/frontend/*.cjs",
+    "/docs/**/*.md", "/docs/**/*.png", "/docs/**/*.svg",
+    "/deploy/install.sh", "/deploy/beaconmcp", "/deploy/beaconmcp.service",
+    "/.github/workflows/*.yml", "/.github/dependabot.yml",
+    "/.env.example", "/beaconmcp.yaml.example",
+    "/Dockerfile", "/docker-compose.yml", "/.dockerignore", "/.gitignore",
+    "/README.md", "/CLAUDE.md", "/LICENSE", "/pyproject.toml", "/constraints.txt",
+]
 
 [tool.ruff]
 target-version = "py311"

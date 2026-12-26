@@ -90,7 +90,7 @@ def test_docker_context_starts_from_an_allowlist():
     rules = [line.strip() for line in (ROOT / ".dockerignore").read_text().splitlines()
              if line.strip() and not line.startswith("#")]
     assert rules[0] == "**"
-    for filename in ("pyproject.toml", "README.md", "constraints.txt"):
+    for filename in ("pyproject.toml", "README.md", "LICENSE", "constraints.txt"):
         assert "!" + filename in rules
     assert "!src/**" not in rules
     assert not any(rule.startswith("!") and "env" in rule for rule in rules)
@@ -104,6 +104,8 @@ def test_ci_runs_browser_controllers_and_checks_assets_and_container_state():
     steps = [step for job in jobs.values() for step in job["steps"]]
     commands = "\n".join(step.get("run", "") for step in steps)
     assert "node --test tests/frontend/*.test.cjs" in commands
+    assert "python scripts/check_dist.py" in commands
+    assert "Commons Clause" in commands
     assert "logo.webp" in commands and "apple-touch-icon.png" in commands and "mark.svg" in commands
     assert "docker volume create" in commands and "auth create" in commands and "auth list" in commands
     for step in steps:

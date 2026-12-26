@@ -117,6 +117,7 @@ jobs:
         run: |
           python -m pip install build -c constraints.txt
           python -m build
+          python scripts/check_dist.py
 
       - name: Assert packaged data files are present
         run: |
@@ -195,7 +196,10 @@ jobs:
           grep -q 'ci-second' <<< "$clients"
           docker run "${opts[@]}" --entrypoint python beaconmcp:ci -c '
           import os, stat
+          from importlib.metadata import distribution
           from importlib.resources import files
+          license_file = next(p for p in distribution("beaconmcp").files if p.name == "LICENSE")
+          assert "Commons Clause" in license_file.read_text()
           assert os.geteuid() == 10001
           assert stat.S_IMODE(os.stat("/state/clients.json").st_mode) == 0o600
           for name in ("assets/mark.svg", "assets/logo.webp", "assets/apple-touch-icon.png",
