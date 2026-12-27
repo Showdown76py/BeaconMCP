@@ -23,6 +23,7 @@ DOCS = ROOT / "docs"
 PAGES = [
     ROOT / "README.md",
     ROOT / "CLAUDE.md",
+    ROOT / "AGENTS.md",
     ROOT / "src/beaconmcp/assets/client_logos/SOURCE.md",
     *sorted(DOCS.rglob("*.md")),
 ]

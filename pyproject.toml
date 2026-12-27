@@ -81,7 +81,7 @@ include = [
     "/.github/workflows/*.yml", "/.github/dependabot.yml",
     "/.env.example", "/beaconmcp.yaml.example",
     "/Dockerfile", "/docker-compose.yml", "/.dockerignore", "/.gitignore",
-    "/README.md", "/CLAUDE.md", "/LICENSE", "/pyproject.toml", "/constraints.txt",
+    "/README.md", "/CLAUDE.md", "/AGENTS.md", "/LICENSE", "/pyproject.toml", "/constraints.txt",
 ]
 
 [tool.ruff]
