@@ -62,7 +62,7 @@ pydantic==2.14.1
 pydantic_core==2.50.1
 Pygments==2.21.0
 PyJWT==2.15.1
-pyOpenSSL==26.4.0
+pyOpenSSL==26.5.1
 PyOTP==2.10.0
 pytest==9.1.1
 pytest-asyncio==1.4.1
